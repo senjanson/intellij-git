@@ -117,10 +117,10 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       case "open-diff": {
         if (message.staged) {
           const leftUri = vscode.Uri.parse(
-            `intellij-git://staged/${message.path}`,
+            `intellij-git://index/${message.path}`,
           );
           const rightUri = vscode.Uri.parse(
-            `intellij-git://index/${message.path}`,
+            `intellij-git://staged/${message.path}`,
           );
           await vscode.commands.executeCommand(
             "vscode.diff",
@@ -181,6 +181,11 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         this._postMessage({ type: "commit-history", messages });
         break;
       }
+
+      case "shelve-files":
+        // Shelve functionality not yet wired up
+        this._postMessage({ type: "info", message: "Shelve is not yet implemented" });
+        break;
     }
   }
 

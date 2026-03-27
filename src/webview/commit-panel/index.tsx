@@ -381,5 +381,5 @@ function showNotification(message: string, type: "info" | "error"): void {
 function escapeHtml(text: string): string {
   const div = document.createElement("div");
   div.textContent = text;
-  return div.innerHTML;
+  return div.innerHTML.replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }

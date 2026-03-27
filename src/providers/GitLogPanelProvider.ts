@@ -197,6 +197,15 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
           this._gitService.pushBranch(message.name),
         );
         break;
+
+      case "rebase-interactive":
+        // Interactive rebase is not yet supported in the webview
+        this._postMessage({ type: "info", message: "Interactive rebase is not supported yet" });
+        break;
+
+      case "compare-with-current":
+        await this._compareWithCurrent(message.name);
+        break;
     }
   }
 
@@ -241,10 +250,11 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
   }
 
   private async _openDiff(hash: string, filePath: string): Promise<void> {
-    const parentHash = `${hash}~1`;
-    const leftUri = vscode.Uri.parse(
-      `intellij-git://show/${parentHash}/${filePath}`,
-    );
+    const commit = await this._gitService.getCommitInfo(hash);
+    const hasParent = commit && commit.parents.length > 0;
+    const leftUri = hasParent
+      ? vscode.Uri.parse(`intellij-git://show/${hash}~1/${filePath}`)
+      : vscode.Uri.parse(`intellij-git://show/4b825dc642cb6eb9a060e54bf8d69288fbee4904/${filePath}`);
     const rightUri = vscode.Uri.parse(
       `intellij-git://show/${hash}/${filePath}`,
     );
@@ -279,6 +289,24 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       rightUri,
       title,
     );
+  }
+
+  private async _compareWithCurrent(branchName: string): Promise<void> {
+    try {
+      const current = await this._gitService.getCurrentBranch();
+      const result = await this._gitService.getLog({
+        branch: `${current}...${branchName}`,
+        maxCount: 200,
+      });
+      this._postMessage({
+        type: "log-loaded",
+        commits: result.commits,
+        total: result.total,
+        hasMore: result.hasMore,
+      });
+    } catch (e: any) {
+      this._postMessage({ type: "error", message: e.message });
+    }
   }
 
   private async _runGitAction(action: () => Promise<void>): Promise<void> {

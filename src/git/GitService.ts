@@ -306,6 +306,7 @@ export class GitService {
     try {
       const result = await this.git.raw([
         "diff-tree",
+        "--root",
         "--no-commit-id",
         "-r",
         "--name-status",
@@ -536,7 +537,11 @@ export class GitService {
   }
 
   async unstageFile(path: string): Promise<void> {
-    await this.git.raw(["reset", "HEAD", "--", path]);
+    if (await this.hasCommits()) {
+      await this.git.raw(["reset", "HEAD", "--", path]);
+    } else {
+      await this.git.raw(["rm", "--cached", "--", path]);
+    }
     this._onDidChange.fire();
   }
 

@@ -123,9 +123,22 @@ export class ShelfManager {
     );
   }
 
-  getEntry(id: string): ShelfEntry | null {
+  private _safeEntryPath(id: string): string | null {
+    // Prevent path traversal attacks
+    if (!id || /[\/\\]/.test(id) || id.includes("..")) {
+      return null;
+    }
     const entryPath = path.join(this._shelfDir, `${id}.json`);
-    if (!fs.existsSync(entryPath)) {
+    // Double-check the resolved path is still inside shelfDir
+    if (!entryPath.startsWith(this._shelfDir)) {
+      return null;
+    }
+    return entryPath;
+  }
+
+  getEntry(id: string): ShelfEntry | null {
+    const entryPath = this._safeEntryPath(id);
+    if (!entryPath || !fs.existsSync(entryPath)) {
       return null;
     }
     try {
@@ -136,8 +149,8 @@ export class ShelfManager {
   }
 
   deleteEntry(id: string): void {
-    const entryPath = path.join(this._shelfDir, `${id}.json`);
-    if (fs.existsSync(entryPath)) {
+    const entryPath = this._safeEntryPath(id);
+    if (entryPath && fs.existsSync(entryPath)) {
       fs.unlinkSync(entryPath);
     }
   }
@@ -148,7 +161,9 @@ export class ShelfManager {
       return;
     }
     entry.name = newName;
-    const entryPath = path.join(this._shelfDir, `${id}.json`);
-    fs.writeFileSync(entryPath, JSON.stringify(entry, null, 2), "utf-8");
+    const entryPath = this._safeEntryPath(id);
+    if (entryPath) {
+      fs.writeFileSync(entryPath, JSON.stringify(entry, null, 2), "utf-8");
+    }
   }
 }

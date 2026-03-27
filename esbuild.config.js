@@ -54,7 +54,6 @@ const commitPanelWebviewConfig = {
 async function main() {
   // Copy CSS files to dist
   const fsp = require("fs");
-  const path = require("path");
 
   function copyCSS(src, dest) {
     const dir = path.dirname(dest);
