@@ -1,0 +1,180 @@
+{
+  "name": "intellij-git",
+  "displayName": "IntelliJ Git",
+  "description": "IntelliJ IDEA / Android Studio style Git management for VS Code",
+  "version": "0.1.0",
+  "publisher": "intellij-git",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "SCM Providers",
+    "Other"
+  ],
+  "activationEvents": [
+    "workspaceContains:.git"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "intellij-git",
+          "title": "IntelliJ Git",
+          "icon": "resources/icons/git-icon.svg"
+        }
+      ],
+      "panel": [
+        {
+          "id": "intellij-git-log-panel",
+          "title": "Git",
+          "icon": "resources/icons/git-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "intellij-git": [
+        {
+          "type": "webview",
+          "id": "intellijGit.commitPanel",
+          "name": "Commit"
+        }
+      ],
+      "intellij-git-log-panel": [
+        {
+          "type": "webview",
+          "id": "intellijGit.gitLog",
+          "name": "Log"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "intellijGit.openLog",
+        "title": "Open Git Log",
+        "category": "IntelliJ Git",
+        "icon": "$(git-commit)"
+      },
+      {
+        "command": "intellijGit.openCommitPanel",
+        "title": "Open Commit Panel",
+        "category": "IntelliJ Git",
+        "icon": "$(git-commit)"
+      },
+      {
+        "command": "intellijGit.toggleBlame",
+        "title": "Toggle Git Blame Annotations",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.showFileHistory",
+        "title": "Show Git File History",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.fetch",
+        "title": "Fetch",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.pull",
+        "title": "Pull",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.push",
+        "title": "Push",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.branches",
+        "title": "Branches",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.stageFile",
+        "title": "Stage File",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.unstageFile",
+        "title": "Unstage File",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.commit",
+        "title": "Commit",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.commitAndPush",
+        "title": "Commit and Push",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.shelveChanges",
+        "title": "Shelve Changes",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.unshelveChanges",
+        "title": "Unshelve Changes",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.refresh",
+        "title": "Refresh",
+        "category": "IntelliJ Git",
+        "icon": "$(refresh)"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "intellijGit.openCommitPanel",
+        "key": "alt+0",
+        "mac": "alt+0"
+      },
+      {
+        "command": "intellijGit.push",
+        "key": "ctrl+shift+alt+k",
+        "mac": "cmd+shift+alt+k"
+      },
+      {
+        "command": "intellijGit.openLog",
+        "key": "alt+9",
+        "mac": "alt+9"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "intellijGit.showFileHistory",
+          "group": "git@1"
+        },
+        {
+          "command": "intellijGit.toggleBlame",
+          "group": "git@2"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run build",
+    "build": "node esbuild.config.js --production",
+    "watch": "node esbuild.config.js --watch",
+    "build:webview": "cd src/webview && npm run build",
+    "watch:webview": "cd src/webview && npm run watch",
+    "lint": "eslint src --ext ts,tsx",
+    "test": "node --experimental-vm-modules node_modules/.bin/jest"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "^1.75.0",
+    "esbuild": "^0.20.0",
+    "eslint": "^8.50.0",
+    "typescript": "^5.3.0"
+  },
+  "dependencies": {
+    "simple-git": "^3.22.0"
+  }
+}
