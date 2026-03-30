@@ -1,0 +1,288 @@
+/* ── Base ── */
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+body {
+  font-family: var(--vscode-font-family);
+  font-size: var(--vscode-font-size, 13px);
+  color: var(--vscode-foreground);
+  background: var(--vscode-sideBar-background, var(--vscode-editor-background));
+  overflow: hidden;
+  height: 100vh;
+}
+
+#root {
+  height: 100vh;
+}
+
+.commit-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+/* ── File Lists ── */
+.file-lists {
+  flex: 1;
+  overflow-y: auto;
+}
+
+.file-section {
+  border-bottom: 1px solid var(--vscode-panel-border, var(--vscode-sideBar-border));
+}
+
+.section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 12px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: var(--vscode-sideBarSectionHeader-foreground, var(--vscode-foreground));
+  background: var(--vscode-sideBarSectionHeader-background, transparent);
+}
+
+.section-actions {
+  display: flex;
+  gap: 4px;
+}
+
+.icon-btn {
+  padding: 2px 6px;
+  background: transparent;
+  color: var(--vscode-foreground);
+  border: none;
+  border-radius: 3px;
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.icon-btn:hover {
+  background: var(--vscode-list-hoverBackground);
+}
+
+.file-list {
+  max-height: 250px;
+  overflow-y: auto;
+}
+
+.empty-hint {
+  padding: 8px 12px;
+  color: var(--vscode-foreground);
+  opacity: 0.4;
+  font-size: 12px;
+  font-style: italic;
+}
+
+/* ── File Items ── */
+.file-item {
+  display: flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 12px;
+  cursor: pointer;
+  gap: 6px;
+}
+
+.file-item:hover {
+  background: var(--vscode-list-hoverBackground);
+}
+
+.file-item:hover .file-actions {
+  visibility: visible;
+}
+
+.file-status-icon {
+  width: 16px;
+  text-align: center;
+  font-size: 11px;
+  font-weight: bold;
+  flex-shrink: 0;
+}
+
+/* Status colors */
+.status-added .file-status-icon { color: #7fb069; }
+.status-modified .file-status-icon { color: #61afef; }
+.status-deleted .file-status-icon { color: #e06c75; }
+.status-renamed .file-status-icon { color: #e5c07b; }
+.status-untracked .file-status-icon { color: #7fb069; }
+.status-conflicted .file-status-icon { color: #e06c75; }
+
+.file-path {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+.file-dir {
+  color: var(--vscode-foreground);
+  opacity: 0.5;
+}
+
+.file-basename {
+  color: var(--vscode-foreground);
+}
+
+.status-deleted .file-basename {
+  text-decoration: line-through;
+  color: #e06c75;
+}
+
+.file-actions {
+  display: flex;
+  gap: 2px;
+  visibility: hidden;
+  flex-shrink: 0;
+}
+
+.file-action-btn,
+.file-revert-btn {
+  padding: 0 4px;
+  background: transparent;
+  color: var(--vscode-foreground);
+  border: 1px solid var(--vscode-input-border, rgba(128, 128, 128, 0.3));
+  border-radius: 3px;
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.file-action-btn:hover,
+.file-revert-btn:hover {
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+  border-color: var(--vscode-button-background);
+}
+
+/* ── Commit Area ── */
+.commit-area {
+  padding: 8px 12px;
+  border-top: 1px solid var(--vscode-panel-border, var(--vscode-sideBar-border));
+  flex-shrink: 0;
+}
+
+.commit-message-wrapper {
+  position: relative;
+}
+
+.commit-message {
+  width: 100%;
+  padding: 6px 8px;
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  border: 1px solid var(--vscode-input-border, transparent);
+  border-radius: 3px;
+  font-family: var(--vscode-editor-font-family);
+  font-size: 13px;
+  resize: vertical;
+  min-height: 60px;
+  outline: none;
+}
+
+.commit-message:focus {
+  border-color: var(--vscode-focusBorder);
+}
+
+.message-info {
+  text-align: right;
+  font-size: 10px;
+  padding: 2px 4px;
+  color: var(--vscode-foreground);
+  opacity: 0.5;
+  min-height: 16px;
+}
+
+.message-info .warning {
+  color: #e5c07b;
+  opacity: 1;
+}
+
+.commit-options {
+  padding: 4px 0;
+}
+
+.checkbox-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.checkbox-label input[type="checkbox"] {
+  cursor: pointer;
+}
+
+.commit-buttons {
+  display: flex;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.btn {
+  padding: 6px 14px;
+  border: none;
+  border-radius: 3px;
+  font-size: 13px;
+  cursor: pointer;
+  flex: 1;
+}
+
+.btn-primary {
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+}
+
+.btn-primary:hover {
+  background: var(--vscode-button-hoverBackground);
+}
+
+.btn-secondary {
+  background: var(--vscode-button-secondaryBackground);
+  color: var(--vscode-button-secondaryForeground);
+}
+
+.btn-secondary:hover {
+  background: var(--vscode-button-secondaryHoverBackground);
+}
+
+/* ── Error Toast ── */
+.error-toast {
+  position: fixed;
+  bottom: 12px;
+  left: 12px;
+  right: 12px;
+  padding: 8px 12px;
+  background: var(--vscode-inputValidation-errorBackground, #5a1d1d);
+  border: 1px solid var(--vscode-inputValidation-errorBorder, #be1100);
+  border-radius: 4px;
+  color: var(--vscode-foreground);
+  font-size: 12px;
+  z-index: 1000;
+}
+
+/* ── Scrollbar ── */
+::-webkit-scrollbar {
+  width: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--vscode-scrollbarSlider-background);
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--vscode-scrollbarSlider-hoverBackground);
+}

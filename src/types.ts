@@ -1,0 +1,148 @@
+// ── Commit & Log ──
+
+export interface CommitInfo {
+  hash: string;
+  shortHash: string;
+  subject: string;
+  body: string;
+  authorName: string;
+  authorEmail: string;
+  authorDate: string;      // ISO 8601
+  authorTimestamp: number;  // Unix seconds
+  commitDate: string;       // ISO 8601
+  commitTimestamp: number;
+  parents: string[];
+  refs: RefTag[];
+  // Graph columns set by GraphBuilder
+  graphColumns?: GraphColumn[];
+  graphLane?: number;
+  graphColor?: number;
+}
+
+export interface RefTag {
+  name: string;
+  type: 'head' | 'local' | 'remote' | 'tag';
+  remote?: string; // e.g. "origin"
+}
+
+export interface GraphColumn {
+  type: 'commit' | 'pass-through' | 'merge-left' | 'merge-right' | 'fork-left' | 'fork-right' | 'empty';
+  color: number;
+}
+
+// ── Branch ──
+
+export interface BranchInfo {
+  name: string;
+  current: boolean;
+  remote?: string;
+  upstream?: string;
+  ahead: number;
+  behind: number;
+  lastCommitHash?: string;
+  lastCommitMessage?: string;
+}
+
+export interface TagInfo {
+  name: string;
+  hash: string;
+}
+
+export interface BranchTreeNode {
+  name: string;
+  fullPath: string;
+  type: 'head' | 'group' | 'local' | 'remote' | 'tag';
+  children?: BranchTreeNode[];
+  branch?: BranchInfo;
+  tag?: TagInfo;
+  expanded?: boolean;
+}
+
+// ── File Changes ──
+
+export type FileStatus = 'added' | 'modified' | 'deleted' | 'renamed' | 'copied' | 'untracked' | 'conflicted';
+
+export interface FileChange {
+  path: string;
+  oldPath?: string;  // for renames
+  status: FileStatus;
+  staged: boolean;
+  additions?: number;
+  deletions?: number;
+}
+
+// ── Blame ──
+
+export interface BlameInfo {
+  hash: string;
+  shortHash: string;
+  authorName: string;
+  authorDate: string;
+  authorTimestamp: number;
+  summary: string;
+  lineNumber: number;
+  isUncommitted: boolean;
+}
+
+// ── Shelf ──
+
+export interface ShelfEntry {
+  id: string;
+  name: string;
+  createdAt: number;
+  files: FileChange[];
+  patches: Record<string, string>;
+}
+
+// ── Log Filter ──
+
+export interface LogFilter {
+  branch?: string;
+  author?: string;
+  text?: string;
+  textRegex?: boolean;
+  textCaseSensitive?: boolean;
+  dateFrom?: string;
+  dateTo?: string;
+  paths?: string[];
+  maxCount?: number;
+}
+
+// ── Webview Messages ──
+
+export type ExtensionToWebviewMessage =
+  | { type: 'git-log-loaded'; commits: CommitInfo[]; hasMore: boolean }
+  | { type: 'branches-loaded'; branches: BranchInfo[]; tags: TagInfo[]; current: string }
+  | { type: 'commit-detail-loaded'; commit: CommitInfo; files: FileChange[] }
+  | { type: 'staged-files-updated'; staged: FileChange[]; unstaged: FileChange[] }
+  | { type: 'commit-success'; hash: string }
+  | { type: 'commit-error'; error: string }
+  | { type: 'loading'; loading: boolean }
+  | { type: 'error'; message: string }
+  | { type: 'config-updated'; config: Record<string, unknown> };
+
+export type WebviewToExtensionMessage =
+  | { type: 'fetch-log'; filter: LogFilter }
+  | { type: 'fetch-more-log'; offset: number; filter: LogFilter }
+  | { type: 'fetch-branches' }
+  | { type: 'fetch-commit-detail'; hash: string }
+  | { type: 'stage-file'; path: string }
+  | { type: 'unstage-file'; path: string }
+  | { type: 'stage-all' }
+  | { type: 'unstage-all' }
+  | { type: 'commit'; message: string; amend: boolean }
+  | { type: 'commit-and-push'; message: string; amend: boolean }
+  | { type: 'checkout-branch'; name: string }
+  | { type: 'create-branch'; name: string; from: string }
+  | { type: 'delete-branch'; name: string; force: boolean }
+  | { type: 'open-diff'; hash: string; filePath: string }
+  | { type: 'open-file-at-revision'; hash: string; filePath: string }
+  | { type: 'copy-to-clipboard'; text: string }
+  | { type: 'cherry-pick'; hash: string }
+  | { type: 'revert-commit'; hash: string }
+  | { type: 'reset-to-commit'; hash: string; mode: 'soft' | 'mixed' | 'hard' }
+  | { type: 'create-tag'; name: string; hash: string }
+  | { type: 'refresh' }
+  | { type: 'fetch-status' }
+  | { type: 'revert-file'; path: string }
+  | { type: 'webview-ready' };

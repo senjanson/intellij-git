@@ -1,0 +1,23 @@
+import * as vscode from 'vscode';
+import { GitService } from '../git/GitService';
+
+/**
+ * Provides file content at a specific git revision for diff viewing.
+ */
+export class GitFileContentProvider implements vscode.TextDocumentContentProvider {
+  static readonly scheme = 'intellij-git';
+
+  constructor(private readonly _gitService: GitService) {}
+
+  async provideTextDocumentContent(uri: vscode.Uri): Promise<string> {
+    const filePath = uri.path;
+    const params = new URLSearchParams(uri.query);
+    const ref = params.get('ref') || 'HEAD';
+
+    try {
+      return await this._gitService.getFileAtRevision(ref, filePath);
+    } catch {
+      return '';
+    }
+  }
+}

@@ -1,0 +1,200 @@
+{
+  "name": "intellij-git",
+  "displayName": "IntelliJ Git",
+  "description": "IntelliJ IDEA / Android Studio style Git management for VS Code",
+  "version": "0.1.0",
+  "publisher": "sen",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "SCM Providers",
+    "Other"
+  ],
+  "keywords": [
+    "git",
+    "intellij",
+    "android studio",
+    "git log",
+    "blame"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "intellij-git",
+          "title": "IntelliJ Git",
+          "icon": "resources/icons/git-branch.svg"
+        }
+      ],
+      "panel": [
+        {
+          "id": "intellij-git-panel",
+          "title": "Git",
+          "icon": "resources/icons/git-branch.svg"
+        }
+      ]
+    },
+    "views": {
+      "intellij-git": [
+        {
+          "type": "webview",
+          "id": "intellijGit.commitPanel",
+          "name": "Commit"
+        }
+      ],
+      "intellij-git-panel": [
+        {
+          "type": "webview",
+          "id": "intellijGit.gitLog",
+          "name": "Log"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "intellijGit.openLog",
+        "title": "Open Git Log",
+        "category": "IntelliJ Git",
+        "icon": "$(git-commit)"
+      },
+      {
+        "command": "intellijGit.commit",
+        "title": "Commit",
+        "category": "IntelliJ Git",
+        "icon": "$(check)"
+      },
+      {
+        "command": "intellijGit.commitAndPush",
+        "title": "Commit and Push",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.toggleBlame",
+        "title": "Toggle Git Blame Annotations",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.showFileHistory",
+        "title": "Show Git File History",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.fetch",
+        "title": "Fetch",
+        "category": "IntelliJ Git",
+        "icon": "$(cloud-download)"
+      },
+      {
+        "command": "intellijGit.pull",
+        "title": "Pull",
+        "category": "IntelliJ Git",
+        "icon": "$(repo-pull)"
+      },
+      {
+        "command": "intellijGit.push",
+        "title": "Push",
+        "category": "IntelliJ Git",
+        "icon": "$(repo-push)"
+      },
+      {
+        "command": "intellijGit.refreshLog",
+        "title": "Refresh Git Log",
+        "category": "IntelliJ Git",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "intellijGit.shelveChanges",
+        "title": "Shelve Changes",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.unshelveChanges",
+        "title": "Unshelve Changes",
+        "category": "IntelliJ Git"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "intellijGit.toggleBlame",
+          "group": "intellij-git"
+        },
+        {
+          "command": "intellijGit.showFileHistory",
+          "group": "intellij-git"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "intellijGit.toggleBlame",
+          "group": "navigation"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "intellijGit.commit",
+        "key": "ctrl+k",
+        "mac": "cmd+k",
+        "when": "!terminalFocus"
+      },
+      {
+        "command": "intellijGit.push",
+        "key": "ctrl+shift+k",
+        "mac": "cmd+shift+k"
+      },
+      {
+        "command": "intellijGit.fetch",
+        "key": "ctrl+t",
+        "mac": "cmd+t"
+      }
+    ],
+    "configuration": {
+      "title": "IntelliJ Git",
+      "properties": {
+        "intellijGit.maxLogCount": {
+          "type": "number",
+          "default": 1000,
+          "description": "Maximum number of commits to load in Git Log"
+        },
+        "intellijGit.dateFormat": {
+          "type": "string",
+          "default": "relative",
+          "enum": [
+            "relative",
+            "absolute",
+            "iso"
+          ],
+          "description": "Date format in commit list"
+        },
+        "intellijGit.blameEnabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show git blame annotations by default"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node esbuild.config.js",
+    "watch": "node esbuild.config.js --watch",
+    "build:prod": "node esbuild.config.js --production",
+    "package": "vsce package",
+    "lint": "eslint src --ext ts,tsx"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "esbuild": "^0.20.0",
+    "typescript": "^5.3.3"
+  },
+  "dependencies": {
+    "@vscode/codicons": "^0.0.45",
+    "simple-git": "^3.22.0"
+  }
+}

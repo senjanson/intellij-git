@@ -1,0 +1,89 @@
+// Shared types for webview - subset of extension types that the webview needs
+// These are duplicated here to avoid importing from the extension process
+
+export interface CommitInfo {
+  hash: string;
+  shortHash: string;
+  subject: string;
+  body: string;
+  authorName: string;
+  authorEmail: string;
+  authorDate: string;
+  authorTimestamp: number;
+  commitDate: string;
+  commitTimestamp: number;
+  parents: string[];
+  refs: RefTag[];
+  graphColumns?: GraphColumn[];
+  graphLane?: number;
+  graphColor?: number;
+}
+
+export interface RefTag {
+  name: string;
+  type: 'head' | 'local' | 'remote' | 'tag';
+  remote?: string;
+}
+
+export interface GraphColumn {
+  type: 'commit' | 'pass-through' | 'merge-left' | 'merge-right' | 'fork-left' | 'fork-right' | 'empty';
+  color: number;
+}
+
+export interface BranchInfo {
+  name: string;
+  current: boolean;
+  remote?: string;
+  upstream?: string;
+  ahead: number;
+  behind: number;
+  lastCommitHash?: string;
+  lastCommitMessage?: string;
+}
+
+export interface TagInfo {
+  name: string;
+  hash: string;
+}
+
+export type FileStatus = 'added' | 'modified' | 'deleted' | 'renamed' | 'copied' | 'untracked' | 'conflicted';
+
+export interface FileChange {
+  path: string;
+  oldPath?: string;
+  status: FileStatus;
+  staged: boolean;
+  additions?: number;
+  deletions?: number;
+}
+
+export interface LogFilter {
+  branch?: string;
+  author?: string;
+  text?: string;
+  textRegex?: boolean;
+  textCaseSensitive?: boolean;
+  dateFrom?: string;
+  dateTo?: string;
+  paths?: string[];
+  maxCount?: number;
+}
+
+export interface BranchTreeNode {
+  name: string;
+  fullPath: string;
+  type: 'head' | 'group' | 'local' | 'remote' | 'tag';
+  children?: BranchTreeNode[];
+  branch?: BranchInfo;
+  tag?: TagInfo;
+  expanded?: boolean;
+}
+
+// VS Code API type for the webview
+declare global {
+  function acquireVsCodeApi(): {
+    postMessage(msg: any): void;
+    getState(): any;
+    setState(state: any): void;
+  };
+}
