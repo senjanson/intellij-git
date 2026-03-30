@@ -83,6 +83,11 @@ export class GitService {
     }
     if (filter.paths && filter.paths.length > 0) {
       args.push("--", ...filter.paths);
+    } else {
+      // Always add -- to disambiguate revisions from file paths.
+      // This is needed when branch/directory names overlap (e.g. a dir named "claude"
+      // makes git think "claude/branch-name" is a path instead of a revision).
+      args.push("--");
     }
 
     const output = await this.git(args);
