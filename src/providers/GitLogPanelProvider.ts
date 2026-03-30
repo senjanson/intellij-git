@@ -1,15 +1,15 @@
-import * as vscode from 'vscode';
-import { GitService } from '../git/GitService';
-import { GraphBuilder } from '../git/GraphBuilder';
-import { getNonce } from '../utils/nonce';
+import * as vscode from "vscode";
+import { GitService } from "../git/GitService";
+import { GraphBuilder } from "../git/GraphBuilder";
+import { getNonce } from "../utils/nonce";
 import {
   WebviewToExtensionMessage,
   ExtensionToWebviewMessage,
   LogFilter,
-} from '../types';
+} from "../types";
 
 export class GitLogPanelProvider implements vscode.WebviewViewProvider {
-  public static readonly viewType = 'intellijGit.gitLog';
+  public static readonly viewType = "intellijGit.gitLog";
   private _view?: vscode.WebviewView;
   private _currentFilter: LogFilter = {};
 
@@ -28,15 +28,17 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
     webviewView.webview.options = {
       enableScripts: true,
       localResourceRoots: [
-        vscode.Uri.joinPath(this._extensionUri, 'dist'),
-        vscode.Uri.joinPath(this._extensionUri, 'resources'),
+        vscode.Uri.joinPath(this._extensionUri, "dist"),
+        vscode.Uri.joinPath(this._extensionUri, "resources"),
       ],
     };
 
     webviewView.webview.html = this._getHtml(webviewView.webview);
-    webviewView.webview.onDidReceiveMessage((msg: WebviewToExtensionMessage) => {
-      this._handleMessage(msg);
-    });
+    webviewView.webview.onDidReceiveMessage(
+      (msg: WebviewToExtensionMessage) => {
+        this._handleMessage(msg);
+      },
+    );
   }
 
   async refresh(): Promise<void> {
@@ -45,55 +47,73 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
 
   private async _handleMessage(msg: WebviewToExtensionMessage): Promise<void> {
     switch (msg.type) {
-      case 'webview-ready':
-      case 'refresh':
+      case "webview-ready":
+      case "refresh":
         await Promise.all([
           this._loadLog(this._currentFilter),
           this._loadBranches(),
         ]);
         break;
 
-      case 'fetch-log':
+      case "fetch-log":
         this._currentFilter = msg.filter;
         await this._loadLog(msg.filter);
         break;
 
-      case 'fetch-more-log':
+      case "fetch-more-log":
         await this._loadLog({ ...msg.filter, maxCount: msg.offset + 1000 });
         break;
 
-      case 'fetch-branches':
+      case "fetch-branches":
         await this._loadBranches();
         break;
 
-      case 'fetch-commit-detail': {
+      case "fetch-commit-detail": {
         const files = await this._gitService.getCommitFiles(msg.hash);
-        const { commits } = await this._gitService.getLog({ text: msg.hash, maxCount: 1 });
+        const { commits } = await this._gitService.getLog({
+          branch: msg.hash,
+          maxCount: 1,
+        });
         if (commits.length > 0) {
-          this._postMessage({ type: 'commit-detail-loaded', commit: commits[0], files });
+          this._postMessage({
+            type: "commit-detail-loaded",
+            commit: commits[0],
+            files,
+          });
         }
         break;
       }
 
-      case 'open-diff': {
-        const leftUri = vscode.Uri.parse(`intellij-git:${msg.filePath}?ref=${msg.hash}~1`);
-        const rightUri = vscode.Uri.parse(`intellij-git:${msg.filePath}?ref=${msg.hash}`);
+      case "open-diff": {
+        const leftUri = vscode.Uri.parse(
+          `intellij-git:${msg.filePath}?ref=${msg.hash}~1`,
+        );
+        const rightUri = vscode.Uri.parse(
+          `intellij-git:${msg.filePath}?ref=${msg.hash}`,
+        );
         const title = `${msg.filePath} (${msg.hash.substring(0, 8)})`;
-        await vscode.commands.executeCommand('vscode.diff', leftUri, rightUri, title);
+        await vscode.commands.executeCommand(
+          "vscode.diff",
+          leftUri,
+          rightUri,
+          title,
+        );
         break;
       }
 
-      case 'checkout-branch':
+      case "checkout-branch":
         try {
           await this._gitService.checkoutBranch(msg.name);
-          vscode.window.showInformationMessage(`Switched to branch '${msg.name}'`);
+          vscode.window.showInformationMessage(
+            `Switched to branch '${msg.name}'`,
+          );
           await this.refresh();
         } catch (e: any) {
           vscode.window.showErrorMessage(`Checkout failed: ${e.message}`);
         }
         break;
 
-      case 'create-branch':
+      case "create-branch":
         try {
           await this._gitService.createBranch(msg.name, msg.from);
           vscode.window.showInformationMessage(`Created branch '${msg.name}'`);
@@ -103,7 +123,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
         }
         break;
 
-      case 'delete-branch':
+      case "delete-branch":
         try {
           await this._gitService.deleteBranch(msg.name, msg.force);
           vscode.window.showInformationMessage(`Deleted branch '${msg.name}'`);
@@ -113,36 +133,42 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
         }
         break;
 
-      case 'cherry-pick':
+      case "cherry-pick":
         try {
           await this._gitService.cherryPick(msg.hash);
-          vscode.window.showInformationMessage(`Cherry-picked ${msg.hash.substring(0, 8)}`);
+          vscode.window.showInformationMessage(
+            `Cherry-picked ${msg.hash.substring(0, 8)}`,
+          );
           await this.refresh();
         } catch (e: any) {
           vscode.window.showErrorMessage(`Cherry-pick failed: ${e.message}`);
         }
         break;
 
-      case 'revert-commit':
+      case "revert-commit":
         try {
           await this._gitService.revertCommit(msg.hash);
-          vscode.window.showInformationMessage(`Reverted ${msg.hash.substring(0, 8)}`);
+          vscode.window.showInformationMessage(
+            `Reverted ${msg.hash.substring(0, 8)}`,
+          );
           await this.refresh();
         } catch (e: any) {
           vscode.window.showErrorMessage(`Revert failed: ${e.message}`);
         }
         break;
 
-      case 'reset-to-commit': {
+      case "reset-to-commit": {
         const confirm = await vscode.window.showWarningMessage(
           `Reset to ${msg.hash.substring(0, 8)} (${msg.mode})? This may be destructive.`,
           { modal: true },
-          'Reset',
+          "Reset",
         );
-        if (confirm === 'Reset') {
+        if (confirm === "Reset") {
           try {
             await this._gitService.resetToCommit(msg.hash, msg.mode);
-            vscode.window.showInformationMessage(`Reset to ${msg.hash.substring(0, 8)} (${msg.mode})`);
+            vscode.window.showInformationMessage(
+              `Reset to ${msg.hash.substring(0, 8)} (${msg.mode})`,
+            );
             await this.refresh();
           } catch (e: any) {
             vscode.window.showErrorMessage(`Reset failed: ${e.message}`);
@@ -151,7 +177,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
         break;
       }
 
-      case 'create-tag':
+      case "create-tag":
         try {
           await this._gitService.createTag(msg.name, msg.hash);
           vscode.window.showInformationMessage(`Created tag '${msg.name}'`);
@@ -161,30 +187,30 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
         }
         break;
 
-      case 'copy-to-clipboard':
+      case "copy-to-clipboard":
         await vscode.env.clipboard.writeText(msg.text);
         break;
     }
   }
 
   private async _loadLog(filter: LogFilter): Promise<void> {
-    this._postMessage({ type: 'loading', loading: true });
+    this._postMessage({ type: "loading", loading: true });
     try {
       const { commits, hasMore } = await this._gitService.getLog(filter);
       GraphBuilder.buildGraph(commits);
-      this._postMessage({ type: 'git-log-loaded', commits, hasMore });
+      this._postMessage({ type: "git-log-loaded", commits, hasMore });
     } catch (e: any) {
-      this._postMessage({ type: 'error', message: e.message });
+      this._postMessage({ type: "error", message: e.message });
     }
-    this._postMessage({ type: 'loading', loading: false });
+    this._postMessage({ type: "loading", loading: false });
   }
 
   private async _loadBranches(): Promise<void> {
     try {
       const { branches, tags, current } = await this._gitService.getBranches();
-      this._postMessage({ type: 'branches-loaded', branches, tags, current });
+      this._postMessage({ type: "branches-loaded", branches, tags, current });
     } catch (e: any) {
-      this._postMessage({ type: 'error', message: e.message });
+      this._postMessage({ type: "error", message: e.message });
     }
   }
 
@@ -195,13 +221,31 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
   private _getHtml(webview: vscode.Webview): string {
     const nonce = getNonce();
     const scriptUri = webview.asWebviewUri(
-      vscode.Uri.joinPath(this._extensionUri, 'dist', 'webview', 'git-log', 'index.js'),
+      vscode.Uri.joinPath(
+        this._extensionUri,
+        "dist",
+        "webview",
+        "git-log",
+        "index.js",
+      ),
     );
     const styleUri = webview.asWebviewUri(
-      vscode.Uri.joinPath(this._extensionUri, 'dist', 'webview', 'git-log', 'index.css'),
+      vscode.Uri.joinPath(
+        this._extensionUri,
+        "dist",
+        "webview",
+        "git-log",
+        "index.css",
+      ),
     );
     const codiconsUri = webview.asWebviewUri(
-      vscode.Uri.joinPath(this._extensionUri, 'node_modules', '@vscode/codicons', 'dist', 'codicon.css'),
+      vscode.Uri.joinPath(
+        this._extensionUri,
+        "node_modules",
+        "@vscode/codicons",
+        "dist",
+        "codicon.css",
+      ),
     );
 
     return /* html */ `<!DOCTYPE html>

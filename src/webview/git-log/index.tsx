@@ -1,4 +1,11 @@
-import { CommitInfo, BranchInfo, TagInfo, FileChange, LogFilter, BranchTreeNode } from '../shared/types';
+import {
+  CommitInfo,
+  BranchInfo,
+  TagInfo,
+  FileChange,
+  LogFilter,
+  BranchTreeNode,
+} from "../shared/types";
 
 const vscode = acquireVsCodeApi();
 
@@ -7,45 +14,45 @@ let state = {
   commits: [] as CommitInfo[],
   branches: [] as BranchInfo[],
   tags: [] as TagInfo[],
-  currentBranch: '',
+  currentBranch: "",
   selectedCommit: null as CommitInfo | null,
   selectedFiles: [] as FileChange[],
   filter: {} as LogFilter,
   loading: false,
   hasMore: false,
-  branchSearchText: '',
+  branchSearchText: "",
 };
 
 // ── Init ──
-document.addEventListener('DOMContentLoaded', () => {
+document.addEventListener("DOMContentLoaded", () => {
   render();
-  vscode.postMessage({ type: 'webview-ready' });
+  vscode.postMessage({ type: "webview-ready" });
 });
 
-window.addEventListener('message', (event) => {
+window.addEventListener("message", (event) => {
   const msg = event.data;
   switch (msg.type) {
-    case 'git-log-loaded':
+    case "git-log-loaded":
       state.commits = msg.commits;
       state.hasMore = msg.hasMore;
       render();
       break;
-    case 'branches-loaded':
+    case "branches-loaded":
       state.branches = msg.branches;
       state.tags = msg.tags;
       state.currentBranch = msg.current;
       renderBranchTree();
       break;
-    case 'commit-detail-loaded':
+    case "commit-detail-loaded":
       state.selectedCommit = msg.commit;
       state.selectedFiles = msg.files;
       renderCommitDetail();
       break;
-    case 'loading':
+    case "loading":
       state.loading = msg.loading;
       renderLoading();
       break;
-    case 'error':
+    case "error":
       showError(msg.message);
       break;
   }
@@ -53,19 +60,19 @@ window.addEventListener('message', (event) => {
 
 // ── Graph Colors (IntelliJ-style) ──
 const GRAPH_COLORS = [
-  '#4a90d9', // blue
-  '#7fb069', // green
-  '#e07046', // orange
-  '#c678dd', // purple
-  '#e5c07b', // yellow
-  '#56b6c2', // cyan
-  '#e06c75', // red
-  '#61afef', // light blue
+  "#4a90d9", // blue
+  "#7fb069", // green
+  "#e07046", // orange
+  "#c678dd", // purple
+  "#e5c07b", // yellow
+  "#56b6c2", // cyan
+  "#e06c75", // red
+  "#61afef", // light blue
 ];
 
 // ── Render ──
 function render(): void {
-  const root = document.getElementById('root')!;
+  const root = document.getElementById("root")!;
   root.innerHTML = `
     <div class="git-log-container">
       <div class="branch-panel" id="branch-panel">
@@ -100,18 +107,22 @@ function renderFilterToolbar(): string {
     <div class="filter-toolbar">
       <div class="filter-group">
         <input type="text" class="search-input filter-search" id="text-filter"
-          placeholder="Text or hash" value="${escapeHtml(state.filter.text || '')}">
-        <button class="filter-btn ${state.filter.textRegex ? 'active' : ''}"
+          placeholder="Text or hash" value="${escapeHtml(state.filter.text || "")}">
+        <button class="filter-btn ${state.filter.textRegex ? "active" : ""}"
           id="btn-regex" title="Regex">.*</button>
-        <button class="filter-btn ${state.filter.textCaseSensitive ? 'active' : ''}"
+        <button class="filter-btn ${state.filter.textCaseSensitive ? "active" : ""}"
           id="btn-case" title="Case Sensitive">Cc</button>
       </div>
       <div class="filter-group">
         <select class="filter-select" id="branch-filter">
           <option value="">All Branches</option>
-          ${state.branches.filter(b => !b.remote).map(b =>
-            `<option value="${escapeHtml(b.name)}" ${state.filter.branch === b.name ? 'selected' : ''}>${escapeHtml(b.name)}</option>`
-          ).join('')}
+          ${state.branches
+            .filter((b) => !b.remote)
+            .map(
+              (b) =>
+                `<option value="${escapeHtml(b.name)}" ${state.filter.branch === b.name ? "selected" : ""}>${escapeHtml(b.name)}</option>`,
+            )
+            .join("")}
         </select>
         <select class="filter-select" id="user-filter">
           <option value="">All Users</option>
@@ -131,7 +142,7 @@ function renderFilterToolbar(): string {
 }
 
 function renderCommitList(): void {
-  const container = document.getElementById('commit-list');
+  const container = document.getElementById("commit-list");
   if (!container) return;
 
   if (state.commits.length === 0 && !state.loading) {
@@ -155,14 +166,17 @@ function renderCommitList(): void {
     </div>
   `;
 
-  const scrollEl = document.getElementById('virtual-scroll')!;
-  const contentEl = scrollEl.querySelector('.scroll-content')!;
+  const scrollEl = document.getElementById("virtual-scroll")!;
+  const contentEl = scrollEl.querySelector(".scroll-content")!;
 
   function renderVisible() {
     const scrollTop = scrollEl.scrollTop;
     const viewHeight = scrollEl.clientHeight;
     const startIdx = Math.floor(scrollTop / ROW_HEIGHT);
-    const endIdx = Math.min(startIdx + Math.ceil(viewHeight / ROW_HEIGHT) + 5, state.commits.length);
+    const endIdx = Math.min(
+      startIdx + Math.ceil(viewHeight / ROW_HEIGHT) + 5,
+      state.commits.length,
+    );
 
     const rows: string[] = [];
     for (let i = startIdx; i < endIdx; i++) {
@@ -170,19 +184,19 @@ function renderCommitList(): void {
       const isSelected = state.selectedCommit?.hash === commit.hash;
       rows.push(renderCommitRow(commit, i, isSelected));
     }
-    contentEl.innerHTML = rows.join('');
+    contentEl.innerHTML = rows.join("");
 
     // Attach click handlers
-    contentEl.querySelectorAll('.commit-row').forEach(row => {
-      row.addEventListener('click', () => {
+    contentEl.querySelectorAll(".commit-row").forEach((row) => {
+      row.addEventListener("click", () => {
         const hash = (row as HTMLElement).dataset.hash!;
         selectCommit(hash);
       });
-      row.addEventListener('dblclick', () => {
+      row.addEventListener("dblclick", () => {
         const hash = (row as HTMLElement).dataset.hash!;
-        vscode.postMessage({ type: 'open-diff', hash, filePath: '' });
+        vscode.postMessage({ type: "open-diff", hash, filePath: "" });
       });
-      row.addEventListener('contextmenu', (e) => {
+      row.addEventListener("contextmenu", (e) => {
         e.preventDefault();
         const hash = (row as HTMLElement).dataset.hash!;
         showCommitContextMenu(e as MouseEvent, hash);
@@ -190,81 +204,101 @@ function renderCommitList(): void {
     });
   }
 
-  scrollEl.addEventListener('scroll', renderVisible);
+  scrollEl.addEventListener("scroll", renderVisible);
   renderVisible();
 
   // Setup filter handlers
   setupFilterHandlers();
 }
 
-function renderCommitRow(commit: CommitInfo, _index: number, isSelected: boolean): string {
+function renderCommitRow(
+  commit: CommitInfo,
+  _index: number,
+  isSelected: boolean,
+): string {
   const ROW_HEIGHT = 28;
   const y = _index * ROW_HEIGHT;
 
   // Render graph columns
   const graphWidth = (commit.graphColumns?.length || 1) * 16;
-  let graphSvg = '';
+  let graphSvg = "";
   if (commit.graphColumns) {
     const cols: string[] = [];
     commit.graphColumns.forEach((col, i) => {
       const x = i * 16 + 8;
       const color = GRAPH_COLORS[col.color % GRAPH_COLORS.length];
       switch (col.type) {
-        case 'commit':
+        case "commit":
           cols.push(`<circle cx="${x}" cy="14" r="4" fill="${color}" />`);
-          cols.push(`<line x1="${x}" y1="0" x2="${x}" y2="10" stroke="${color}" stroke-width="2" />`);
-          cols.push(`<line x1="${x}" y1="18" x2="${x}" y2="28" stroke="${color}" stroke-width="2" />`);
+          cols.push(
+            `<line x1="${x}" y1="0" x2="${x}" y2="10" stroke="${color}" stroke-width="2" />`,
+          );
+          cols.push(
+            `<line x1="${x}" y1="18" x2="${x}" y2="28" stroke="${color}" stroke-width="2" />`,
+          );
           break;
-        case 'pass-through':
-          cols.push(`<line x1="${x}" y1="0" x2="${x}" y2="28" stroke="${color}" stroke-width="2" />`);
+        case "pass-through":
+          cols.push(
+            `<line x1="${x}" y1="0" x2="${x}" y2="28" stroke="${color}" stroke-width="2" />`,
+          );
           break;
-        case 'merge-right':
-        case 'merge-left': {
+        case "merge-right":
+        case "merge-left": {
           const commitX = (commit.graphLane || 0) * 16 + 8;
-          cols.push(`<line x1="${x}" y1="0" x2="${x}" y2="14" stroke="${color}" stroke-width="2" />`);
-          cols.push(`<line x1="${x}" y1="14" x2="${commitX}" y2="14" stroke="${color}" stroke-width="2" />`);
+          cols.push(
+            `<line x1="${x}" y1="0" x2="${x}" y2="14" stroke="${color}" stroke-width="2" />`,
+          );
+          cols.push(
+            `<line x1="${x}" y1="14" x2="${commitX}" y2="14" stroke="${color}" stroke-width="2" />`,
+          );
           break;
         }
-        case 'fork-left':
-        case 'fork-right': {
+        case "fork-left":
+        case "fork-right": {
           const commitX2 = (commit.graphLane || 0) * 16 + 8;
-          cols.push(`<line x1="${commitX2}" y1="14" x2="${x}" y2="28" stroke="${color}" stroke-width="2" />`);
-          cols.push(`<line x1="${x}" y1="28" x2="${x}" y2="28" stroke="${color}" stroke-width="2" />`);
+          cols.push(
+            `<line x1="${commitX2}" y1="14" x2="${x}" y2="28" stroke="${color}" stroke-width="2" />`,
+          );
+          cols.push(
+            `<line x1="${x}" y1="28" x2="${x}" y2="28" stroke="${color}" stroke-width="2" />`,
+          );
           break;
         }
       }
     });
-    graphSvg = `<svg class="graph-svg" width="${graphWidth}" height="28">${cols.join('')}</svg>`;
+    graphSvg = `<svg class="graph-svg" width="${graphWidth}" height="28">${cols.join("")}</svg>`;
   }
 
   // Render ref tags
-  const refTags = commit.refs.map(ref => {
-    let cls = 'ref-tag';
-    let icon = '';
-    switch (ref.type) {
-      case 'head':
-        cls += ' ref-head';
-        break;
-      case 'local':
-        cls += ' ref-local';
-        icon = '⑂ ';
-        break;
-      case 'remote':
-        cls += ' ref-remote';
-        icon = '';
-        break;
-      case 'tag':
-        cls += ' ref-tag-label';
-        icon = '▷ ';
-        break;
-    }
-    return `<span class="${cls}">${icon}${escapeHtml(ref.name)}</span>`;
-  }).join('');
+  const refTags = commit.refs
+    .map((ref) => {
+      let cls = "ref-tag";
+      let icon = "";
+      switch (ref.type) {
+        case "head":
+          cls += " ref-head";
+          break;
+        case "local":
+          cls += " ref-local";
+          icon = "⑂ ";
+          break;
+        case "remote":
+          cls += " ref-remote";
+          icon = "";
+          break;
+        case "tag":
+          cls += " ref-tag-label";
+          icon = "▷ ";
+          break;
+      }
+      return `<span class="${cls}">${icon}${escapeHtml(ref.name)}</span>`;
+    })
+    .join("");
 
   const date = formatDate(commit.authorTimestamp);
 
   return `
-    <div class="commit-row ${isSelected ? 'selected' : ''}"
+    <div class="commit-row ${isSelected ? "selected" : ""}"
       data-hash="${commit.hash}"
       style="position: absolute; top: ${y}px; height: 28px; left: 0; right: 0;">
       <div class="col-graph" style="min-width: ${Math.max(graphWidth, 50)}px">${graphSvg}</div>
@@ -279,34 +313,35 @@ function renderCommitRow(commit: CommitInfo, _index: number, isSelected: boolean
 }
 
 function renderBranchTree(): void {
-  const container = document.getElementById('branch-tree');
+  const container = document.getElementById("branch-tree");
   if (!container) return;
 
   const tree = buildBranchTree();
-  container.innerHTML = tree.map(node => renderTreeNode(node, 0)).join('');
+  container.innerHTML = tree.map((node) => renderTreeNode(node, 0)).join("");
 
-  container.querySelectorAll('.tree-node-label').forEach(el => {
-    el.addEventListener('click', () => {
+  container.querySelectorAll(".tree-node-label").forEach((el) => {
+    el.addEventListener("click", () => {
       const name = (el as HTMLElement).dataset.branch;
-      if (name) {
-        state.filter.branch = name === '__all__' ? undefined : name;
-        vscode.postMessage({ type: 'fetch-log', filter: state.filter });
+      const nodeType = (el as HTMLElement).dataset.nodeType;
+      if (name && nodeType !== "group") {
+        state.filter.branch = name === "__all__" ? undefined : name;
+        vscode.postMessage({ type: "fetch-log", filter: state.filter });
       }
     });
-    el.addEventListener('contextmenu', (e) => {
+    el.addEventListener("contextmenu", (e) => {
       e.preventDefault();
       const name = (el as HTMLElement).dataset.branch;
-      if (name && name !== '__all__') {
+      if (name && name !== "__all__") {
         showBranchContextMenu(e as MouseEvent, name);
       }
     });
   });
 
-  container.querySelectorAll('.tree-toggle').forEach(el => {
-    el.addEventListener('click', (e) => {
+  container.querySelectorAll(".tree-toggle").forEach((el) => {
+    el.addEventListener("click", (e) => {
       e.stopPropagation();
-      const parent = (el as HTMLElement).closest('.tree-node')!;
-      parent.classList.toggle('collapsed');
+      const parent = (el as HTMLElement).closest(".tree-node")!;
+      parent.classList.toggle("collapsed");
     });
   });
 }
@@ -318,53 +353,53 @@ function buildBranchTree(): BranchTreeNode[] {
   // HEAD
   tree.push({
     name: `HEAD (${state.currentBranch})`,
-    fullPath: '__all__',
-    type: 'head',
+    fullPath: "__all__",
+    type: "head",
   });
 
   // Local branches
-  const localBranches = state.branches.filter(b => !b.remote);
+  const localBranches = state.branches.filter((b) => !b.remote);
   const localFiltered = searchText
-    ? localBranches.filter(b => b.name.toLowerCase().includes(searchText))
+    ? localBranches.filter((b) => b.name.toLowerCase().includes(searchText))
     : localBranches;
 
-  const localGroup = buildGroupedNodes(localFiltered, 'local');
+  const localGroup = buildGroupedNodes(localFiltered, "local");
   tree.push({
-    name: 'Local',
-    fullPath: 'local',
-    type: 'group',
+    name: "Local",
+    fullPath: "local",
+    type: "group",
     children: localGroup,
     expanded: true,
   });
 
   // Remote branches
-  const remoteBranches = state.branches.filter(b => !!b.remote);
+  const remoteBranches = state.branches.filter((b) => !!b.remote);
   const remoteFiltered = searchText
-    ? remoteBranches.filter(b => b.name.toLowerCase().includes(searchText))
+    ? remoteBranches.filter((b) => b.name.toLowerCase().includes(searchText))
     : remoteBranches;
 
-  const remoteGroup = buildGroupedNodes(remoteFiltered, 'remote');
+  const remoteGroup = buildGroupedNodes(remoteFiltered, "remote");
   tree.push({
-    name: 'Remote',
-    fullPath: 'remote',
-    type: 'group',
+    name: "Remote",
+    fullPath: "remote",
+    type: "group",
     children: remoteGroup,
     expanded: false,
   });
 
   // Tags
   const tagsFiltered = searchText
-    ? state.tags.filter(t => t.name.toLowerCase().includes(searchText))
+    ? state.tags.filter((t) => t.name.toLowerCase().includes(searchText))
     : state.tags;
 
   tree.push({
-    name: 'Tags',
-    fullPath: 'tags',
-    type: 'group',
-    children: tagsFiltered.map(t => ({
+    name: "Tags",
+    fullPath: "tags",
+    type: "group",
+    children: tagsFiltered.map((t) => ({
       name: t.name,
       fullPath: t.name,
-      type: 'tag' as const,
+      type: "tag" as const,
       tag: t,
     })),
     expanded: false,
@@ -373,17 +408,23 @@ function buildBranchTree(): BranchTreeNode[] {
   return tree;
 }
 
-function buildGroupedNodes(branches: BranchInfo[], type: 'local' | 'remote'): BranchTreeNode[] {
+function buildGroupedNodes(
+  branches: BranchInfo[],
+  type: "local" | "remote",
+): BranchTreeNode[] {
   // Group by prefix (e.g., feature/xxx → feature group)
   const groups = new Map<string, BranchInfo[]>();
   const ungrouped: BranchInfo[] = [];
 
   for (const branch of branches) {
-    const name = type === 'remote' ? branch.name.replace(/^[^/]+\//, '') : branch.name;
-    const slashIdx = name.indexOf('/');
+    const name =
+      type === "remote" ? branch.name.replace(/^[^/]+\//, "") : branch.name;
+    const slashIdx = name.indexOf("/");
     if (slashIdx !== -1) {
       const prefix = name.substring(0, slashIdx);
-      if (!groups.has(prefix)) { groups.set(prefix, []); }
+      if (!groups.has(prefix)) {
+        groups.set(prefix, []);
+      }
       groups.get(prefix)!.push(branch);
     } else {
       ungrouped.push(branch);
@@ -407,8 +448,8 @@ function buildGroupedNodes(branches: BranchInfo[], type: 'local' | 'remote'): Br
     nodes.push({
       name: prefix,
       fullPath: prefix,
-      type: 'group',
-      children: groupBranches.map(b => ({
+      type: "group",
+      children: groupBranches.map((b) => ({
         name: b.name.substring(prefix.length + 1),
         fullPath: b.name,
         type,
@@ -427,23 +468,35 @@ function renderTreeNode(node: BranchTreeNode, depth: number): string {
   const isCollapsed = !node.expanded && hasChildren;
   const isCurrent = node.branch?.current;
 
-  let icon = '';
+  let icon = "";
   switch (node.type) {
-    case 'head': icon = '<span class="tree-icon head-icon">●</span>'; break;
-    case 'local': icon = '<span class="tree-icon branch-icon">⑂</span>'; break;
-    case 'remote': icon = '<span class="tree-icon remote-icon">🌐</span>'; break;
-    case 'tag': icon = '<span class="tree-icon tag-icon">◇</span>'; break;
-    case 'group': icon = '<span class="tree-icon group-icon">📁</span>'; break;
+    case "head":
+      icon = '<span class="tree-icon head-icon">●</span>';
+      break;
+    case "local":
+      icon = '<span class="tree-icon branch-icon">⑂</span>';
+      break;
+    case "remote":
+      icon = '<span class="tree-icon remote-icon">🌐</span>';
+      break;
+    case "tag":
+      icon = '<span class="tree-icon tag-icon">◇</span>';
+      break;
+    case "group":
+      icon = '<span class="tree-icon group-icon">📁</span>';
+      break;
   }
 
   const aheadBadge = node.branch?.ahead
-    ? `<span class="ahead-badge">↑ ${node.branch.ahead}</span>` : '';
+    ? `<span class="ahead-badge">↑ ${node.branch.ahead}</span>`
+    : "";
 
   let html = `
-    <div class="tree-node ${isCollapsed ? 'collapsed' : ''}" style="padding-left: ${indent}px;">
+    <div class="tree-node ${isCollapsed ? "collapsed" : ""}" style="padding-left: ${indent}px;">
       ${hasChildren ? '<span class="tree-toggle">▶</span>' : '<span class="tree-spacer"></span>'}
-      <span class="tree-node-label ${isCurrent ? 'current-branch' : ''}"
-        data-branch="${escapeHtml(node.fullPath)}">
+      <span class="tree-node-label ${isCurrent ? "current-branch" : ""}"
+        data-branch="${escapeHtml(node.fullPath)}"
+        data-node-type="${node.type}">
         ${icon}
         <span class="tree-node-name">${escapeHtml(node.name)}</span>
         ${aheadBadge}
@@ -452,18 +505,18 @@ function renderTreeNode(node: BranchTreeNode, depth: number): string {
   `;
 
   if (hasChildren) {
-    html += `<div class="tree-children ${isCollapsed ? 'hidden' : ''}">`;
+    html += `<div class="tree-children ${isCollapsed ? "hidden" : ""}">`;
     for (const child of node.children!) {
       html += renderTreeNode(child, depth + 1);
     }
-    html += '</div>';
+    html += "</div>";
   }
 
   return html;
 }
 
 function renderCommitDetail(): void {
-  const container = document.getElementById('commit-detail');
+  const container = document.getElementById("commit-detail");
   if (!container || !state.selectedCommit) return;
 
   const commit = state.selectedCommit;
@@ -475,32 +528,49 @@ function renderCommitDetail(): void {
   container.innerHTML = `
     <div class="detail-meta">
       <div class="detail-subject">${escapeHtml(commit.subject)}</div>
-      ${commit.body ? `<div class="detail-body">${escapeHtml(commit.body)}</div>` : ''}
+      ${commit.body ? `<div class="detail-body">${escapeHtml(commit.body)}</div>` : ""}
       <div class="detail-info">
         <span class="detail-hash" title="Click to copy" id="copy-hash">${commit.shortHash}</span>
         <span class="detail-author">${escapeHtml(commit.authorName)} &lt;${escapeHtml(commit.authorEmail)}&gt;</span>
         <span class="detail-date">on ${formatDateFull(commit.authorTimestamp)}</span>
-        ${commit.authorTimestamp !== commit.commitTimestamp
-          ? `<div class="detail-commit-date">committed on ${formatDateFull(commit.commitTimestamp)}</div>`
-          : ''}
+        ${
+          commit.authorTimestamp !== commit.commitTimestamp
+            ? `<div class="detail-commit-date">committed on ${formatDateFull(commit.commitTimestamp)}</div>`
+            : ""
+        }
       </div>
       <div class="detail-refs">
-        ${commit.refs.map(ref => {
-          let cls = 'ref-tag';
-          switch (ref.type) {
-            case 'head': cls += ' ref-head'; break;
-            case 'local': cls += ' ref-local'; break;
-            case 'remote': cls += ' ref-remote'; break;
-            case 'tag': cls += ' ref-tag-label'; break;
-          }
-          return `<span class="${cls}">${escapeHtml(ref.name)}</span>`;
-        }).join('')}
+        ${commit.refs
+          .map((ref) => {
+            let cls = "ref-tag";
+            switch (ref.type) {
+              case "head":
+                cls += " ref-head";
+                break;
+              case "local":
+                cls += " ref-local";
+                break;
+              case "remote":
+                cls += " ref-remote";
+                break;
+              case "tag":
+                cls += " ref-tag-label";
+                break;
+            }
+            return `<span class="${cls}">${escapeHtml(ref.name)}</span>`;
+          })
+          .join("")}
       </div>
-      ${commit.parents.length > 0
-        ? `<div class="detail-parents">Parent: ${commit.parents.map(p =>
-            `<span class="parent-link" data-hash="${p}">${p.substring(0, 8)}</span>`
-          ).join(', ')}</div>`
-        : ''}
+      ${
+        commit.parents.length > 0
+          ? `<div class="detail-parents">Parent: ${commit.parents
+              .map(
+                (p) =>
+                  `<span class="parent-link" data-hash="${p}">${p.substring(0, 8)}</span>`,
+              )
+              .join(", ")}</div>`
+          : ""
+      }
     </div>
     <div class="detail-files">
       <div class="files-header">
@@ -517,22 +587,22 @@ function renderCommitDetail(): void {
   `;
 
   // Setup handlers
-  document.getElementById('copy-hash')?.addEventListener('click', () => {
-    vscode.postMessage({ type: 'copy-to-clipboard', text: commit.hash });
+  document.getElementById("copy-hash")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "copy-to-clipboard", text: commit.hash });
   });
 
-  container.querySelectorAll('.parent-link').forEach(el => {
-    el.addEventListener('click', () => {
+  container.querySelectorAll(".parent-link").forEach((el) => {
+    el.addEventListener("click", () => {
       const hash = (el as HTMLElement).dataset.hash!;
       selectCommit(hash);
     });
   });
 
-  container.querySelectorAll('.file-node').forEach(el => {
-    el.addEventListener('click', () => {
+  container.querySelectorAll(".file-node").forEach((el) => {
+    el.addEventListener("click", () => {
       const path = (el as HTMLElement).dataset.path!;
       vscode.postMessage({
-        type: 'open-diff',
+        type: "open-diff",
         hash: commit.hash,
         filePath: path,
       });
@@ -550,15 +620,21 @@ interface FileTreeNode {
 }
 
 function buildFileTree(files: FileChange[]): FileTreeNode[] {
-  const root: FileTreeNode = { name: '', path: '', isDir: true, children: [], fileCount: 0 };
+  const root: FileTreeNode = {
+    name: "",
+    path: "",
+    isDir: true,
+    children: [],
+    fileCount: 0,
+  };
 
   for (const file of files) {
-    const parts = file.path.split('/');
+    const parts = file.path.split("/");
     let current = root;
-    let pathSoFar = '';
+    let pathSoFar = "";
 
     for (let i = 0; i < parts.length; i++) {
-      pathSoFar += (i > 0 ? '/' : '') + parts[i];
+      pathSoFar += (i > 0 ? "/" : "") + parts[i];
       const isLast = i === parts.length - 1;
 
       if (isLast) {
@@ -571,9 +647,17 @@ function buildFileTree(files: FileChange[]): FileTreeNode[] {
           fileCount: 0,
         });
       } else {
-        let existing = current.children.find(c => c.name === parts[i] && c.isDir);
+        let existing = current.children.find(
+          (c) => c.name === parts[i] && c.isDir,
+        );
         if (!existing) {
-          existing = { name: parts[i], path: pathSoFar, isDir: true, children: [], fileCount: 0 };
+          existing = {
+            name: parts[i],
+            path: pathSoFar,
+            isDir: true,
+            children: [],
+            fileCount: 0,
+          };
           current.children.push(existing);
         }
         current = existing;
@@ -591,14 +675,16 @@ function buildFileTree(files: FileChange[]): FileTreeNode[] {
 
   // Collapse single-child directories
   function collapse(nodes: FileTreeNode[]): FileTreeNode[] {
-    return nodes.map(node => {
+    return nodes.map((node) => {
       if (node.isDir && node.children.length === 1 && node.children[0].isDir) {
         const child = node.children[0];
-        return collapse([{
-          ...child,
-          name: `${node.name}/${child.name}`,
-          fileCount: child.fileCount,
-        }])[0];
+        return collapse([
+          {
+            ...child,
+            name: `${node.name}/${child.name}`,
+            fileCount: child.fileCount,
+          },
+        ])[0];
       }
       if (node.isDir) {
         node.children = collapse(node.children);
@@ -611,52 +697,86 @@ function buildFileTree(files: FileChange[]): FileTreeNode[] {
 }
 
 function renderFileTree(nodes: FileTreeNode[], depth: number): string {
-  return nodes.map(node => {
-    const indent = depth * 16;
-    if (node.isDir) {
-      return `
+  return nodes
+    .map((node) => {
+      const indent = depth * 16;
+      if (node.isDir) {
+        return `
         <div class="tree-dir" style="padding-left: ${indent}px;">
           <span class="tree-toggle">▼</span>
           <span class="dir-icon">📁</span>
           <span class="dir-name">${escapeHtml(node.name)}</span>
-          <span class="file-count">${node.fileCount} file${node.fileCount > 1 ? 's' : ''}</span>
+          <span class="file-count">${node.fileCount} file${node.fileCount > 1 ? "s" : ""}</span>
         </div>
         <div class="tree-children">${renderFileTree(node.children, depth + 1)}</div>
       `;
-    }
-    const statusClass = `file-status-${node.file?.status || 'modified'}`;
-    return `
+      }
+      const statusClass = `file-status-${node.file?.status || "modified"}`;
+      return `
       <div class="file-node ${statusClass}" style="padding-left: ${indent}px;"
         data-path="${escapeHtml(node.path)}">
         <span class="file-icon">${getFileIcon(node.name)}</span>
         <span class="file-name">${escapeHtml(node.name)}</span>
       </div>
     `;
-  }).join('');
+    })
+    .join("");
 }
 
 // ── Context Menus ──
 
 function showCommitContextMenu(e: MouseEvent, hash: string): void {
   removeContextMenu();
-  const commit = state.commits.find(c => c.hash === hash);
+  const commit = state.commits.find((c) => c.hash === hash);
   if (!commit) return;
 
   const items = [
-    { label: 'Copy Commit Hash', action: () => vscode.postMessage({ type: 'copy-to-clipboard', text: hash }) },
-    { label: 'Copy Commit Message', action: () => vscode.postMessage({ type: 'copy-to-clipboard', text: commit.subject }) },
-    { label: '─', action: () => {} },
-    { label: 'Create Branch from Here...', action: () => createBranchFromCommit(hash) },
-    { label: 'Checkout This Commit', action: () => vscode.postMessage({ type: 'checkout-branch', name: hash }) },
-    { label: '─', action: () => {} },
-    { label: 'Cherry-Pick', action: () => vscode.postMessage({ type: 'cherry-pick', hash }) },
-    { label: 'Revert Commit', action: () => vscode.postMessage({ type: 'revert-commit', hash }) },
-    { label: '─', action: () => {} },
-    { label: 'Reset Current Branch → Soft', action: () => vscode.postMessage({ type: 'reset-to-commit', hash, mode: 'soft' }) },
-    { label: 'Reset Current Branch → Mixed', action: () => vscode.postMessage({ type: 'reset-to-commit', hash, mode: 'mixed' }) },
-    { label: 'Reset Current Branch → Hard', action: () => vscode.postMessage({ type: 'reset-to-commit', hash, mode: 'hard' }) },
-    { label: '─', action: () => {} },
-    { label: 'Create Tag...', action: () => createTagAtCommit(hash) },
+    {
+      label: "Copy Commit Hash",
+      action: () =>
+        vscode.postMessage({ type: "copy-to-clipboard", text: hash }),
+    },
+    {
+      label: "Copy Commit Message",
+      action: () =>
+        vscode.postMessage({ type: "copy-to-clipboard", text: commit.subject }),
+    },
+    { label: "─", action: () => {} },
+    {
+      label: "Create Branch from Here...",
+      action: () => createBranchFromCommit(hash),
+    },
+    {
+      label: "Checkout This Commit",
+      action: () => vscode.postMessage({ type: "checkout-branch", name: hash }),
+    },
+    { label: "─", action: () => {} },
+    {
+      label: "Cherry-Pick",
+      action: () => vscode.postMessage({ type: "cherry-pick", hash }),
+    },
+    {
+      label: "Revert Commit",
+      action: () => vscode.postMessage({ type: "revert-commit", hash }),
+    },
+    { label: "─", action: () => {} },
+    {
+      label: "Reset Current Branch → Soft",
+      action: () =>
+        vscode.postMessage({ type: "reset-to-commit", hash, mode: "soft" }),
+    },
+    {
+      label: "Reset Current Branch → Mixed",
+      action: () =>
+        vscode.postMessage({ type: "reset-to-commit", hash, mode: "mixed" }),
+    },
+    {
+      label: "Reset Current Branch → Hard",
+      action: () =>
+        vscode.postMessage({ type: "reset-to-commit", hash, mode: "hard" }),
+    },
+    { label: "─", action: () => {} },
+    { label: "Create Tag...", action: () => createTagAtCommit(hash) },
   ];
 
   showContextMenu(e.clientX, e.clientY, items);
@@ -665,30 +785,49 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
 function showBranchContextMenu(e: MouseEvent, branchName: string): void {
   removeContextMenu();
   const items = [
-    { label: 'Checkout', action: () => vscode.postMessage({ type: 'checkout-branch', name: branchName }) },
-    { label: 'New Branch from Here...', action: () => createBranchFromCommit(branchName) },
-    { label: '─', action: () => {} },
-    { label: 'Delete Branch', action: () => vscode.postMessage({ type: 'delete-branch', name: branchName, force: false }) },
+    {
+      label: "Checkout",
+      action: () =>
+        vscode.postMessage({ type: "checkout-branch", name: branchName }),
+    },
+    {
+      label: "New Branch from Here...",
+      action: () => createBranchFromCommit(branchName),
+    },
+    { label: "─", action: () => {} },
+    {
+      label: "Delete Branch",
+      action: () =>
+        vscode.postMessage({
+          type: "delete-branch",
+          name: branchName,
+          force: false,
+        }),
+    },
   ];
   showContextMenu(e.clientX, e.clientY, items);
 }
 
-function showContextMenu(x: number, y: number, items: { label: string; action: () => void }[]): void {
-  const menu = document.createElement('div');
-  menu.className = 'context-menu';
+function showContextMenu(
+  x: number,
+  y: number,
+  items: { label: string; action: () => void }[],
+): void {
+  const menu = document.createElement("div");
+  menu.className = "context-menu";
   menu.style.left = `${x}px`;
   menu.style.top = `${y}px`;
 
   for (const item of items) {
-    if (item.label === '─') {
-      const sep = document.createElement('div');
-      sep.className = 'context-menu-separator';
+    if (item.label === "─") {
+      const sep = document.createElement("div");
+      sep.className = "context-menu-separator";
       menu.appendChild(sep);
     } else {
-      const el = document.createElement('div');
-      el.className = 'context-menu-item';
+      const el = document.createElement("div");
+      el.className = "context-menu-item";
       el.textContent = item.label;
-      el.addEventListener('click', () => {
+      el.addEventListener("click", () => {
         removeContextMenu();
         item.action();
       });
@@ -697,66 +836,73 @@ function showContextMenu(x: number, y: number, items: { label: string; action: (
   }
 
   document.body.appendChild(menu);
-  document.addEventListener('click', removeContextMenu, { once: true });
+  document.addEventListener("click", removeContextMenu, { once: true });
 }
 
 function removeContextMenu(): void {
-  document.querySelector('.context-menu')?.remove();
+  document.querySelector(".context-menu")?.remove();
 }
 
 function createBranchFromCommit(from: string): void {
-  const name = prompt('New branch name:');
+  const name = prompt("New branch name:");
   if (name) {
-    vscode.postMessage({ type: 'create-branch', name, from });
+    vscode.postMessage({ type: "create-branch", name, from });
   }
 }
 
 function createTagAtCommit(hash: string): void {
-  const name = prompt('Tag name:');
+  const name = prompt("Tag name:");
   if (name) {
-    vscode.postMessage({ type: 'create-tag', name, hash });
+    vscode.postMessage({ type: "create-tag", name, hash });
   }
 }
 
 // ── Filter Handlers ──
 
 function setupFilterHandlers(): void {
-  document.getElementById('text-filter')?.addEventListener('input', debounce((e: Event) => {
-    state.filter.text = (e.target as HTMLInputElement).value || undefined;
-    vscode.postMessage({ type: 'fetch-log', filter: state.filter });
-  }, 500));
+  document.getElementById("text-filter")?.addEventListener(
+    "input",
+    debounce((e: Event) => {
+      state.filter.text = (e.target as HTMLInputElement).value || undefined;
+      vscode.postMessage({ type: "fetch-log", filter: state.filter });
+    }, 500),
+  );
 
-  document.getElementById('btn-regex')?.addEventListener('click', () => {
+  document.getElementById("btn-regex")?.addEventListener("click", () => {
     state.filter.textRegex = !state.filter.textRegex;
-    vscode.postMessage({ type: 'fetch-log', filter: state.filter });
+    vscode.postMessage({ type: "fetch-log", filter: state.filter });
     render();
   });
 
-  document.getElementById('btn-case')?.addEventListener('click', () => {
+  document.getElementById("btn-case")?.addEventListener("click", () => {
     state.filter.textCaseSensitive = !state.filter.textCaseSensitive;
-    vscode.postMessage({ type: 'fetch-log', filter: state.filter });
+    vscode.postMessage({ type: "fetch-log", filter: state.filter });
     render();
   });
 
-  document.getElementById('branch-filter')?.addEventListener('change', (e) => {
+  document.getElementById("branch-filter")?.addEventListener("change", (e) => {
     state.filter.branch = (e.target as HTMLSelectElement).value || undefined;
-    vscode.postMessage({ type: 'fetch-log', filter: state.filter });
+    vscode.postMessage({ type: "fetch-log", filter: state.filter });
   });
 
-  document.getElementById('date-filter')?.addEventListener('change', (e) => {
+  document.getElementById("date-filter")?.addEventListener("change", (e) => {
     const val = (e.target as HTMLSelectElement).value;
     const now = new Date();
     switch (val) {
-      case 'today':
-        state.filter.dateFrom = new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString();
+      case "today":
+        state.filter.dateFrom = new Date(
+          now.getFullYear(),
+          now.getMonth(),
+          now.getDate(),
+        ).toISOString();
         break;
-      case 'week': {
+      case "week": {
         const d = new Date(now);
         d.setDate(d.getDate() - 7);
         state.filter.dateFrom = d.toISOString();
         break;
       }
-      case 'month': {
+      case "month": {
         const d = new Date(now);
         d.setMonth(d.getMonth() - 1);
         state.filter.dateFrom = d.toISOString();
@@ -765,16 +911,16 @@ function setupFilterHandlers(): void {
       default:
         state.filter.dateFrom = undefined;
     }
-    vscode.postMessage({ type: 'fetch-log', filter: state.filter });
+    vscode.postMessage({ type: "fetch-log", filter: state.filter });
   });
 
-  document.getElementById('btn-refresh')?.addEventListener('click', () => {
-    vscode.postMessage({ type: 'refresh' });
+  document.getElementById("btn-refresh")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "refresh" });
   });
 }
 
 function setupBranchSearch(): void {
-  document.getElementById('branch-search')?.addEventListener('input', (e) => {
+  document.getElementById("branch-search")?.addEventListener("input", (e) => {
     state.branchSearchText = (e.target as HTMLInputElement).value;
     renderBranchTree();
   });
@@ -783,29 +929,36 @@ function setupBranchSearch(): void {
 // ── Resize Handles ──
 
 function setupResizeHandles(): void {
-  const leftHandle = document.getElementById('resize-left');
-  const rightHandle = document.getElementById('resize-right');
-  const branchPanel = document.getElementById('branch-panel');
-  const detailPanel = document.getElementById('detail-panel');
+  const leftHandle = document.getElementById("resize-left");
+  const rightHandle = document.getElementById("resize-right");
+  const branchPanel = document.getElementById("branch-panel");
+  const detailPanel = document.getElementById("detail-panel");
 
   if (leftHandle && branchPanel) {
-    setupResize(leftHandle, branchPanel, 'width', 100, 400);
+    setupResize(leftHandle, branchPanel, "width", 100, 400);
   }
   if (rightHandle && detailPanel) {
-    setupResize(rightHandle, detailPanel, 'width', 200, 600, true);
+    setupResize(rightHandle, detailPanel, "width", 200, 600, true);
   }
 }
 
-function setupResize(handle: HTMLElement, panel: HTMLElement, prop: string, min: number, max: number, reverse = false): void {
+function setupResize(
+  handle: HTMLElement,
+  panel: HTMLElement,
+  prop: string,
+  min: number,
+  max: number,
+  reverse = false,
+): void {
   let startX: number;
   let startWidth: number;
 
-  handle.addEventListener('mousedown', (e: MouseEvent) => {
+  handle.addEventListener("mousedown", (e: MouseEvent) => {
     startX = e.clientX;
     startWidth = panel.getBoundingClientRect().width;
-    document.addEventListener('mousemove', onMouseMove);
-    document.addEventListener('mouseup', onMouseUp);
-    document.body.style.cursor = 'col-resize';
+    document.addEventListener("mousemove", onMouseMove);
+    document.addEventListener("mouseup", onMouseUp);
+    document.body.style.cursor = "col-resize";
     e.preventDefault();
   });
 
@@ -818,19 +971,19 @@ function setupResize(handle: HTMLElement, panel: HTMLElement, prop: string, min:
   }
 
   function onMouseUp() {
-    document.removeEventListener('mousemove', onMouseMove);
-    document.removeEventListener('mouseup', onMouseUp);
-    document.body.style.cursor = '';
+    document.removeEventListener("mousemove", onMouseMove);
+    document.removeEventListener("mouseup", onMouseUp);
+    document.body.style.cursor = "";
   }
 }
 
 // ── Helpers ──
 
 function selectCommit(hash: string): void {
-  const commit = state.commits.find(c => c.hash === hash);
+  const commit = state.commits.find((c) => c.hash === hash);
   if (commit) {
     state.selectedCommit = commit;
-    vscode.postMessage({ type: 'fetch-commit-detail', hash });
+    vscode.postMessage({ type: "fetch-commit-detail", hash });
     // Re-render commit list to update selection
     renderCommitList();
   }
@@ -841,7 +994,7 @@ function formatDate(timestamp: number): string {
   const now = new Date();
   const diffMs = now.getTime() - date.getTime();
   const diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
-  const time = `${date.getHours().toString().padStart(2, '0')}:${date.getMinutes().toString().padStart(2, '0')}`;
+  const time = `${date.getHours().toString().padStart(2, "0")}:${date.getMinutes().toString().padStart(2, "0")}`;
 
   if (diffDays === 0) return `Today ${time}`;
   if (diffDays === 1) return `Yesterday ${time}`;
@@ -850,36 +1003,50 @@ function formatDate(timestamp: number): string {
 
 function formatDateFull(timestamp: number): string {
   const date = new Date(timestamp * 1000);
-  return `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()} at ${date.getHours().toString().padStart(2, '0')}:${date.getMinutes().toString().padStart(2, '0')}`;
+  return `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()} at ${date.getHours().toString().padStart(2, "0")}:${date.getMinutes().toString().padStart(2, "0")}`;
 }
 
 function getFileIcon(name: string): string {
-  const ext = name.split('.').pop()?.toLowerCase();
+  const ext = name.split(".").pop()?.toLowerCase();
   switch (ext) {
-    case 'ts': case 'tsx': return '📘';
-    case 'js': case 'jsx': return '📒';
-    case 'dart': return '🔵';
-    case 'json': return '📋';
-    case 'md': return '📝';
-    case 'css': case 'scss': return '🎨';
-    case 'html': return '🌐';
-    case 'svg': return '🖼️';
-    case 'yaml': case 'yml': return '⚙️';
-    default: return '📄';
+    case "ts":
+    case "tsx":
+      return "📘";
+    case "js":
+    case "jsx":
+      return "📒";
+    case "dart":
+      return "🔵";
+    case "json":
+      return "📋";
+    case "md":
+      return "📝";
+    case "css":
+    case "scss":
+      return "🎨";
+    case "html":
+      return "🌐";
+    case "svg":
+      return "🖼️";
+    case "yaml":
+    case "yml":
+      return "⚙️";
+    default:
+      return "📄";
   }
 }
 
 function escapeHtml(text: string): string {
-  const div = document.createElement('div');
+  const div = document.createElement("div");
   div.textContent = text;
-  return div.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  return div.innerHTML.replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
 function showError(message: string): void {
-  const root = document.getElementById('root');
+  const root = document.getElementById("root");
   if (root) {
-    const errEl = document.createElement('div');
-    errEl.className = 'error-toast';
+    const errEl = document.createElement("div");
+    errEl.className = "error-toast";
     errEl.textContent = message;
     root.appendChild(errEl);
     setTimeout(() => errEl.remove(), 5000);
@@ -887,11 +1054,11 @@ function showError(message: string): void {
 }
 
 function renderLoading(): void {
-  const existing = document.querySelector('.loading-bar');
+  const existing = document.querySelector(".loading-bar");
   if (state.loading && !existing) {
-    const bar = document.createElement('div');
-    bar.className = 'loading-bar';
-    document.getElementById('root')?.prepend(bar);
+    const bar = document.createElement("div");
+    bar.className = "loading-bar";
+    document.getElementById("root")?.prepend(bar);
   } else if (!state.loading && existing) {
     existing.remove();
   }

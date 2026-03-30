@@ -1,22 +1,22 @@
-import * as vscode from 'vscode';
-import { GitService } from '../git/GitService';
-import { BlameInfo } from '../types';
+import * as vscode from "vscode";
+import { GitService } from "../git/GitService";
+import { BlameInfo } from "../types";
 
 const BLAME_DECORATION_TYPE = vscode.window.createTextEditorDecorationType({
   after: {
-    margin: '0 0 0 2em',
-    color: new vscode.ThemeColor('editorCodeLens.foreground'),
+    margin: "0 0 0 2em",
+    color: new vscode.ThemeColor("editorCodeLens.foreground"),
   },
   rangeBehavior: vscode.DecorationRangeBehavior.ClosedOpen,
 });
 
 const BLAME_AGE_COLORS = [
-  'rgba(255, 140, 0, 0.15)',  // newest
-  'rgba(255, 140, 0, 0.12)',
-  'rgba(255, 140, 0, 0.09)',
-  'rgba(255, 140, 0, 0.06)',
-  'rgba(255, 140, 0, 0.03)',
-  'rgba(128, 128, 128, 0.03)', // oldest
+  "rgba(255, 140, 0, 0.15)", // newest
+  "rgba(255, 140, 0, 0.12)",
+  "rgba(255, 140, 0, 0.09)",
+  "rgba(255, 140, 0, 0.06)",
+  "rgba(255, 140, 0, 0.03)",
+  "rgba(128, 128, 128, 0.03)", // oldest
 ];
 
 export class BlameDecorationProvider {
@@ -79,7 +79,9 @@ export class BlameDecorationProvider {
 
   private async _applyBlame(editor: vscode.TextEditor): Promise<void> {
     const fsPath = editor.document.uri.fsPath;
-    if (editor.document.uri.scheme !== 'file') { return; }
+    if (editor.document.uri.scheme !== "file") {
+      return;
+    }
 
     try {
       let blames = this._cachedBlames.get(fsPath);
@@ -90,7 +92,9 @@ export class BlameDecorationProvider {
 
       // Calculate age range for coloring
       const now = Date.now() / 1000;
-      const timestamps = blames.filter(b => !b.isUncommitted).map(b => b.authorTimestamp);
+      const timestamps = blames
+        .filter((b) => !b.isUncommitted)
+        .map((b) => b.authorTimestamp);
       const minTime = Math.min(...timestamps);
       const maxTime = Math.max(...timestamps);
       const timeRange = maxTime - minTime || 1;
@@ -103,9 +107,13 @@ export class BlameDecorationProvider {
       }
 
       for (const [lineIdx, blame] of seen) {
-        if (lineIdx >= editor.document.lineCount) { continue; }
+        if (lineIdx >= editor.document.lineCount) {
+          continue;
+        }
 
-        const ageRatio = blame.isUncommitted ? 0 : (blame.authorTimestamp - minTime) / timeRange;
+        const ageRatio = blame.isUncommitted
+          ? 0
+          : (blame.authorTimestamp - minTime) / timeRange;
         const colorIdx = Math.min(
           Math.floor((1 - ageRatio) * (BLAME_AGE_COLORS.length - 1)),
           BLAME_AGE_COLORS.length - 1,
@@ -113,7 +121,7 @@ export class BlameDecorationProvider {
 
         const date = this._formatDate(blame.authorTimestamp);
         const text = blame.isUncommitted
-          ? '  Not Committed Yet'
+          ? "  Not Committed Yet"
           : `  ${blame.authorName}, ${date} • ${blame.summary}`;
 
         const range = new vscode.Range(lineIdx, 0, lineIdx, 0);
@@ -143,27 +151,31 @@ export class BlameDecorationProvider {
     const diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
 
     if (diffDays === 0) {
-      return `Today ${date.getHours().toString().padStart(2, '0')}:${date.getMinutes().toString().padStart(2, '0')}`;
+      return `Today ${date.getHours().toString().padStart(2, "0")}:${date.getMinutes().toString().padStart(2, "0")}`;
     }
     if (diffDays === 1) {
-      return `Yesterday ${date.getHours().toString().padStart(2, '0')}:${date.getMinutes().toString().padStart(2, '0')}`;
+      return `Yesterday ${date.getHours().toString().padStart(2, "0")}:${date.getMinutes().toString().padStart(2, "0")}`;
     }
     return `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()}`;
   }
 
   private _buildHoverMessage(blame: BlameInfo): vscode.MarkdownString {
     if (blame.isUncommitted) {
-      return new vscode.MarkdownString('*Not Committed Yet*');
+      return new vscode.MarkdownString("*Not Committed Yet*");
     }
     const md = new vscode.MarkdownString();
     md.appendMarkdown(`**${this._escapeMarkdown(blame.summary)}**\n\n`);
-    md.appendMarkdown(`\`${blame.shortHash}\` by ${this._escapeMarkdown(blame.authorName)}\n\n`);
-    md.appendMarkdown(`${new Date(blame.authorTimestamp * 1000).toLocaleString()}`);
+    md.appendMarkdown(
+      `\`${blame.shortHash}\` by ${this._escapeMarkdown(blame.authorName)}\n\n`,
+    );
+    md.appendMarkdown(
+      `${new Date(blame.authorTimestamp * 1000).toLocaleString()}`,
+    );
     return md;
   }
 
   private _escapeMarkdown(text: string): string {
-    return text.replace(/[*_`[\]]/g, '\\$&');
+    return text.replace(/[*_`[\]]/g, "\\$&");
   }
 
   dispose(): void {

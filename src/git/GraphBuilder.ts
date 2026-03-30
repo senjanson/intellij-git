@@ -1,4 +1,4 @@
-import { CommitInfo, GraphColumn } from '../types';
+import { CommitInfo, GraphColumn } from "../types";
 
 const MAX_COLORS = 8;
 
@@ -8,7 +8,9 @@ const MAX_COLORS = 8;
  */
 export class GraphBuilder {
   static buildGraph(commits: CommitInfo[]): CommitInfo[] {
-    if (commits.length === 0) { return commits; }
+    if (commits.length === 0) {
+      return commits;
+    }
 
     // Active lanes: each lane tracks a commit hash we're expecting to see
     let lanes: (string | null)[] = [];
@@ -39,15 +41,34 @@ export class GraphBuilder {
       }
       const commitColor = laneColors.get(hash)!;
 
+      // Find all other lanes also pointing to this commit (fork convergence)
+      const convergingLanes: number[] = [];
+      for (let i = 0; i < lanes.length; i++) {
+        if (i !== commitLane && lanes[i] === hash) {
+          convergingLanes.push(i);
+        }
+      }
+
       // Build columns for this row
       const columns: GraphColumn[] = [];
       for (let col = 0; col < lanes.length; col++) {
         if (col === commitLane) {
-          columns.push({ type: 'commit', color: commitColor });
+          columns.push({ type: "commit", color: commitColor });
+        } else if (convergingLanes.includes(col)) {
+          // Another lane converges to this commit (branch fork point)
+          const convergingColor = laneColors.get(lanes[col]!) ?? commitColor;
+          columns.push({
+            type: col < commitLane ? "merge-right" : "merge-left",
+            color: convergingColor,
+          });
+          lanes[col] = null;
         } else if (lanes[col] !== null) {
-          columns.push({ type: 'pass-through', color: laneColors.get(lanes[col]!) ?? 0 });
+          columns.push({
+            type: "pass-through",
+            color: laneColors.get(lanes[col]!) ?? 0,
+          });
         } else {
-          columns.push({ type: 'empty', color: 0 });
+          columns.push({ type: "empty", color: 0 });
         }
       }
 
@@ -82,9 +103,15 @@ export class GraphBuilder {
             }
             // Add merge line
             if (targetLane < columns.length) {
-              columns[targetLane] = { type: 'merge-right', color: laneColors.get(parentHash)! };
+              columns[targetLane] = {
+                type: "merge-right",
+                color: laneColors.get(parentHash)!,
+              };
             } else {
-              columns.push({ type: 'merge-right', color: laneColors.get(parentHash)! });
+              columns.push({
+                type: "merge-right",
+                color: laneColors.get(parentHash)!,
+              });
             }
           }
         }

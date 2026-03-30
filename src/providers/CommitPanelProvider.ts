@@ -1,14 +1,11 @@
-import * as vscode from 'vscode';
-import * as path from 'path';
-import { GitService } from '../git/GitService';
-import { getNonce } from '../utils/nonce';
-import {
-  WebviewToExtensionMessage,
-  ExtensionToWebviewMessage,
-} from '../types';
+import * as vscode from "vscode";
+import * as path from "path";
+import { GitService } from "../git/GitService";
+import { getNonce } from "../utils/nonce";
+import { WebviewToExtensionMessage, ExtensionToWebviewMessage } from "../types";
 
 export class CommitPanelProvider implements vscode.WebviewViewProvider {
-  public static readonly viewType = 'intellijGit.commitPanel';
+  public static readonly viewType = "intellijGit.commitPanel";
   private _view?: vscode.WebviewView;
 
   constructor(
@@ -26,15 +23,17 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
     webviewView.webview.options = {
       enableScripts: true,
       localResourceRoots: [
-        vscode.Uri.joinPath(this._extensionUri, 'dist'),
-        vscode.Uri.joinPath(this._extensionUri, 'resources'),
+        vscode.Uri.joinPath(this._extensionUri, "dist"),
+        vscode.Uri.joinPath(this._extensionUri, "resources"),
       ],
     };
 
     webviewView.webview.html = this._getHtml(webviewView.webview);
-    webviewView.webview.onDidReceiveMessage((msg: WebviewToExtensionMessage) => {
-      this._handleMessage(msg);
-    });
+    webviewView.webview.onDidReceiveMessage(
+      (msg: WebviewToExtensionMessage) => {
+        this._handleMessage(msg);
+      },
+    );
   }
 
   async refresh(): Promise<void> {
@@ -43,84 +42,87 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
 
   private async _handleMessage(msg: WebviewToExtensionMessage): Promise<void> {
     switch (msg.type) {
-      case 'webview-ready':
-      case 'refresh':
-      case 'fetch-status':
+      case "webview-ready":
+      case "refresh":
+      case "fetch-status":
         await this._loadStatus();
         break;
 
-      case 'stage-file':
+      case "stage-file":
         await this._gitService.stageFile(msg.path);
         await this._loadStatus();
         break;
 
-      case 'unstage-file':
+      case "unstage-file":
         await this._gitService.unstageFile(msg.path);
         await this._loadStatus();
         break;
 
-      case 'stage-all':
+      case "stage-all":
         await this._gitService.stageAll();
         await this._loadStatus();
         break;
 
-      case 'unstage-all':
+      case "unstage-all":
         await this._gitService.unstageAll();
         await this._loadStatus();
         break;
 
-      case 'revert-file': {
+      case "revert-file": {
         const confirm = await vscode.window.showWarningMessage(
           `Revert changes to ${msg.path}? This cannot be undone.`,
           { modal: true },
-          'Revert',
+          "Revert",
         );
-        if (confirm === 'Revert') {
+        if (confirm === "Revert") {
           await this._gitService.revertFile(msg.path);
           await this._loadStatus();
         }
         break;
       }
 
-      case 'commit':
+      case "commit":
         try {
           if (!msg.message.trim()) {
-            vscode.window.showErrorMessage('Commit message cannot be empty');
+            vscode.window.showErrorMessage("Commit message cannot be empty");
             return;
           }
           const hash = await this._gitService.commit(msg.message, msg.amend);
-          this._postMessage({ type: 'commit-success', hash });
+          this._postMessage({ type: "commit-success", hash });
           await this._loadStatus();
           vscode.window.showInformationMessage(`Committed: ${hash}`);
         } catch (e: any) {
-          this._postMessage({ type: 'commit-error', error: e.message });
+          this._postMessage({ type: "commit-error", error: e.message });
           vscode.window.showErrorMessage(`Commit failed: ${e.message}`);
         }
         break;
 
-      case 'commit-and-push':
+      case "commit-and-push":
         try {
           if (!msg.message.trim()) {
-            vscode.window.showErrorMessage('Commit message cannot be empty');
+            vscode.window.showErrorMessage("Commit message cannot be empty");
             return;
           }
           const hash = await this._gitService.commit(msg.message, msg.amend);
           await this._gitService.push();
-          this._postMessage({ type: 'commit-success', hash });
+          this._postMessage({ type: "commit-success", hash });
           await this._loadStatus();
           vscode.window.showInformationMessage(`Committed and pushed: ${hash}`);
         } catch (e: any) {
-          this._postMessage({ type: 'commit-error', error: e.message });
+          this._postMessage({ type: "commit-error", error: e.message });
           vscode.window.showErrorMessage(`Commit & Push failed: ${e.message}`);
         }
         break;
 
-      case 'open-diff': {
+      case "open-diff": {
         const fileUri = vscode.Uri.file(
           path.join(this._gitService.workspaceRoot, msg.filePath),
         );
-        const headUri = vscode.Uri.parse(`intellij-git:${msg.filePath}?ref=HEAD`);
-        await vscode.commands.executeCommand('vscode.diff',
+        const headUri = vscode.Uri.parse(
+          `intellij-git:${msg.filePath}?ref=HEAD`,
+        );
+        await vscode.commands.executeCommand(
+          "vscode.diff",
           headUri,
           fileUri,
           `${msg.filePath} (Working Tree)`,
@@ -133,9 +135,9 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
   private async _loadStatus(): Promise<void> {
     try {
       const { staged, unstaged } = await this._gitService.getStatus();
-      this._postMessage({ type: 'staged-files-updated', staged, unstaged });
+      this._postMessage({ type: "staged-files-updated", staged, unstaged });
     } catch (e: any) {
-      this._postMessage({ type: 'error', message: e.message });
+      this._postMessage({ type: "error", message: e.message });
     }
   }
 
@@ -146,10 +148,22 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
   private _getHtml(webview: vscode.Webview): string {
     const nonce = getNonce();
     const scriptUri = webview.asWebviewUri(
-      vscode.Uri.joinPath(this._extensionUri, 'dist', 'webview', 'commit-panel', 'index.js'),
+      vscode.Uri.joinPath(
+        this._extensionUri,
+        "dist",
+        "webview",
+        "commit-panel",
+        "index.js",
+      ),
     );
     const styleUri = webview.asWebviewUri(
-      vscode.Uri.joinPath(this._extensionUri, 'dist', 'webview', 'commit-panel', 'index.css'),
+      vscode.Uri.joinPath(
+        this._extensionUri,
+        "dist",
+        "webview",
+        "commit-panel",
+        "index.css",
+      ),
     );
 
     return /* html */ `<!DOCTYPE html>

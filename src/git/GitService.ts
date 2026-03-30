@@ -1,17 +1,23 @@
-import { execFile } from 'child_process';
-import { promisify } from 'util';
-import * as path from 'path';
+import { execFile } from "child_process";
+import { promisify } from "util";
+import * as path from "path";
 import {
-  CommitInfo, BranchInfo, TagInfo, FileChange, BlameInfo,
-  LogFilter, FileStatus, RefTag
-} from '../types';
+  CommitInfo,
+  BranchInfo,
+  TagInfo,
+  FileChange,
+  BlameInfo,
+  LogFilter,
+  FileStatus,
+  RefTag,
+} from "../types";
 
 const execFileAsync = promisify(execFile);
 
 // Use ASCII control chars that are NOT null bytes (execFile rejects \x00)
 // \x1e = Record Separator, \x1f = Unit Separator
-const FIELD_SEP = '\x1f';
-const RECORD_SEP = '\x1e';
+const FIELD_SEP = "\x1f";
+const RECORD_SEP = "\x1e";
 
 // Max buffer: 50MB for large repos
 const MAX_BUFFER = 50 * 1024 * 1024;
@@ -26,27 +32,34 @@ export class GitService {
   // ── Low-level ──
 
   async git(args: string[], cwd?: string): Promise<string> {
-    const { stdout } = await execFileAsync('git', args, {
+    const { stdout } = await execFileAsync("git", args, {
       cwd: cwd || this._workspaceRoot,
       maxBuffer: MAX_BUFFER,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
     });
     return stdout;
   }
 
   // ── Log ──
 
-  async getLog(filter: LogFilter = {}): Promise<{ commits: CommitInfo[]; hasMore: boolean }> {
+  async getLog(
+    filter: LogFilter = {},
+  ): Promise<{ commits: CommitInfo[]; hasMore: boolean }> {
     const maxCount = filter.maxCount || 1000;
     // %b (body) placed LAST because it can contain any character including our separators
     const format = `${RECORD_SEP}%H${FIELD_SEP}%h${FIELD_SEP}%s${FIELD_SEP}%an${FIELD_SEP}%ae${FIELD_SEP}%aI${FIELD_SEP}%at${FIELD_SEP}%cI${FIELD_SEP}%ct${FIELD_SEP}%P${FIELD_SEP}%D${FIELD_SEP}%b`;
 
-    const args = ['log', `--format=${format}`, '--topo-order', `--max-count=${maxCount + 1}`];
+    const args = [
+      "log",
+      `--format=${format}`,
+      "--topo-order",
+      `--max-count=${maxCount + 1}`,
+    ];
 
     if (filter.branch) {
       args.push(filter.branch);
     } else {
-      args.push('--all');
+      args.push("--all");
     }
 
     if (filter.author) {
@@ -54,12 +67,12 @@ export class GitService {
     }
     if (filter.text) {
       if (filter.textRegex) {
-        args.push(`--grep=${filter.text}`, '--extended-regexp');
+        args.push(`--grep=${filter.text}`, "--extended-regexp");
       } else {
-        args.push(`--grep=${filter.text}`, '--fixed-strings');
+        args.push(`--grep=${filter.text}`, "--fixed-strings");
       }
       if (!filter.textCaseSensitive) {
-        args.push('--regexp-ignore-case');
+        args.push("--regexp-ignore-case");
       }
     }
     if (filter.dateFrom) {
@@ -69,11 +82,11 @@ export class GitService {
       args.push(`--before=${filter.dateTo}`);
     }
     if (filter.paths && filter.paths.length > 0) {
-      args.push('--', ...filter.paths);
+      args.push("--", ...filter.paths);
     }
 
     const output = await this.git(args);
-    const records = output.split(RECORD_SEP).filter(r => r.trim());
+    const records = output.split(RECORD_SEP).filter((r) => r.trim());
 
     const commits: CommitInfo[] = [];
     for (const record of records) {
@@ -94,12 +107,16 @@ export class GitService {
   private _parseLogRecord(record: string): CommitInfo | null {
     const parts = record.split(FIELD_SEP);
     // First 11 fields are fixed; everything after is body (%b) which may contain FIELD_SEP
-    if (parts.length < 12) { return null; }
+    if (parts.length < 12) {
+      return null;
+    }
 
     const hash = parts[0].trim();
-    if (!hash || hash.length < 40) { return null; }
+    if (!hash || hash.length < 40) {
+      return null;
+    }
 
-    const refs = this._parseRefs(parts[10] || '');
+    const refs = this._parseRefs(parts[10] || "");
     // Body is everything from index 11 onward, re-joined in case it contained FIELD_SEP
     const body = parts.slice(11).join(FIELD_SEP);
 
@@ -114,35 +131,39 @@ export class GitService {
       authorTimestamp: parseInt(parts[6], 10),
       commitDate: parts[7],
       commitTimestamp: parseInt(parts[8], 10),
-      parents: parts[9].trim() ? parts[9].trim().split(' ') : [],
+      parents: parts[9].trim() ? parts[9].trim().split(" ") : [],
       refs,
     };
   }
 
   private _parseRefs(refStr: string): RefTag[] {
-    if (!refStr.trim()) { return []; }
+    if (!refStr.trim()) {
+      return [];
+    }
     const tags: RefTag[] = [];
 
-    for (const part of refStr.split(',')) {
+    for (const part of refStr.split(",")) {
       const ref = part.trim();
-      if (!ref) { continue; }
+      if (!ref) {
+        continue;
+      }
 
-      if (ref.startsWith('HEAD -> ')) {
-        tags.push({ name: 'HEAD', type: 'head' });
-        tags.push({ name: ref.replace('HEAD -> ', ''), type: 'local' });
-      } else if (ref === 'HEAD') {
-        tags.push({ name: 'HEAD', type: 'head' });
-      } else if (ref.startsWith('tag: ')) {
-        tags.push({ name: ref.replace('tag: ', ''), type: 'tag' });
-      } else if (ref.includes('/')) {
-        const slashIdx = ref.indexOf('/');
+      if (ref.startsWith("HEAD -> ")) {
+        tags.push({ name: "HEAD", type: "head" });
+        tags.push({ name: ref.replace("HEAD -> ", ""), type: "local" });
+      } else if (ref === "HEAD") {
+        tags.push({ name: "HEAD", type: "head" });
+      } else if (ref.startsWith("tag: ")) {
+        tags.push({ name: ref.replace("tag: ", ""), type: "tag" });
+      } else if (ref.includes("/")) {
+        const slashIdx = ref.indexOf("/");
         tags.push({
           name: ref,
-          type: 'remote',
+          type: "remote",
           remote: ref.substring(0, slashIdx),
         });
       } else {
-        tags.push({ name: ref, type: 'local' });
+        tags.push({ name: ref, type: "local" });
       }
     }
     return tags;
@@ -152,52 +173,83 @@ export class GitService {
 
   async getCommitFiles(hash: string): Promise<FileChange[]> {
     const output = await this.git([
-      'diff-tree', '--no-commit-id', '-r', '--name-status', '-M', hash,
+      "diff-tree",
+      "--no-commit-id",
+      "-r",
+      "--name-status",
+      "-M",
+      hash,
     ]);
     return this._parseNameStatus(output, false);
   }
 
   async getCommitDiff(hash: string, filePath?: string): Promise<string> {
-    const args = ['diff', `${hash}~1`, hash];
+    const args = ["diff", `${hash}~1`, hash];
     if (filePath) {
-      args.push('--', filePath);
+      args.push("--", filePath);
     }
     try {
       return await this.git(args);
     } catch {
       // First commit has no parent
-      return await this.git(['diff', '--empty-tree', hash, ...(filePath ? ['--', filePath] : [])]);
+      return await this.git([
+        "diff",
+        "--empty-tree",
+        hash,
+        ...(filePath ? ["--", filePath] : []),
+      ]);
     }
   }
 
   async getFileAtRevision(hash: string, filePath: string): Promise<string> {
-    return this.git(['show', `${hash}:${filePath}`]);
+    return this.git(["show", `${hash}:${filePath}`]);
   }
 
   // ── Branches ──
 
-  async getBranches(): Promise<{ branches: BranchInfo[]; tags: TagInfo[]; current: string }> {
-    const format = '%(refname:short)\t%(objectname:short)\t%(subject)\t%(upstream:short)\t%(upstream:track)';
+  async getBranches(): Promise<{
+    branches: BranchInfo[];
+    tags: TagInfo[];
+    current: string;
+  }> {
+    const format =
+      "%(refname:short)\t%(objectname:short)\t%(subject)\t%(upstream:short)\t%(upstream:track)";
 
-    const [refOutput, currentOutput, remoteOutput, tagOutput] = await Promise.all([
-      this.git(['for-each-ref', `--format=${format}`, 'refs/heads/']).catch(() => ''),
-      this.git(['rev-parse', '--abbrev-ref', 'HEAD']).catch(() => ''),
-      this.git(['for-each-ref', '--format=%(refname:short)\t%(objectname:short)', 'refs/remotes/']).catch(() => ''),
-      this.git(['for-each-ref', '--format=%(refname:short)\t%(objectname)', 'refs/tags/']).catch(() => ''),
-    ]);
+    const [refOutput, currentOutput, remoteOutput, tagOutput] =
+      await Promise.all([
+        this.git(["for-each-ref", `--format=${format}`, "refs/heads/"]).catch(
+          () => "",
+        ),
+        this.git(["rev-parse", "--abbrev-ref", "HEAD"]).catch(() => ""),
+        this.git([
+          "for-each-ref",
+          "--format=%(refname:short)\t%(objectname:short)",
+          "refs/remotes/",
+        ]).catch(() => ""),
+        this.git([
+          "for-each-ref",
+          "--format=%(refname:short)\t%(objectname)",
+          "refs/tags/",
+        ]).catch(() => ""),
+      ]);
 
     const current = currentOutput.trim();
     const branches: BranchInfo[] = [];
 
     // Local branches
-    for (const line of refOutput.split('\n').filter(Boolean)) {
-      const [name, hash, subject, upstream, track] = line.split('\t');
-      let ahead = 0, behind = 0;
+    for (const line of refOutput.split("\n").filter(Boolean)) {
+      const [name, hash, subject, upstream, track] = line.split("\t");
+      let ahead = 0,
+        behind = 0;
       if (track) {
         const aheadMatch = track.match(/ahead (\d+)/);
         const behindMatch = track.match(/behind (\d+)/);
-        if (aheadMatch) { ahead = parseInt(aheadMatch[1], 10); }
-        if (behindMatch) { behind = parseInt(behindMatch[1], 10); }
+        if (aheadMatch) {
+          ahead = parseInt(aheadMatch[1], 10);
+        }
+        if (behindMatch) {
+          behind = parseInt(behindMatch[1], 10);
+        }
       }
       branches.push({
         name,
@@ -211,10 +263,12 @@ export class GitService {
     }
 
     // Remote branches
-    for (const line of remoteOutput.split('\n').filter(Boolean)) {
-      const [name, hash] = line.split('\t');
-      if (name.endsWith('/HEAD')) { continue; }
-      const slashIdx = name.indexOf('/');
+    for (const line of remoteOutput.split("\n").filter(Boolean)) {
+      const [name, hash] = line.split("\t");
+      if (name.endsWith("/HEAD")) {
+        continue;
+      }
+      const slashIdx = name.indexOf("/");
       branches.push({
         name,
         current: false,
@@ -227,8 +281,8 @@ export class GitService {
 
     // Tags
     const tags: TagInfo[] = [];
-    for (const line of tagOutput.split('\n').filter(Boolean)) {
-      const [name, hash] = line.split('\t');
+    for (const line of tagOutput.split("\n").filter(Boolean)) {
+      const [name, hash] = line.split("\t");
       tags.push({ name, hash });
     }
 
@@ -236,68 +290,85 @@ export class GitService {
   }
 
   async checkoutBranch(name: string): Promise<void> {
-    await this.git(['checkout', name]);
+    await this.git(["checkout", name]);
   }
 
   async createBranch(name: string, from: string): Promise<void> {
-    await this.git(['checkout', '-b', name, from]);
+    await this.git(["checkout", "-b", name, from]);
   }
 
   async deleteBranch(name: string, force: boolean): Promise<void> {
-    await this.git(['branch', force ? '-D' : '-d', name]);
+    await this.git(["branch", force ? "-D" : "-d", name]);
   }
 
   // ── Status & Stage ──
 
   async getStatus(): Promise<{ staged: FileChange[]; unstaged: FileChange[] }> {
-    const output = await this.git(['status', '--porcelain=v2', '-z']);
+    const output = await this.git(["status", "--porcelain=v2", "-z"]);
     const staged: FileChange[] = [];
     const unstaged: FileChange[] = [];
 
-    const entries = output.split('\0').filter(Boolean);
+    const entries = output.split("\0").filter(Boolean);
     let i = 0;
     while (i < entries.length) {
       const entry = entries[i];
-      if (entry.startsWith('1 ')) {
+      if (entry.startsWith("1 ")) {
         // Ordinary change: 1 XY sub mH mI mW hH hI path
-        const parts = entry.split(' ');
+        const parts = entry.split(" ");
         const xy = parts[1];
-        const filePath = parts.slice(8).join(' ');
+        const filePath = parts.slice(8).join(" ");
         const indexStatus = xy[0];
         const workTreeStatus = xy[1];
 
-        if (indexStatus !== '.') {
-          staged.push({ path: filePath, status: this._mapStatusChar(indexStatus), staged: true });
+        if (indexStatus !== ".") {
+          staged.push({
+            path: filePath,
+            status: this._mapStatusChar(indexStatus),
+            staged: true,
+          });
         }
-        if (workTreeStatus !== '.') {
-          unstaged.push({ path: filePath, status: this._mapStatusChar(workTreeStatus), staged: false });
+        if (workTreeStatus !== ".") {
+          unstaged.push({
+            path: filePath,
+            status: this._mapStatusChar(workTreeStatus),
+            staged: false,
+          });
         }
-      } else if (entry.startsWith('2 ')) {
+      } else if (entry.startsWith("2 ")) {
         // Rename: 2 XY sub mH mI mW hH hI X<score> path\torigPath
-        const parts = entry.split(' ');
+        const parts = entry.split(" ");
         const xy = parts[1];
-        const rest = parts.slice(9).join(' ');
-        const [newPath] = rest.split('\t');
+        const rest = parts.slice(9).join(" ");
+        const [newPath] = rest.split("\t");
         i++;
         const origPath = entries[i];
 
         const indexStatus = xy[0];
         const workTreeStatus = xy[1];
 
-        if (indexStatus === 'R') {
-          staged.push({ path: newPath, oldPath: origPath, status: 'renamed', staged: true });
+        if (indexStatus === "R") {
+          staged.push({
+            path: newPath,
+            oldPath: origPath,
+            status: "renamed",
+            staged: true,
+          });
         }
-        if (workTreeStatus !== '.') {
-          unstaged.push({ path: newPath, status: this._mapStatusChar(workTreeStatus), staged: false });
+        if (workTreeStatus !== ".") {
+          unstaged.push({
+            path: newPath,
+            status: this._mapStatusChar(workTreeStatus),
+            staged: false,
+          });
         }
-      } else if (entry.startsWith('u ')) {
+      } else if (entry.startsWith("u ")) {
         // Unmerged
-        const parts = entry.split(' ');
-        const filePath = parts.slice(10).join(' ');
-        unstaged.push({ path: filePath, status: 'conflicted', staged: false });
-      } else if (entry.startsWith('? ')) {
+        const parts = entry.split(" ");
+        const filePath = parts.slice(10).join(" ");
+        unstaged.push({ path: filePath, status: "conflicted", staged: false });
+      } else if (entry.startsWith("? ")) {
         const filePath = entry.substring(2);
-        unstaged.push({ path: filePath, status: 'untracked', staged: false });
+        unstaged.push({ path: filePath, status: "untracked", staged: false });
       }
       i++;
     }
@@ -307,22 +378,32 @@ export class GitService {
 
   private _mapStatusChar(c: string): FileStatus {
     switch (c) {
-      case 'A': return 'added';
-      case 'M': return 'modified';
-      case 'D': return 'deleted';
-      case 'R': return 'renamed';
-      case 'C': return 'copied';
-      case 'U': return 'conflicted';
-      case '?': return 'untracked';
-      default: return 'modified';
+      case "A":
+        return "added";
+      case "M":
+        return "modified";
+      case "D":
+        return "deleted";
+      case "R":
+        return "renamed";
+      case "C":
+        return "copied";
+      case "U":
+        return "conflicted";
+      case "?":
+        return "untracked";
+      default:
+        return "modified";
     }
   }
 
   private _parseNameStatus(output: string, staged: boolean): FileChange[] {
     const files: FileChange[] = [];
-    for (const line of output.split('\n').filter(Boolean)) {
+    for (const line of output.split("\n").filter(Boolean)) {
       const match = line.match(/^([ADMRC])\d*\t(.+?)(?:\t(.+))?$/);
-      if (!match) { continue; }
+      if (!match) {
+        continue;
+      }
       const [, statusChar, filePath, oldPath] = match;
       files.push({
         path: filePath,
@@ -335,89 +416,109 @@ export class GitService {
   }
 
   async stageFile(filePath: string): Promise<void> {
-    await this.git(['add', '--', filePath]);
+    await this.git(["add", "--", filePath]);
   }
 
   async unstageFile(filePath: string): Promise<void> {
-    await this.git(['reset', 'HEAD', '--', filePath]);
+    await this.git(["reset", "HEAD", "--", filePath]);
   }
 
   async stageAll(): Promise<void> {
-    await this.git(['add', '-A']);
+    await this.git(["add", "-A"]);
   }
 
   async unstageAll(): Promise<void> {
-    await this.git(['reset', 'HEAD']);
+    await this.git(["reset", "HEAD"]);
   }
 
   async revertFile(filePath: string): Promise<void> {
-    await this.git(['checkout', '--', filePath]);
+    await this.git(["checkout", "--", filePath]);
   }
 
   // ── Commit ──
 
   async commit(message: string, amend: boolean = false): Promise<string> {
-    const args = ['commit', '-m', message];
-    if (amend) { args.push('--amend'); }
+    const args = ["commit", "-m", message];
+    if (amend) {
+      args.push("--amend");
+    }
     const output = await this.git(args);
     // Extract hash from output like "[branch abc1234] message"
     const match = output.match(/\[.+?\s+([a-f0-9]+)\]/);
-    return match ? match[1] : '';
+    return match ? match[1] : "";
   }
 
   // ── Push / Pull / Fetch ──
 
-  async push(remote?: string, branch?: string, force?: boolean): Promise<string> {
-    const args = ['push'];
-    if (force) { args.push('--force-with-lease'); }
-    if (remote) { args.push(remote); }
-    if (branch) { args.push(branch); }
+  async push(
+    remote?: string,
+    branch?: string,
+    force?: boolean,
+  ): Promise<string> {
+    const args = ["push"];
+    if (force) {
+      args.push("--force-with-lease");
+    }
+    if (remote) {
+      args.push(remote);
+    }
+    if (branch) {
+      args.push(branch);
+    }
     return this.git(args);
   }
 
-  async pull(strategy?: 'merge' | 'rebase'): Promise<string> {
-    const args = ['pull'];
-    if (strategy === 'rebase') { args.push('--rebase'); }
+  async pull(strategy?: "merge" | "rebase"): Promise<string> {
+    const args = ["pull"];
+    if (strategy === "rebase") {
+      args.push("--rebase");
+    }
     return this.git(args);
   }
 
   async fetch(remote?: string): Promise<string> {
-    const args = ['fetch', '--prune'];
-    if (remote) { args.push(remote); }
-    else { args.push('--all'); }
+    const args = ["fetch", "--prune"];
+    if (remote) {
+      args.push(remote);
+    } else {
+      args.push("--all");
+    }
     return this.git(args);
   }
 
   // ── Blame ──
 
   async getBlame(filePath: string): Promise<BlameInfo[]> {
-    const absPath = path.isAbsolute(filePath) ? filePath : path.join(this._workspaceRoot, filePath);
+    const absPath = path.isAbsolute(filePath)
+      ? filePath
+      : path.join(this._workspaceRoot, filePath);
     const relPath = path.relative(this._workspaceRoot, absPath);
-    const output = await this.git(['blame', '--porcelain', '--', relPath]);
+    const output = await this.git(["blame", "--porcelain", "--", relPath]);
     return this._parseBlameOutput(output);
   }
 
   private _parseBlameOutput(output: string): BlameInfo[] {
     const blames: BlameInfo[] = [];
-    let currentHash = '';
-    let authorName = '';
+    let currentHash = "";
+    let authorName = "";
     let authorTimestamp = 0;
-    let summary = '';
+    let summary = "";
     let lineNum = 0;
 
-    for (const line of output.split('\n')) {
+    for (const line of output.split("\n")) {
       const hashMatch = line.match(/^([a-f0-9]{40})\s+\d+\s+(\d+)/);
       if (hashMatch) {
         currentHash = hashMatch[1];
         lineNum = parseInt(hashMatch[2], 10);
-      } else if (line.startsWith('author ')) {
+      } else if (line.startsWith("author ")) {
         authorName = line.substring(7);
-      } else if (line.startsWith('author-time ')) {
+      } else if (line.startsWith("author-time ")) {
         authorTimestamp = parseInt(line.substring(12), 10);
-      } else if (line.startsWith('summary ')) {
+      } else if (line.startsWith("summary ")) {
         summary = line.substring(8);
-      } else if (line.startsWith('\t')) {
-        const isUncommitted = currentHash === '0000000000000000000000000000000000000000';
+      } else if (line.startsWith("\t")) {
+        const isUncommitted =
+          currentHash === "0000000000000000000000000000000000000000";
         blames.push({
           hash: currentHash,
           shortHash: currentHash.substring(0, 8),
@@ -436,44 +537,50 @@ export class GitService {
   // ── Diff ──
 
   async getWorkingDiff(filePath: string, staged: boolean): Promise<string> {
-    const args = ['diff'];
-    if (staged) { args.push('--cached'); }
-    args.push('--', filePath);
+    const args = ["diff"];
+    if (staged) {
+      args.push("--cached");
+    }
+    args.push("--", filePath);
     return this.git(args);
   }
 
   // ── Cherry-pick / Revert / Reset ──
 
   async cherryPick(hash: string): Promise<void> {
-    await this.git(['cherry-pick', hash]);
+    await this.git(["cherry-pick", hash]);
   }
 
   async revertCommit(hash: string): Promise<void> {
-    await this.git(['revert', '--no-edit', hash]);
+    await this.git(["revert", "--no-edit", hash]);
   }
 
-  async resetToCommit(hash: string, mode: 'soft' | 'mixed' | 'hard'): Promise<void> {
-    await this.git(['reset', `--${mode}`, hash]);
+  async resetToCommit(
+    hash: string,
+    mode: "soft" | "mixed" | "hard",
+  ): Promise<void> {
+    await this.git(["reset", `--${mode}`, hash]);
   }
 
   async createTag(name: string, hash: string): Promise<void> {
-    await this.git(['tag', name, hash]);
+    await this.git(["tag", name, hash]);
   }
 
   // ── Authors ──
 
   async getAuthors(): Promise<string[]> {
-    const output = await this.git(['shortlog', '-sn', '--all', '--no-merges']);
-    return output.split('\n')
+    const output = await this.git(["shortlog", "-sn", "--all", "--no-merges"]);
+    return output
+      .split("\n")
       .filter(Boolean)
-      .map(line => line.replace(/^\s*\d+\s+/, '').trim());
+      .map((line) => line.replace(/^\s*\d+\s+/, "").trim());
   }
 
   // ── Repo Info ──
 
   async isGitRepo(): Promise<boolean> {
     try {
-      await this.git(['rev-parse', '--is-inside-work-tree']);
+      await this.git(["rev-parse", "--is-inside-work-tree"]);
       return true;
     } catch {
       return false;
@@ -481,7 +588,7 @@ export class GitService {
   }
 
   async getCurrentBranch(): Promise<string> {
-    const output = await this.git(['rev-parse', '--abbrev-ref', 'HEAD']);
+    const output = await this.git(["rev-parse", "--abbrev-ref", "HEAD"]);
     return output.trim();
   }
 }
