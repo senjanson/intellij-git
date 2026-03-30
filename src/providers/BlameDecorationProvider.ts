@@ -122,6 +122,7 @@ export class BlameDecorationProvider {
           renderOptions: {
             after: {
               contentText: text,
+              backgroundColor: BLAME_AGE_COLORS[colorIdx],
             },
           },
           hoverMessage: this._buildHoverMessage(blame),

@@ -38,7 +38,8 @@ export class GitService {
 
   async getLog(filter: LogFilter = {}): Promise<{ commits: CommitInfo[]; hasMore: boolean }> {
     const maxCount = filter.maxCount || 1000;
-    const format = `${RECORD_SEP}%H${FIELD_SEP}%h${FIELD_SEP}%s${FIELD_SEP}%b${FIELD_SEP}%an${FIELD_SEP}%ae${FIELD_SEP}%aI${FIELD_SEP}%at${FIELD_SEP}%cI${FIELD_SEP}%ct${FIELD_SEP}%P${FIELD_SEP}%D`;
+    // %b (body) placed LAST because it can contain any character including our separators
+    const format = `${RECORD_SEP}%H${FIELD_SEP}%h${FIELD_SEP}%s${FIELD_SEP}%an${FIELD_SEP}%ae${FIELD_SEP}%aI${FIELD_SEP}%at${FIELD_SEP}%cI${FIELD_SEP}%ct${FIELD_SEP}%P${FIELD_SEP}%D${FIELD_SEP}%b`;
 
     const args = ['log', `--format=${format}`, '--topo-order', `--max-count=${maxCount + 1}`];
 
@@ -92,25 +93,28 @@ export class GitService {
 
   private _parseLogRecord(record: string): CommitInfo | null {
     const parts = record.split(FIELD_SEP);
+    // First 11 fields are fixed; everything after is body (%b) which may contain FIELD_SEP
     if (parts.length < 12) { return null; }
 
     const hash = parts[0].trim();
     if (!hash || hash.length < 40) { return null; }
 
-    const refs = this._parseRefs(parts[11] || '');
+    const refs = this._parseRefs(parts[10] || '');
+    // Body is everything from index 11 onward, re-joined in case it contained FIELD_SEP
+    const body = parts.slice(11).join(FIELD_SEP);
 
     return {
       hash,
       shortHash: parts[1],
       subject: parts[2],
-      body: parts[3],
-      authorName: parts[4],
-      authorEmail: parts[5],
-      authorDate: parts[6],
-      authorTimestamp: parseInt(parts[7], 10),
-      commitDate: parts[8],
-      commitTimestamp: parseInt(parts[9], 10),
-      parents: parts[10].trim() ? parts[10].trim().split(' ') : [],
+      body,
+      authorName: parts[3],
+      authorEmail: parts[4],
+      authorDate: parts[5],
+      authorTimestamp: parseInt(parts[6], 10),
+      commitDate: parts[7],
+      commitTimestamp: parseInt(parts[8], 10),
+      parents: parts[9].trim() ? parts[9].trim().split(' ') : [],
       refs,
     };
   }

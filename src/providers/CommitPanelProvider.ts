@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import * as path from 'path';
 import { GitService } from '../git/GitService';
 import { getNonce } from '../utils/nonce';
 import {
@@ -115,12 +116,13 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         break;
 
       case 'open-diff': {
-        const uri = vscode.Uri.file(
-          require('path').join(this._gitService.workspaceRoot, msg.filePath),
+        const fileUri = vscode.Uri.file(
+          path.join(this._gitService.workspaceRoot, msg.filePath),
         );
+        const headUri = vscode.Uri.parse(`intellij-git:${msg.filePath}?ref=HEAD`);
         await vscode.commands.executeCommand('vscode.diff',
-          vscode.Uri.parse(`git:${msg.filePath}?ref=HEAD`),
-          uri,
+          headUri,
+          fileUri,
           `${msg.filePath} (Working Tree)`,
         );
         break;

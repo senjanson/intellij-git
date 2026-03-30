@@ -139,19 +139,21 @@
     "keybindings": [
       {
         "command": "intellijGit.commit",
-        "key": "ctrl+k",
-        "mac": "cmd+k",
+        "key": "ctrl+shift+c",
+        "mac": "cmd+shift+c",
         "when": "!terminalFocus"
       },
       {
         "command": "intellijGit.push",
-        "key": "ctrl+shift+k",
-        "mac": "cmd+shift+k"
+        "key": "ctrl+shift+p",
+        "mac": "cmd+shift+p",
+        "when": "intellijGitFocus"
       },
       {
         "command": "intellijGit.fetch",
-        "key": "ctrl+t",
-        "mac": "cmd+t"
+        "key": "ctrl+shift+f",
+        "mac": "cmd+shift+f",
+        "when": "intellijGitFocus"
       }
     ],
     "configuration": {
@@ -194,7 +196,6 @@
     "typescript": "^5.3.3"
   },
   "dependencies": {
-    "@vscode/codicons": "^0.0.45",
-    "simple-git": "^3.22.0"
+    "@vscode/codicons": "^0.0.45"
   }
 }

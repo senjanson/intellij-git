@@ -76,7 +76,6 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       }
 
       case 'open-diff': {
-        const diff = await this._gitService.getCommitDiff(msg.hash, msg.filePath);
         const leftUri = vscode.Uri.parse(`intellij-git:${msg.filePath}?ref=${msg.hash}~1`);
         const rightUri = vscode.Uri.parse(`intellij-git:${msg.filePath}?ref=${msg.hash}`);
         const title = `${msg.filePath} (${msg.hash.substring(0, 8)})`;
