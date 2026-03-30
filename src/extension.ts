@@ -1,11 +1,11 @@
-import * as vscode from 'vscode';
-import * as fs from 'fs';
-import * as path from 'path';
-import { GitService } from './git/GitService';
-import { GitLogPanelProvider } from './providers/GitLogPanelProvider';
-import { CommitPanelProvider } from './providers/CommitPanelProvider';
-import { BlameDecorationProvider } from './providers/BlameDecorationProvider';
-import { GitFileContentProvider } from './providers/GitFileContentProvider';
+import * as vscode from "vscode";
+import * as fs from "fs";
+import * as path from "path";
+import { GitService } from "./git/GitService";
+import { GitLogPanelProvider } from "./providers/GitLogPanelProvider";
+import { CommitPanelProvider } from "./providers/CommitPanelProvider";
+import { BlameDecorationProvider } from "./providers/BlameDecorationProvider";
+import { GitFileContentProvider } from "./providers/GitFileContentProvider";
 
 let gitService: GitService;
 let blameProvider: BlameDecorationProvider;
@@ -29,7 +29,10 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   // Register Git Log panel (bottom panel)
-  const gitLogProvider = new GitLogPanelProvider(context.extensionUri, gitService);
+  const gitLogProvider = new GitLogPanelProvider(
+    context.extensionUri,
+    gitService,
+  );
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(
       GitLogPanelProvider.viewType,
@@ -39,7 +42,10 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   // Register Commit panel (sidebar)
-  const commitPanelProvider = new CommitPanelProvider(context.extensionUri, gitService);
+  const commitPanelProvider = new CommitPanelProvider(
+    context.extensionUri,
+    gitService,
+  );
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(
       CommitPanelProvider.viewType,
@@ -51,10 +57,12 @@ export function activate(context: vscode.ExtensionContext): void {
   // Watch .git directory via Node.js fs.watch (recursive) — more reliable than VS Code's
   // createFileSystemWatcher for .git internals on macOS/Windows.
   // Mirrors IntelliJ GitRepositoryUpdater: reacts to HEAD, refs/heads, refs/remotes, packed-refs.
-  const gitDir = path.join(workspaceRoot, '.git');
+  const gitDir = path.join(workspaceRoot, ".git");
   let refsRefreshTimeout: ReturnType<typeof setTimeout> | undefined;
   const debouncedFullRefresh = () => {
-    if (refsRefreshTimeout) { clearTimeout(refsRefreshTimeout); }
+    if (refsRefreshTimeout) {
+      clearTimeout(refsRefreshTimeout);
+    }
     refsRefreshTimeout = setTimeout(() => {
       gitLogProvider.refresh();
       commitPanelProvider.refresh();
@@ -62,26 +70,34 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   if (fs.existsSync(gitDir)) {
-    const gitDirWatcher = fs.watch(gitDir, { recursive: true }, (_event, filename) => {
-      if (!filename) { return; }
-      const normalized = filename.replace(/\\/g, '/');
-      if (
-        normalized === 'HEAD' ||
-        normalized === 'packed-refs' ||
-        normalized === 'COMMIT_EDITMSG' ||
-        normalized.startsWith('refs/')
-      ) {
-        debouncedFullRefresh();
-      }
-    });
+    const gitDirWatcher = fs.watch(
+      gitDir,
+      { recursive: true },
+      (_event, filename) => {
+        if (!filename) {
+          return;
+        }
+        const normalized = filename.replace(/\\/g, "/");
+        if (
+          normalized === "HEAD" ||
+          normalized === "packed-refs" ||
+          normalized === "COMMIT_EDITMSG" ||
+          normalized.startsWith("refs/")
+        ) {
+          debouncedFullRefresh();
+        }
+      },
+    );
     context.subscriptions.push({ dispose: () => gitDirWatcher.close() });
   }
 
   // Watch working tree changes for commit panel status refresh
-  const workingTreeWatcher = vscode.workspace.createFileSystemWatcher('**/*');
+  const workingTreeWatcher = vscode.workspace.createFileSystemWatcher("**/*");
   let statusRefreshTimeout: ReturnType<typeof setTimeout> | undefined;
   const debouncedStatusRefresh = () => {
-    if (statusRefreshTimeout) { clearTimeout(statusRefreshTimeout); }
+    if (statusRefreshTimeout) {
+      clearTimeout(statusRefreshTimeout);
+    }
     statusRefreshTimeout = setTimeout(() => {
       commitPanelProvider.refresh();
     }, 500);
@@ -93,79 +109,96 @@ export function activate(context: vscode.ExtensionContext): void {
 
   // Register commands
   context.subscriptions.push(
-    vscode.commands.registerCommand('intellijGit.openLog', () => {
-      vscode.commands.executeCommand('intellijGit.gitLog.focus');
+    vscode.commands.registerCommand("intellijGit.openLog", () => {
+      vscode.commands.executeCommand("intellijGit.gitLog.focus");
     }),
-    vscode.commands.registerCommand('intellijGit.refreshLog', () => {
+    vscode.commands.registerCommand("intellijGit.refreshLog", () => {
       gitLogProvider.refresh();
     }),
-    vscode.commands.registerCommand('intellijGit.commit', () => {
-      vscode.commands.executeCommand('intellijGit.commitPanel.focus');
+    vscode.commands.registerCommand("intellijGit.commit", () => {
+      vscode.commands.executeCommand("intellijGit.commitPanel.focus");
     }),
-    vscode.commands.registerCommand('intellijGit.commitAndPush', () => {
-      vscode.commands.executeCommand('intellijGit.commitPanel.focus');
+    vscode.commands.registerCommand("intellijGit.commitAndPush", () => {
+      vscode.commands.executeCommand("intellijGit.commitPanel.focus");
     }),
-    vscode.commands.registerCommand('intellijGit.toggleBlame', () => {
+    vscode.commands.registerCommand("intellijGit.toggleBlame", () => {
       blameProvider.toggle();
       vscode.window.showInformationMessage(
-        `Git Blame ${blameProvider.enabled ? 'enabled' : 'disabled'}`,
+        `Git Blame ${blameProvider.enabled ? "enabled" : "disabled"}`,
       );
     }),
-    vscode.commands.registerCommand('intellijGit.showFileHistory', async () => {
+    vscode.commands.registerCommand("intellijGit.showFileHistory", async () => {
       const editor = vscode.window.activeTextEditor;
-      if (!editor) { return; }
+      if (!editor) {
+        return;
+      }
       const filePath = vscode.workspace.asRelativePath(editor.document.uri);
-      vscode.commands.executeCommand('intellijGit.gitLog.focus');
+      vscode.commands.executeCommand("intellijGit.gitLog.focus");
       // The log panel will be opened - we'd need to send a filter message
     }),
-    vscode.commands.registerCommand('intellijGit.fetch', async () => {
+    vscode.commands.registerCommand("intellijGit.fetch", async () => {
       try {
         await vscode.window.withProgress(
-          { location: vscode.ProgressLocation.Notification, title: 'Fetching...' },
-          async () => { await gitService.fetch(); },
+          {
+            location: vscode.ProgressLocation.Notification,
+            title: "Fetching...",
+          },
+          async () => {
+            await gitService.fetch();
+          },
         );
-        vscode.window.showInformationMessage('Fetch complete');
+        vscode.window.showInformationMessage("Fetch complete");
         gitLogProvider.refresh();
       } catch (e: any) {
         vscode.window.showErrorMessage(`Fetch failed: ${e.message}`);
       }
     }),
-    vscode.commands.registerCommand('intellijGit.pull', async () => {
+    vscode.commands.registerCommand("intellijGit.pull", async () => {
       try {
         await vscode.window.withProgress(
-          { location: vscode.ProgressLocation.Notification, title: 'Pulling...' },
-          async () => { await gitService.pull(); },
+          {
+            location: vscode.ProgressLocation.Notification,
+            title: "Pulling...",
+          },
+          async () => {
+            await gitService.pull();
+          },
         );
-        vscode.window.showInformationMessage('Pull complete');
+        vscode.window.showInformationMessage("Pull complete");
         gitLogProvider.refresh();
         commitPanelProvider.refresh();
       } catch (e: any) {
         vscode.window.showErrorMessage(`Pull failed: ${e.message}`);
       }
     }),
-    vscode.commands.registerCommand('intellijGit.push', async () => {
+    vscode.commands.registerCommand("intellijGit.push", async () => {
       try {
         await vscode.window.withProgress(
-          { location: vscode.ProgressLocation.Notification, title: 'Pushing...' },
-          async () => { await gitService.push(); },
+          {
+            location: vscode.ProgressLocation.Notification,
+            title: "Pushing...",
+          },
+          async () => {
+            await gitService.push();
+          },
         );
-        vscode.window.showInformationMessage('Push complete');
+        vscode.window.showInformationMessage("Push complete");
         gitLogProvider.refresh();
       } catch (e: any) {
         vscode.window.showErrorMessage(`Push failed: ${e.message}`);
       }
     }),
-    vscode.commands.registerCommand('intellijGit.shelveChanges', () => {
-      vscode.window.showInformationMessage('Shelve Changes: coming soon');
+    vscode.commands.registerCommand("intellijGit.shelveChanges", () => {
+      vscode.window.showInformationMessage("Shelve Changes: coming soon");
     }),
-    vscode.commands.registerCommand('intellijGit.unshelveChanges', () => {
-      vscode.window.showInformationMessage('Unshelve Changes: coming soon');
+    vscode.commands.registerCommand("intellijGit.unshelveChanges", () => {
+      vscode.window.showInformationMessage("Unshelve Changes: coming soon");
     }),
   );
 
   // Enable blame if configured
-  const config = vscode.workspace.getConfiguration('intellijGit');
-  if (config.get<boolean>('blameEnabled')) {
+  const config = vscode.workspace.getConfiguration("intellijGit");
+  if (config.get<boolean>("blameEnabled")) {
     blameProvider.enable();
   }
 

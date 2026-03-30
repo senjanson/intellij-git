@@ -133,23 +133,29 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
           await this.refresh();
         } catch (e: any) {
           // Branch not fully merged — offer force delete
-          if (e.message && e.message.includes('not fully merged')) {
+          if (e.message && e.message.includes("not fully merged")) {
             const choice = await vscode.window.showWarningMessage(
               `Branch '${msg.name}' is not fully merged. Force delete?`,
               { modal: true },
-              'Force Delete',
+              "Force Delete",
             );
-            if (choice === 'Force Delete') {
+            if (choice === "Force Delete") {
               try {
                 await this._gitService.deleteBranch(msg.name, true);
-                vscode.window.showInformationMessage(`Force deleted branch '${msg.name}'`);
+                vscode.window.showInformationMessage(
+                  `Force deleted branch '${msg.name}'`,
+                );
                 await this.refresh();
               } catch (e2: any) {
-                vscode.window.showErrorMessage(`Delete branch failed: ${e2.message}`);
+                vscode.window.showErrorMessage(
+                  `Delete branch failed: ${e2.message}`,
+                );
               }
             }
           } else {
-            vscode.window.showErrorMessage(`Delete branch failed: ${e.message}`);
+            vscode.window.showErrorMessage(
+              `Delete branch failed: ${e.message}`,
+            );
           }
         }
         break;
