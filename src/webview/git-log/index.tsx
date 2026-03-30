@@ -342,6 +342,10 @@ function renderBranchTree(): void {
       e.stopPropagation();
       const parent = (el as HTMLElement).closest(".tree-node")!;
       parent.classList.toggle("collapsed");
+      const children = parent.nextElementSibling;
+      if (children?.classList.contains("tree-children")) {
+        children.classList.toggle("hidden");
+      }
     });
   });
 }
@@ -595,6 +599,18 @@ function renderCommitDetail(): void {
     el.addEventListener("click", () => {
       const hash = (el as HTMLElement).dataset.hash!;
       selectCommit(hash);
+    });
+  });
+
+  container.querySelectorAll(".tree-dir .tree-toggle").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const dir = (el as HTMLElement).closest(".tree-dir")!;
+      const children = dir.nextElementSibling;
+      if (children?.classList.contains("tree-children")) {
+        children.classList.toggle("hidden");
+        el.textContent = children.classList.contains("hidden") ? "▶" : "▼";
+      }
     });
   });
 
