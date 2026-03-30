@@ -78,6 +78,8 @@ export interface FileTreeNode {
   status?: FileStatus;
   children?: FileTreeNode[];
   fileCount?: number;
+  additions?: number;
+  deletions?: number;
 }
 
 export interface BlameInfo {
@@ -162,7 +164,9 @@ export type GitLogExtensionMessage =
     }
   | { type: "error"; message: string }
   | { type: "info"; message: string }
-  | { type: "refresh-complete" };
+  | { type: "refresh-complete" }
+  | { type: "authors-loaded"; authors: string[] }
+  | { type: "filter-by-file"; filePath: string };
 
 // -- Commit Panel Messages --
 
@@ -174,9 +178,15 @@ export type CommitPanelWebviewMessage =
   | { type: "unstage-all" }
   | { type: "discard-file"; path: string }
   | { type: "open-diff"; path: string; staged: boolean }
-  | { type: "commit"; message: string; noVerify: boolean }
-  | { type: "commit-and-push"; message: string; noVerify: boolean }
+  | { type: "commit"; message: string; noVerify: boolean; amend: boolean }
+  | { type: "commit-and-push"; message: string; noVerify: boolean; amend: boolean }
   | { type: "shelve-files"; paths: string[]; name: string }
+  | { type: "stash-save"; message?: string }
+  | { type: "stash-pop"; index: number }
+  | { type: "stash-apply"; index: number }
+  | { type: "stash-drop"; index: number }
+  | { type: "stash-list" }
+  | { type: "get-last-commit-message" }
   | { type: "refresh" }
   | { type: "get-commit-history" };
 
@@ -191,6 +201,8 @@ export type CommitPanelExtensionMessage =
     }
   | { type: "commit-success"; hash: string }
   | { type: "commit-history"; messages: string[] }
+  | { type: "last-commit-message"; message: string }
+  | { type: "stash-list-loaded"; stashes: { index: number; message: string; date: string }[] }
   | { type: "error"; message: string }
   | { type: "info"; message: string };
 

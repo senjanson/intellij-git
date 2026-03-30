@@ -366,6 +366,67 @@ body,
   }
 }
 
+/* ============ Header Actions ============ */
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* ============ Amend ============ */
+.amend-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  font-size: 12px;
+  color: var(--vscode-descriptionForeground);
+}
+
+.amend-row input[type="checkbox"] {
+  accent-color: var(--vscode-focusBorder, #007acc);
+}
+
+/* ============ Stash Panel ============ */
+.stash-panel {
+  border-top: 1px solid var(--vscode-panel-border, var(--vscode-editorGroup-border));
+  flex-shrink: 0;
+  max-height: 40%;
+  overflow-y: auto;
+}
+
+.stash-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 12px;
+  gap: 8px;
+}
+
+.stash-item:hover {
+  background: var(--vscode-list-hoverBackground);
+}
+
+.stash-message {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+.stash-actions {
+  display: flex;
+  gap: 2px;
+  flex-shrink: 0;
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+
+.stash-item:hover .stash-actions {
+  opacity: 1;
+}
+
 /* ============ Scrollbar ============ */
 ::-webkit-scrollbar {
   width: 8px;

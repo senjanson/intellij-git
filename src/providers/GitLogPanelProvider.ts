@@ -1,5 +1,6 @@
 import * as vscode from "vscode";
 import { GitService } from "../git/GitService";
+import { GraphBuilder } from "../git/GraphBuilder";
 import {
   GitLogWebviewMessage,
   GitLogExtensionMessage,
@@ -11,6 +12,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = "intellijGit.gitLog";
   private _view?: vscode.WebviewView;
   private _disposables: vscode.Disposable[] = [];
+  private _allCommits: import("../types").CommitInfo[] = [];
 
   constructor(
     private readonly _extensionUri: vscode.Uri,
@@ -169,9 +171,8 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
 
       case "delete-branch":
         if (message.remote) {
-          const [remote, ...rest] = message.name.split("/");
           await this._runGitAction(() =>
-            this._gitService.deleteRemoteBranch(remote!, rest.join("/")),
+            this._gitService.deleteRemoteBranch(message.remote!, message.name),
           );
         } else {
           await this._runGitAction(() =>
@@ -210,19 +211,25 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
   }
 
   private async _loadInitialData(): Promise<void> {
-    await Promise.all([this._fetchLog({}), this._loadBranches()]);
+    await Promise.all([this._fetchLog({}), this._loadBranches(), this._loadAuthors()]);
   }
 
   private async _fetchLog(filter: LogFilter): Promise<void> {
     const { commits, total, hasMore } = await this._gitService.getLog(filter);
+    this._allCommits = commits;
     this._postMessage({ type: "log-loaded", commits, total, hasMore });
   }
 
   private async _fetchMoreLog(skip: number, filter: LogFilter): Promise<void> {
     const result = await this._gitService.getLog({ ...filter, skip });
+    // Rebuild graph from all accumulated commits for continuity
+    const allRaw = [...this._allCommits, ...result.commits];
+    const allWithGraph = GraphBuilder.buildGraph(allRaw);
+    const newCommits = allWithGraph.slice(this._allCommits.length);
+    this._allCommits = allWithGraph;
     this._postMessage({
       type: "more-log-loaded",
-      commits: result.commits,
+      commits: newCommits,
       hasMore: result.hasMore,
     });
   }
@@ -247,6 +254,11 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       tags,
       current: branches.current,
     });
+  }
+
+  private async _loadAuthors(): Promise<void> {
+    const authors = await this._gitService.getAuthors();
+    this._postMessage({ type: "authors-loaded", authors });
   }
 
   private async _openDiff(hash: string, filePath: string): Promise<void> {
@@ -327,6 +339,10 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
     if (this._view) {
       this._postMessage({ type: "refresh-complete" });
     }
+  }
+
+  public filterByFile(filePath: string): void {
+    this._postMessage({ type: "filter-by-file", filePath });
   }
 
   private _postMessage(message: GitLogExtensionMessage): void {

@@ -82,9 +82,8 @@ export function activate(context: vscode.ExtensionContext) {
         return;
       }
       const filePath = vscode.workspace.asRelativePath(editor.document.uri);
-      // Focus the log panel and filter by this file
       await vscode.commands.executeCommand("intellijGit.gitLog.focus");
-      // The log panel will receive the file path via a message
+      gitLogProvider.filterByFile(filePath);
     }),
 
     vscode.commands.registerCommand("intellijGit.fetch", async () => {
@@ -173,7 +172,45 @@ export function activate(context: vscode.ExtensionContext) {
     }),
 
     vscode.commands.registerCommand("intellijGit.refresh", () => {
-      // Trigger refresh by firing the change event
+      gitService!.fireChange();
+    }),
+
+    vscode.commands.registerCommand("intellijGit.stageFile", async () => {
+      const editor = vscode.window.activeTextEditor;
+      if (!editor) return;
+      const filePath = vscode.workspace.asRelativePath(editor.document.uri);
+      try {
+        await gitService!.stageFile(filePath);
+      } catch (e: any) {
+        vscode.window.showErrorMessage(`Stage failed: ${e.message}`);
+      }
+    }),
+
+    vscode.commands.registerCommand("intellijGit.unstageFile", async () => {
+      const editor = vscode.window.activeTextEditor;
+      if (!editor) return;
+      const filePath = vscode.workspace.asRelativePath(editor.document.uri);
+      try {
+        await gitService!.unstageFile(filePath);
+      } catch (e: any) {
+        vscode.window.showErrorMessage(`Unstage failed: ${e.message}`);
+      }
+    }),
+
+    vscode.commands.registerCommand("intellijGit.commit", async () => {
+      await vscode.commands.executeCommand("intellijGit.openCommitPanel");
+    }),
+
+    vscode.commands.registerCommand("intellijGit.commitAndPush", async () => {
+      await vscode.commands.executeCommand("intellijGit.openCommitPanel");
+    }),
+
+    vscode.commands.registerCommand("intellijGit.shelveChanges", async () => {
+      vscode.window.showInformationMessage("Use the Stash feature in the Commit Panel to shelve changes.");
+    }),
+
+    vscode.commands.registerCommand("intellijGit.unshelveChanges", async () => {
+      vscode.window.showInformationMessage("Use the Stash feature in the Commit Panel to restore stashed changes.");
     }),
   );
 

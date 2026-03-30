@@ -22,6 +22,10 @@ export class GitService {
   private fsWatcher: vscode.FileSystemWatcher | undefined;
   private _isGitRepo: boolean | undefined;
 
+  fireChange(): void {
+    this._onDidChange.fire();
+  }
+
   constructor(workspaceRoot: string) {
     this._workspaceRoot = workspaceRoot;
     const options: Partial<SimpleGitOptions> = {
@@ -309,42 +313,59 @@ export class GitService {
         "--root",
         "--no-commit-id",
         "-r",
+        "--numstat",
+        "-M",
+        hash,
+      ]);
+      const nameResult = await this.git.raw([
+        "diff-tree",
+        "--root",
+        "--no-commit-id",
+        "-r",
         "--name-status",
         "-M",
         hash,
       ]);
-      const files: FileChange[] = [];
-      for (const line of result.trim().split("\n").filter(Boolean)) {
+
+      // Parse name-status for status info
+      const statusMap = new Map<string, { status: FileStatus; oldPath?: string }>();
+      for (const line of nameResult.trim().split("\n").filter(Boolean)) {
         const parts = line.split("\t");
         const statusChar = parts[0]![0]!;
         let status: FileStatus;
         let path = parts[1] || "";
         let oldPath: string | undefined;
-
         switch (statusChar) {
-          case "A":
-            status = "added";
-            break;
-          case "M":
-            status = "modified";
-            break;
-          case "D":
-            status = "deleted";
-            break;
-          case "R":
-            status = "renamed";
-            oldPath = parts[1];
-            path = parts[2] || "";
-            break;
-          case "C":
-            status = "copied";
-            oldPath = parts[1];
-            path = parts[2] || "";
-            break;
-          default:
-            status = "modified";
+          case "A": status = "added"; break;
+          case "M": status = "modified"; break;
+          case "D": status = "deleted"; break;
+          case "R": status = "renamed"; oldPath = parts[1]; path = parts[2] || ""; break;
+          case "C": status = "copied"; oldPath = parts[1]; path = parts[2] || ""; break;
+          default: status = "modified";
         }
-        files.push({ path, oldPath, status, staged: false });
+        statusMap.set(path, { status, oldPath });
+      }
+
+      // Parse numstat for additions/deletions
+      const files: FileChange[] = [];
+      for (const line of result.trim().split("\n").filter(Boolean)) {
+        const parts = line.split("\t");
+        const additions = parts[0] === "-" ? undefined : parseInt(parts[0] || "0", 10);
+        const deletions = parts[1] === "-" ? undefined : parseInt(parts[1] || "0", 10);
+        let path = parts[2] || "";
+        // For renames, numstat shows {old => new} or old\tnew
+        if (parts.length === 4) {
+          path = parts[3] || "";
+        }
+        const info = statusMap.get(path) || { status: "modified" as FileStatus };
+        files.push({
+          path,
+          oldPath: info.oldPath,
+          status: info.status,
+          staged: false,
+          additions,
+          deletions,
+        });
       }
       return files;
     } catch {
@@ -532,7 +553,7 @@ export class GitService {
   }
 
   async stageAll(): Promise<void> {
-    await this.git.add("-A");
+    await this.git.raw(["add", "-A"]);
     this._onDidChange.fire();
   }
 
@@ -570,10 +591,13 @@ export class GitService {
 
   // ============ Commit ============
 
-  async commit(message: string, noVerify: boolean = false): Promise<string> {
+  async commit(message: string, noVerify: boolean = false, amend: boolean = false): Promise<string> {
     const args = ["commit", "-m", message];
     if (noVerify) {
       args.push("--no-verify");
+    }
+    if (amend) {
+      args.push("--amend");
     }
     const result = await this.git.raw(args);
     this._onDidChange.fire();
@@ -585,9 +609,14 @@ export class GitService {
   async commitAndPush(
     message: string,
     noVerify: boolean = false,
+    amend: boolean = false,
   ): Promise<string> {
-    const hash = await this.commit(message, noVerify);
-    await this.git.push();
+    const hash = await this.commit(message, noVerify, amend);
+    if (amend) {
+      await this.git.push(["--force-with-lease"]);
+    } else {
+      await this.git.push();
+    }
     return hash;
   }
 
@@ -659,6 +688,56 @@ export class GitService {
 
   async pushBranch(name: string): Promise<void> {
     await this.git.push("origin", name);
+  }
+
+  // ============ Stash ============
+
+  async stashSave(message?: string): Promise<void> {
+    const args = ["stash", "push"];
+    if (message) {
+      args.push("-m", message);
+    }
+    await this.git.raw(args);
+    this._onDidChange.fire();
+  }
+
+  async stashPop(index: number = 0): Promise<void> {
+    await this.git.raw(["stash", "pop", `stash@{${index}}`]);
+    this._onDidChange.fire();
+  }
+
+  async stashApply(index: number = 0): Promise<void> {
+    await this.git.raw(["stash", "apply", `stash@{${index}}`]);
+    this._onDidChange.fire();
+  }
+
+  async stashDrop(index: number = 0): Promise<void> {
+    await this.git.raw(["stash", "drop", `stash@{${index}}`]);
+    this._onDidChange.fire();
+  }
+
+  async stashList(): Promise<{ index: number; message: string; date: string }[]> {
+    try {
+      const result = await this.git.raw(["stash", "list", "--format=%gd%x00%gs%x00%aI"]);
+      return result.trim().split("\n").filter(Boolean).map((line) => {
+        const [ref, message, date] = line.split("\x00");
+        const index = parseInt((ref || "").replace(/stash@\{(\d+)\}/, "$1"), 10);
+        return { index: isNaN(index) ? 0 : index, message: message || "", date: date || "" };
+      });
+    } catch {
+      return [];
+    }
+  }
+
+  // ============ Amend ============
+
+  async getLastCommitMessage(): Promise<string> {
+    try {
+      const result = await this.git.raw(["log", "-1", "--format=%B"]);
+      return result.trim();
+    } catch {
+      return "";
+    }
   }
 
   // ============ Cherry-pick / Revert / Reset ============

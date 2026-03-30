@@ -130,7 +130,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
           );
         } else {
           const leftUri = vscode.Uri.parse(
-            `intellij-git://index/${message.path}`,
+            `intellij-git://staged/${message.path}`,
           );
           const rightUri = vscode.Uri.joinPath(
             vscode.Uri.file(this._gitService.workspaceRoot),
@@ -151,6 +151,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
           const hash = await this._gitService.commit(
             message.message,
             message.noVerify,
+            message.amend,
           );
           this._postMessage({ type: "commit-success", hash });
           await this._refreshStatus();
@@ -164,6 +165,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
           const hash = await this._gitService.commitAndPush(
             message.message,
             message.noVerify,
+            message.amend,
           );
           this._postMessage({ type: "commit-success", hash });
           this._postMessage({
@@ -182,8 +184,64 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         break;
       }
 
+      case "get-last-commit-message": {
+        const msg = await this._gitService.getLastCommitMessage();
+        this._postMessage({ type: "last-commit-message", message: msg });
+        break;
+      }
+
+      case "stash-save":
+        try {
+          await this._gitService.stashSave(message.message);
+          this._postMessage({ type: "info", message: "Changes stashed" });
+          await this._refreshStatus();
+          const stashesAfterSave = await this._gitService.stashList();
+          this._postMessage({ type: "stash-list-loaded", stashes: stashesAfterSave });
+        } catch (e: any) {
+          this._postMessage({ type: "error", message: e.message });
+        }
+        break;
+
+      case "stash-pop":
+        try {
+          await this._gitService.stashPop(message.index);
+          this._postMessage({ type: "info", message: "Stash applied and removed" });
+          await this._refreshStatus();
+          const stashesAfterPop = await this._gitService.stashList();
+          this._postMessage({ type: "stash-list-loaded", stashes: stashesAfterPop });
+        } catch (e: any) {
+          this._postMessage({ type: "error", message: e.message });
+        }
+        break;
+
+      case "stash-apply":
+        try {
+          await this._gitService.stashApply(message.index);
+          this._postMessage({ type: "info", message: "Stash applied" });
+          await this._refreshStatus();
+        } catch (e: any) {
+          this._postMessage({ type: "error", message: e.message });
+        }
+        break;
+
+      case "stash-drop":
+        try {
+          await this._gitService.stashDrop(message.index);
+          this._postMessage({ type: "info", message: "Stash dropped" });
+          const stashesAfterDrop = await this._gitService.stashList();
+          this._postMessage({ type: "stash-list-loaded", stashes: stashesAfterDrop });
+        } catch (e: any) {
+          this._postMessage({ type: "error", message: e.message });
+        }
+        break;
+
+      case "stash-list": {
+        const stashes = await this._gitService.stashList();
+        this._postMessage({ type: "stash-list-loaded", stashes });
+        break;
+      }
+
       case "shelve-files":
-        // Shelve functionality not yet wired up
         this._postMessage({ type: "info", message: "Shelve is not yet implemented" });
         break;
     }

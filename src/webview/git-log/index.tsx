@@ -38,6 +38,7 @@ interface AppState {
   loading: boolean;
   branchTreeCollapsed: Record<string, boolean>;
   detailFileView: "tree" | "flat";
+  authors: string[];
 }
 
 let state: AppState = {
@@ -53,6 +54,7 @@ let state: AppState = {
   loading: true,
   branchTreeCollapsed: { Remote: true },
   detailFileView: "tree",
+  authors: [],
 };
 
 // ============ Initialization ============
@@ -96,6 +98,19 @@ window.addEventListener(
         break;
       case "error":
         showNotification(msg.message, "error");
+        break;
+      case "info":
+        showNotification(msg.message, "info");
+        break;
+      case "authors-loaded":
+        state.authors = msg.authors;
+        render();
+        break;
+      case "filter-by-file":
+        state.filter = { ...state.filter, path: msg.filePath };
+        state.commits = [];
+        vscode.postMessage({ type: "fetch-log", filter: state.filter });
+        render();
         break;
       case "refresh-complete":
         vscode.postMessage({ type: "fetch-log", filter: state.filter });
@@ -144,6 +159,19 @@ function showNotification(message: string, type: "info" | "error"): void {
 
 function render(): void {
   const root = document.getElementById("root")!;
+
+  // Save scroll positions before re-render
+  const commitListEl = document.getElementById("commit-list");
+  const detailPanelEl = document.getElementById("detail-panel");
+  const branchPanelEl = document.getElementById("branch-panel");
+  const savedCommitScroll = commitListEl?.scrollTop ?? 0;
+  const savedDetailScroll = detailPanelEl?.scrollTop ?? 0;
+  const savedBranchScroll = branchPanelEl?.scrollTop ?? 0;
+
+  // Save resize widths
+  const savedBranchWidth = branchPanelEl?.style.width;
+  const savedDetailWidth = detailPanelEl?.style.width;
+
   root.innerHTML = `
     <div class="git-log-container">
       <div class="branch-panel" id="branch-panel">
@@ -163,6 +191,18 @@ function render(): void {
     </div>
   `;
   attachEventListeners();
+
+  // Restore scroll positions
+  const newCommitList = document.getElementById("commit-list");
+  const newDetailPanel = document.getElementById("detail-panel");
+  const newBranchPanel = document.getElementById("branch-panel");
+  if (newCommitList) newCommitList.scrollTop = savedCommitScroll;
+  if (newDetailPanel) newDetailPanel.scrollTop = savedDetailScroll;
+  if (newBranchPanel) newBranchPanel.scrollTop = savedBranchScroll;
+
+  // Restore resize widths
+  if (savedBranchWidth && newBranchPanel) newBranchPanel.style.width = savedBranchWidth;
+  if (savedDetailWidth && newDetailPanel) newDetailPanel.style.width = savedDetailWidth;
 }
 
 // ============ Branch Tree ============
@@ -359,6 +399,7 @@ function renderFilterToolbar(): string {
           </select>
           <select id="filter-user" class="filter-select" title="User">
             <option value="">User ▾</option>
+            ${state.authors.map((a) => `<option value="${escapeHtml(a)}" ${state.filter.author === a ? "selected" : ""}>${escapeHtml(a)}</option>`).join("")}
           </select>
           <select id="filter-date" class="filter-select" title="Date">
             <option value="">Date ▾</option>
@@ -510,7 +551,7 @@ function renderInlineRefs(refs: RefInfo[]): string {
             : type === "remote-branch"
               ? "🌐 "
               : "⑂ ";
-      return `<span class="ref-tag ref-${type}">${icon}${escapeHtml(label)}</span>`;
+      return `<span class="ref-badge ref-${type}">${icon}${escapeHtml(label)}</span>`;
     })
     .join("");
 }
@@ -536,7 +577,7 @@ function renderDetailPanel(): string {
             : ref.type === "remote-branch"
               ? "🌐 "
               : "⑂ ";
-      return `<span class="ref-tag ref-${ref.type}">${icon}${escapeHtml(ref.name)}</span>`;
+      return `<span class="ref-badge ref-${ref.type}">${icon}${escapeHtml(ref.name)}</span>`;
     })
     .join(" ");
 
@@ -615,6 +656,8 @@ function buildFileTree(files: FileChange[]): FileTreeNode[] {
           path: file.path,
           type: "file",
           status: file.status,
+          additions: file.additions,
+          deletions: file.deletions,
         });
       } else {
         let child = current.children!.find(
@@ -695,12 +738,14 @@ function renderFileTree(nodes: FileTreeNode[], depth: number = 0): string {
       } else {
         const statusClass = `file-status-${node.status || "modified"}`;
         const ext = node.name.split(".").pop() || "";
+        const stats = formatFileStats(node.additions, node.deletions);
         return `
         <div class="file-tree-file ${statusClass}" style="padding-left: ${indent + 20}px"
              data-action="open-diff" data-file="${escapeHtml(node.path)}"
              data-hash="${state.selectedCommit?.hash || ""}">
           <span class="file-icon" data-ext="${ext}">📄</span>
           <span class="file-name">${escapeHtml(node.name)}</span>
+          ${stats}
         </div>
       `;
       }
@@ -722,12 +767,14 @@ function renderFileList(files: FileChange[]): string {
               : file.status === "copied"
                 ? "C"
                 : "M";
+      const stats = formatFileStats(file.additions, file.deletions);
       return `
       <div class="file-list-item ${statusClass}"
            data-action="open-diff" data-file="${escapeHtml(file.path)}"
            data-hash="${state.selectedCommit?.hash || ""}">
         <span class="file-status-badge">${statusIcon}</span>
         <span class="file-path">${escapeHtml(file.path)}</span>
+        ${stats}
       </div>
     `;
     })
@@ -807,6 +854,19 @@ function attachEventListeners(): void {
 
   // Right click context menu
   root.addEventListener("contextmenu", (e) => {
+    // Branch context menu
+    const branchItem = (e.target as HTMLElement).closest(
+      ".branch-item[data-context]",
+    ) as HTMLElement | null;
+    if (branchItem) {
+      e.preventDefault();
+      const branchName = branchItem.dataset.branchName || "";
+      const context = branchItem.dataset.context || "";
+      showBranchContextMenu(e as MouseEvent, branchName, context);
+      return;
+    }
+
+    // Commit context menu
     const commitRow = (e.target as HTMLElement).closest(
       ".commit-row[data-hash]",
     ) as HTMLElement | null;
@@ -840,6 +900,15 @@ function attachEventListeners(): void {
     filterBranch.addEventListener("change", () => {
       const val = filterBranch.value;
       applyFilter({ branch: val === "all" ? undefined : val });
+    });
+  }
+
+  const filterUser = document.getElementById(
+    "filter-user",
+  ) as HTMLSelectElement | null;
+  if (filterUser) {
+    filterUser.addEventListener("change", () => {
+      applyFilter({ author: filterUser.value || undefined });
     });
   }
 
@@ -1043,6 +1112,121 @@ function showInputModal(title: string, placeholder: string, defaultValue: string
 
 // ============ Context Menu ============
 
+function showBranchContextMenu(e: MouseEvent, branchName: string, context: string): void {
+  document.querySelector(".context-menu")?.remove();
+
+  const menu = document.createElement("div");
+  menu.className = "context-menu";
+
+  const vw = document.documentElement.clientWidth;
+  const vh = document.documentElement.clientHeight;
+  menu.style.left = `${Math.min(e.clientX, vw - 220)}px`;
+  menu.style.top = `${Math.min(e.clientY, vh - 300)}px`;
+
+  const isRemote = context === "remote-branch";
+  const isCurrent = branchName === state.currentBranch;
+
+  type MenuItem =
+    | { label: "─"; action: null }
+    | { label: string; action: (() => void | Promise<void>) | null; disabled?: boolean };
+
+  const items: MenuItem[] = [];
+
+  if (!isCurrent) {
+    items.push({
+      label: `Checkout '${branchName}'`,
+      action: () => vscode.postMessage({ type: "checkout-branch", name: branchName }),
+    });
+  }
+
+  items.push({ label: "─", action: null });
+
+  if (!isCurrent) {
+    items.push({
+      label: `Merge '${branchName}' into Current`,
+      action: () => vscode.postMessage({ type: "merge-branch", name: branchName }),
+    });
+    items.push({
+      label: `Rebase Current onto '${branchName}'`,
+      action: () => vscode.postMessage({ type: "rebase-onto", name: branchName }),
+    });
+    items.push({ label: "─", action: null });
+  }
+
+  items.push({
+    label: `Compare with Current`,
+    action: () => vscode.postMessage({ type: "compare-with-current", name: branchName }),
+  });
+
+  items.push({ label: "─", action: null });
+
+  if (!isRemote && !isCurrent) {
+    items.push({
+      label: "Rename...",
+      action: async () => {
+        const newName = await showInputModal("Rename Branch", "New branch name", branchName);
+        if (newName && newName !== branchName) {
+          vscode.postMessage({ type: "rename-branch", oldName: branchName, newName });
+        }
+      },
+    });
+  }
+
+  if (!isCurrent) {
+    items.push({
+      label: `Delete '${branchName}'`,
+      action: () => {
+        if (isRemote) {
+          const parts = branchName.split("/");
+          const remote = parts[0];
+          const remoteBranch = parts.slice(1).join("/");
+          vscode.postMessage({ type: "delete-branch", name: remoteBranch, remote });
+        } else {
+          vscode.postMessage({ type: "delete-branch", name: branchName });
+        }
+      },
+    });
+  }
+
+  if (!isRemote) {
+    items.push({ label: "─", action: null });
+    items.push({
+      label: `Push '${branchName}'`,
+      action: () => vscode.postMessage({ type: "push-branch", name: branchName }),
+    });
+  }
+
+  const closeMenu = (ev: MouseEvent) => {
+    if (!menu.contains(ev.target as Node)) {
+      menu.remove();
+      document.removeEventListener("click", closeMenu);
+    }
+  };
+
+  for (const item of items) {
+    if (item.label === "─") {
+      const sep = document.createElement("div");
+      sep.className = "context-menu-separator";
+      menu.appendChild(sep);
+    } else {
+      const el = document.createElement("div");
+      el.className = "context-menu-item" + (item.disabled ? " disabled" : "");
+      el.textContent = item.label;
+      if (!item.disabled) {
+        el.addEventListener("click", () => {
+          menu.remove();
+          document.removeEventListener("click", closeMenu);
+          item.action?.();
+        });
+      }
+      menu.appendChild(el);
+    }
+  }
+
+  document.body.appendChild(menu);
+  setTimeout(() => document.addEventListener("click", closeMenu), 0);
+}
+
 function showContextMenu(e: MouseEvent, hash: string): void {
   // Remove existing menu
   document.querySelector(".context-menu")?.remove();
@@ -1184,6 +1368,14 @@ function showContextMenu(e: MouseEvent, hash: string): void {
 }
 
 // ============ Utilities ============
+
+function formatFileStats(additions?: number, deletions?: number): string {
+  if (additions == null && deletions == null) return "";
+  const parts: string[] = [];
+  if (additions != null && additions > 0) parts.push(`<span class="file-stat-add">+${additions}</span>`);
+  if (deletions != null && deletions > 0) parts.push(`<span class="file-stat-del">-${deletions}</span>`);
+  return parts.length ? `<span class="file-stats">${parts.join(" ")}</span>` : "";
+}
 
 function escapeHtml(text: string): string {
   const div = document.createElement("div");

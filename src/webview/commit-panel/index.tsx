@@ -26,9 +26,13 @@ interface AppState {
   behind: number;
   commitMessage: string;
   noVerify: boolean;
+  amend: boolean;
   commitHistory: string[];
   commitHistoryIndex: number;
   loading: boolean;
+  stashes: { index: number; message: string; date: string }[];
+  showStashPanel: boolean;
+  _messageOverride: boolean;
 }
 
 let state: AppState = {
@@ -39,9 +43,13 @@ let state: AppState = {
   behind: 0,
   commitMessage: "",
   noVerify: false,
+  amend: false,
   commitHistory: [],
   commitHistoryIndex: -1,
   loading: true,
+  stashes: [],
+  showStashPanel: false,
+  _messageOverride: false,
 };
 
 // ============ Init ============
@@ -69,10 +77,23 @@ window.addEventListener(
       case "commit-success":
         state.commitMessage = "";
         state.commitHistoryIndex = -1;
+        state._messageOverride = true;
+        if (state.amend) {
+          state.amend = false;
+        }
         render();
         break;
       case "commit-history":
         state.commitHistory = msg.messages;
+        break;
+      case "last-commit-message":
+        state.commitMessage = msg.message;
+        state._messageOverride = true;
+        render();
+        break;
+      case "stash-list-loaded":
+        state.stashes = msg.stashes;
+        render();
         break;
       case "error":
         showNotification(msg.message, "error");
@@ -89,6 +110,21 @@ window.addEventListener(
 function render(): void {
   const root = document.getElementById("root")!;
 
+  // Save textarea state before re-render
+  const activeEl = document.activeElement;
+  const textarea = document.getElementById("commit-message") as HTMLTextAreaElement | null;
+  const savedMessage = textarea ? textarea.value : state.commitMessage;
+  const savedSelStart = textarea?.selectionStart ?? 0;
+  const savedSelEnd = textarea?.selectionEnd ?? 0;
+  const wasTextareaFocused = activeEl === textarea;
+  const savedScrollTop = root.scrollTop;
+
+  // Update state.commitMessage from live textarea (so render uses latest value)
+  if (textarea && !state._messageOverride) {
+    state.commitMessage = savedMessage;
+  }
+  state._messageOverride = false;
+
   const aheadBehindStr = [
     state.ahead > 0 ? `↑${state.ahead}` : "",
     state.behind > 0 ? `↓${state.behind}` : "",
@@ -104,7 +140,10 @@ function render(): void {
           <span class="branch-name">${escapeHtml(state.branch)}</span>
           ${aheadBehindStr ? `<span class="ahead-behind">${aheadBehindStr}</span>` : ""}
         </span>
-        <button class="icon-btn" id="btn-refresh" title="Refresh">↻</button>
+        <div class="header-actions">
+          <button class="icon-btn" id="btn-stash" title="Stash Changes">📦</button>
+          <button class="icon-btn" id="btn-refresh" title="Refresh">↻</button>
+        </div>
       </div>
 
       <div class="files-section">
@@ -112,14 +151,20 @@ function render(): void {
         ${renderFileSection("Changes", state.unstagedFiles, false)}
       </div>
 
+      ${state.showStashPanel ? renderStashPanel() : ""}
+
       <div class="commit-section">
         <div class="commit-message-wrapper">
           <textarea id="commit-message" class="commit-message"
-                    placeholder="Commit message..."
+                    placeholder="${state.amend ? "Amend commit message..." : "Commit message..."}"
                     rows="3">${escapeHtml(state.commitMessage)}</textarea>
           <div class="char-count" id="char-count"></div>
         </div>
         <div class="commit-options">
+          <label class="checkbox-label">
+            <input type="checkbox" id="amend-check" ${state.amend ? "checked" : ""} />
+            Amend
+          </label>
           <label class="checkbox-label">
             <input type="checkbox" id="no-verify" ${state.noVerify ? "checked" : ""} />
             Skip hooks
@@ -127,12 +172,12 @@ function render(): void {
         </div>
         <div class="commit-buttons">
           <button class="commit-btn primary" id="btn-commit"
-                  ${state.stagedFiles.length === 0 ? "disabled" : ""}>
-            Commit
+                  ${state.stagedFiles.length === 0 && !state.amend ? "disabled" : ""}>
+            ${state.amend ? "Amend Commit" : "Commit"}
           </button>
           <button class="commit-btn" id="btn-commit-push"
-                  ${state.stagedFiles.length === 0 ? "disabled" : ""}>
-            Commit && Push
+                  ${state.stagedFiles.length === 0 && !state.amend ? "disabled" : ""}>
+            ${state.amend ? "Amend && Push" : "Commit && Push"}
           </button>
         </div>
       </div>
@@ -141,6 +186,18 @@ function render(): void {
 
   attachEventListeners();
   updateCharCount();
+
+  // Restore textarea state after re-render
+  const newTextarea = document.getElementById("commit-message") as HTMLTextAreaElement | null;
+  if (newTextarea) {
+    newTextarea.value = state.commitMessage;
+    if (wasTextareaFocused) {
+      newTextarea.focus();
+      newTextarea.selectionStart = savedSelStart;
+      newTextarea.selectionEnd = savedSelEnd;
+    }
+  }
+  root.scrollTop = savedScrollTop;
 }
 
 function renderFileSection(
@@ -232,6 +289,35 @@ function getStatusIcon(status: string): string {
   }
 }
 
+// ============ Stash Panel ============
+
+function renderStashPanel(): string {
+  const items = state.stashes.length === 0
+    ? '<div class="section-empty">No stashes</div>'
+    : state.stashes.map((s) => `
+        <div class="stash-item">
+          <span class="stash-message" title="${escapeHtml(s.message)}">${escapeHtml(s.message)}</span>
+          <div class="stash-actions">
+            <button class="file-action-btn" data-action="stash-apply" data-index="${s.index}" title="Apply">✓</button>
+            <button class="file-action-btn" data-action="stash-pop" data-index="${s.index}" title="Pop (Apply & Remove)">↑</button>
+            <button class="file-action-btn danger" data-action="stash-drop" data-index="${s.index}" title="Drop">✕</button>
+          </div>
+        </div>
+      `).join("");
+
+  return `
+    <div class="stash-panel">
+      <div class="section-header">
+        <span class="section-title">Stashes</span>
+        <span class="section-count">${state.stashes.length}</span>
+        <button class="section-action" data-action="stash-save" title="Stash Changes">+</button>
+        <button class="section-action" data-action="toggle-stash" title="Close">✕</button>
+      </div>
+      ${items}
+    </div>
+  `;
+}
+
 // ============ Event Listeners ============
 
 function attachEventListeners(): void {
@@ -278,6 +364,28 @@ function attachEventListeners(): void {
             staged: target.dataset.staged === "true",
           });
         }
+        break;
+      case "stash-apply": {
+        const idx = parseInt(target.dataset.index || "0", 10);
+        vscode.postMessage({ type: "stash-apply", index: idx });
+        break;
+      }
+      case "stash-pop": {
+        const idx = parseInt(target.dataset.index || "0", 10);
+        vscode.postMessage({ type: "stash-pop", index: idx });
+        break;
+      }
+      case "stash-drop": {
+        const idx = parseInt(target.dataset.index || "0", 10);
+        vscode.postMessage({ type: "stash-drop", index: idx });
+        break;
+      }
+      case "stash-save":
+        vscode.postMessage({ type: "stash-save" });
+        break;
+      case "toggle-stash":
+        state.showStashPanel = !state.showStashPanel;
+        render();
         break;
     }
   });
@@ -331,6 +439,19 @@ function attachEventListeners(): void {
     });
   }
 
+  // Amend checkbox
+  const amendCheck = document.getElementById("amend-check") as HTMLInputElement | null;
+  if (amendCheck) {
+    amendCheck.addEventListener("change", () => {
+      state.amend = amendCheck.checked;
+      if (state.amend && !state.commitMessage) {
+        // Load last commit message when amend is checked
+        vscode.postMessage({ type: "get-last-commit-message" });
+      }
+      render();
+    });
+  }
+
   // Buttons
   document
     .getElementById("btn-commit")
@@ -341,6 +462,18 @@ function attachEventListeners(): void {
   document.getElementById("btn-refresh")?.addEventListener("click", () => {
     vscode.postMessage({ type: "refresh" });
   });
+
+  // Stash button
+  document.getElementById("btn-stash")?.addEventListener("click", () => {
+    if (state.showStashPanel) {
+      state.showStashPanel = false;
+      render();
+    } else {
+      state.showStashPanel = true;
+      vscode.postMessage({ type: "stash-list" });
+      render();
+    }
+  });
 }
 
 function doCommit(andPush: boolean): void {
@@ -348,7 +481,7 @@ function doCommit(andPush: boolean): void {
     showNotification("Please enter a commit message", "error");
     return;
   }
-  if (state.stagedFiles.length === 0) {
+  if (state.stagedFiles.length === 0 && !state.amend) {
     showNotification("No staged files to commit", "error");
     return;
   }
@@ -356,6 +489,7 @@ function doCommit(andPush: boolean): void {
     type: andPush ? "commit-and-push" : "commit",
     message: state.commitMessage,
     noVerify: state.noVerify,
+    amend: state.amend,
   });
 }
 
