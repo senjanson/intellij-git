@@ -341,10 +341,17 @@ function renderBranchTree(): void {
     el.addEventListener("click", (e) => {
       e.stopPropagation();
       const parent = (el as HTMLElement).closest(".tree-node")!;
-      parent.classList.toggle("collapsed");
+      const isNowCollapsed = parent.classList.toggle("collapsed");
+      // Update toggle arrow
+      el.textContent = isNowCollapsed ? "▶" : "▼";
+      // Update folder icon if this is a group node
+      const folderIcon = parent.querySelector(".group-icon");
+      if (folderIcon) {
+        folderIcon.textContent = isNowCollapsed ? "📁" : "📂";
+      }
       const children = parent.nextElementSibling;
       if (children?.classList.contains("tree-children")) {
-        children.classList.toggle("hidden");
+        children.classList.toggle("hidden", isNowCollapsed);
       }
     });
   });
@@ -487,7 +494,7 @@ function renderTreeNode(node: BranchTreeNode, depth: number): string {
       icon = '<span class="tree-icon tag-icon">◇</span>';
       break;
     case "group":
-      icon = '<span class="tree-icon group-icon">📁</span>';
+      icon = `<span class="tree-icon group-icon">${isCollapsed ? "📁" : "📂"}</span>`;
       break;
   }
 
@@ -497,7 +504,7 @@ function renderTreeNode(node: BranchTreeNode, depth: number): string {
 
   let html = `
     <div class="tree-node ${isCollapsed ? "collapsed" : ""}" style="padding-left: ${indent}px;">
-      ${hasChildren ? '<span class="tree-toggle">▶</span>' : '<span class="tree-spacer"></span>'}
+      ${hasChildren ? `<span class="tree-toggle">${isCollapsed ? "▶" : "▼"}</span>` : '<span class="tree-spacer"></span>'}
       <span class="tree-node-label ${isCurrent ? "current-branch" : ""}"
         data-branch="${escapeHtml(node.fullPath)}"
         data-node-type="${node.type}">
