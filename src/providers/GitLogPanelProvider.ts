@@ -42,7 +42,10 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
   }
 
   async refresh(): Promise<void> {
-    await this._loadLog(this._currentFilter);
+    await Promise.all([
+      this._loadLog(this._currentFilter),
+      this._loadBranches(),
+    ]);
   }
 
   private async _handleMessage(msg: WebviewToExtensionMessage): Promise<void> {
@@ -129,7 +132,25 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
           vscode.window.showInformationMessage(`Deleted branch '${msg.name}'`);
           await this.refresh();
         } catch (e: any) {
-          vscode.window.showErrorMessage(`Delete branch failed: ${e.message}`);
+          // Branch not fully merged — offer force delete
+          if (e.message && e.message.includes('not fully merged')) {
+            const choice = await vscode.window.showWarningMessage(
+              `Branch '${msg.name}' is not fully merged. Force delete?`,
+              { modal: true },
+              'Force Delete',
+            );
+            if (choice === 'Force Delete') {
+              try {
+                await this._gitService.deleteBranch(msg.name, true);
+                vscode.window.showInformationMessage(`Force deleted branch '${msg.name}'`);
+                await this.refresh();
+              } catch (e2: any) {
+                vscode.window.showErrorMessage(`Delete branch failed: ${e2.message}`);
+              }
+            }
+          } else {
+            vscode.window.showErrorMessage(`Delete branch failed: ${e.message}`);
+          }
         }
         break;
 

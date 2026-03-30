@@ -1,4 +1,6 @@
 import * as vscode from 'vscode';
+import * as fs from 'fs';
+import * as path from 'path';
 import { GitService } from './git/GitService';
 import { GitLogPanelProvider } from './providers/GitLogPanelProvider';
 import { CommitPanelProvider } from './providers/CommitPanelProvider';
@@ -46,19 +48,48 @@ export function activate(context: vscode.ExtensionContext): void {
     ),
   );
 
-  // Watch for file changes to auto-refresh
-  const fileWatcher = vscode.workspace.createFileSystemWatcher('**/*');
-  let refreshTimeout: ReturnType<typeof setTimeout> | undefined;
-  const debouncedRefresh = () => {
-    if (refreshTimeout) { clearTimeout(refreshTimeout); }
-    refreshTimeout = setTimeout(() => {
+  // Watch .git directory via Node.js fs.watch (recursive) — more reliable than VS Code's
+  // createFileSystemWatcher for .git internals on macOS/Windows.
+  // Mirrors IntelliJ GitRepositoryUpdater: reacts to HEAD, refs/heads, refs/remotes, packed-refs.
+  const gitDir = path.join(workspaceRoot, '.git');
+  let refsRefreshTimeout: ReturnType<typeof setTimeout> | undefined;
+  const debouncedFullRefresh = () => {
+    if (refsRefreshTimeout) { clearTimeout(refsRefreshTimeout); }
+    refsRefreshTimeout = setTimeout(() => {
+      gitLogProvider.refresh();
+      commitPanelProvider.refresh();
+    }, 300);
+  };
+
+  if (fs.existsSync(gitDir)) {
+    const gitDirWatcher = fs.watch(gitDir, { recursive: true }, (_event, filename) => {
+      if (!filename) { return; }
+      const normalized = filename.replace(/\\/g, '/');
+      if (
+        normalized === 'HEAD' ||
+        normalized === 'packed-refs' ||
+        normalized === 'COMMIT_EDITMSG' ||
+        normalized.startsWith('refs/')
+      ) {
+        debouncedFullRefresh();
+      }
+    });
+    context.subscriptions.push({ dispose: () => gitDirWatcher.close() });
+  }
+
+  // Watch working tree changes for commit panel status refresh
+  const workingTreeWatcher = vscode.workspace.createFileSystemWatcher('**/*');
+  let statusRefreshTimeout: ReturnType<typeof setTimeout> | undefined;
+  const debouncedStatusRefresh = () => {
+    if (statusRefreshTimeout) { clearTimeout(statusRefreshTimeout); }
+    statusRefreshTimeout = setTimeout(() => {
       commitPanelProvider.refresh();
     }, 500);
   };
-  fileWatcher.onDidChange(debouncedRefresh);
-  fileWatcher.onDidCreate(debouncedRefresh);
-  fileWatcher.onDidDelete(debouncedRefresh);
-  context.subscriptions.push(fileWatcher);
+  workingTreeWatcher.onDidChange(debouncedStatusRefresh);
+  workingTreeWatcher.onDidCreate(debouncedStatusRefresh);
+  workingTreeWatcher.onDidDelete(debouncedStatusRefresh);
+  context.subscriptions.push(workingTreeWatcher);
 
   // Register commands
   context.subscriptions.push(
