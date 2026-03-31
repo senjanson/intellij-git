@@ -81,6 +81,7 @@ export interface LogFilter {
   dateTo?: string;
   paths?: string[];
   maxCount?: number;
+  sortOrder?: "topo" | "date";
 }
 
 export interface BranchTreeNode {

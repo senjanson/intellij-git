@@ -151,6 +151,15 @@ body {
   margin-left: 4px;
 }
 
+.behind-badge {
+  font-size: 10px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: rgba(224, 108, 117, 0.25);
+  color: #e06c75;
+  margin-left: 2px;
+}
+
 .tree-children.hidden {
   display: none;
 }
@@ -246,6 +255,12 @@ body {
 
 .icon-btn:hover {
   background: var(--vscode-list-hoverBackground);
+}
+
+.icon-btn.active {
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+  border-radius: 3px;
 }
 
 /* ── Commit List Header ── */
@@ -376,6 +391,54 @@ body {
   background: rgba(229, 192, 123, 0.2);
   color: #e5c07b;
   border: 1px solid rgba(229, 192, 123, 0.4);
+}
+
+.ref-combined {
+  background: rgba(80, 160, 80, 0.15);
+  color: #7fb069;
+  border: 1px solid rgba(80, 160, 80, 0.4);
+}
+
+/* ── Load More ── */
+.load-more-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.btn-load-more {
+  padding: 4px 16px;
+  background: var(--vscode-button-secondaryBackground);
+  color: var(--vscode-button-secondaryForeground);
+  border: none;
+  border-radius: 3px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.btn-load-more:hover {
+  background: var(--vscode-button-secondaryHoverBackground);
+}
+
+/* ── File History Banner ── */
+.file-history-banner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+}
+
+.btn-link {
+  background: none;
+  border: none;
+  color: var(--vscode-textLink-foreground);
+  cursor: pointer;
+  font-size: 12px;
+  margin-left: auto;
+}
+
+.btn-link:hover {
+  text-decoration: underline;
 }
 
 /* ── Detail Panel (Right) ── */
@@ -570,6 +633,13 @@ body {
 .file-status-renamed .file-name { color: #e5c07b; }
 .file-status-untracked .file-name { color: #7fb069; }
 .file-status-conflicted .file-name { color: #e06c75; font-weight: bold; }
+
+.file-dir-hint {
+  color: var(--vscode-foreground);
+  opacity: 0.4;
+  font-size: 11px;
+  margin-left: 6px;
+}
 
 /* ── Context Menu ── */
 .context-menu {

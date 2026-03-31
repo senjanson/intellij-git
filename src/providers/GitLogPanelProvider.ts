@@ -88,10 +88,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
 
       case "fetch-commit-detail": {
         const files = await this._gitService.getCommitFiles(msg.hash);
-        const { commits } = await this._gitService.getLog({
-          branch: msg.hash,
-          maxCount: 1,
-        });
+        const { commits } = await this._gitService.getCommitDetail(msg.hash);
         if (commits.length > 0) {
           this._postMessage({
             type: "commit-detail-loaded",
@@ -307,14 +304,75 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       case "compare-with-current":
         try {
           const current = await this._gitService.getCurrentBranch();
-          const title = `${current} ↔ ${msg.name}`;
-          vscode.window.showInformationMessage(
-            `Compare: ${title} — select a file from the log to see differences`,
+          // Show diff-tree summary between current and target branch
+          const diffFiles = await this._gitService.getCompareFiles(
+            current,
+            msg.name,
           );
+          if (diffFiles.length === 0) {
+            vscode.window.showInformationMessage(
+              `No differences between '${current}' and '${msg.name}'`,
+            );
+          } else {
+            // Open the first file's diff as a starting point
+            const leftUri = vscode.Uri.parse(
+              `intellij-git:${diffFiles[0].path}?ref=${current}`,
+            );
+            const rightUri = vscode.Uri.parse(
+              `intellij-git:${diffFiles[0].path}?ref=${msg.name}`,
+            );
+            await vscode.commands.executeCommand(
+              "vscode.diff",
+              leftUri,
+              rightUri,
+              `${diffFiles[0].path} (${current} ↔ ${msg.name})`,
+            );
+          }
         } catch (e: any) {
           vscode.window.showErrorMessage(`Compare failed: ${e.message}`);
         }
         break;
+
+      case "sort-order":
+        this._currentFilter.sortOrder = msg.order;
+        await this._loadLog(this._currentFilter);
+        break;
+
+      case "go-to-hash": {
+        const targetHash = msg.hash.trim();
+        if (targetHash) {
+          this._postMessage({ type: "select-commit", hash: targetHash });
+          try {
+            const files = await this._gitService.getCommitFiles(targetHash);
+            const { commits } = await this._gitService.getCommitDetail(
+              targetHash,
+            );
+            if (commits.length > 0) {
+              this._postMessage({
+                type: "commit-detail-loaded",
+                commit: commits[0],
+                files,
+              });
+            }
+          } catch (e: any) {
+            vscode.window.showErrorMessage(
+              `Commit not found: ${targetHash}`,
+            );
+          }
+        }
+        break;
+      }
+
+      case "fetch-commit-message-template": {
+        try {
+          const template =
+            await this._gitService.getCommitMessageTemplate();
+          this._postMessage({ type: "commit-message-template", template });
+        } catch {
+          this._postMessage({ type: "commit-message-template", template: "" });
+        }
+        break;
+      }
 
       case "fetch-authors": {
         try {

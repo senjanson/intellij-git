@@ -53,7 +53,7 @@ export class GitService {
     const args = [
       "log",
       `--format=${format}`,
-      "--topo-order",
+      filter.sortOrder === "date" ? "--date-order" : "--topo-order",
       `--max-count=${maxCount + 1}`,
     ];
 
@@ -210,6 +210,17 @@ export class GitService {
 
   async getFileAtRevision(hash: string, filePath: string): Promise<string> {
     return this.git(["show", `${hash}:${filePath}`]);
+  }
+
+  async getCompareFiles(branch1: string, branch2: string): Promise<FileChange[]> {
+    const output = await this.git([
+      "diff",
+      "--name-status",
+      "-M",
+      branch1,
+      branch2,
+    ]);
+    return this._parseNameStatus(output, false);
   }
 
   // ── Branches ──
@@ -700,5 +711,57 @@ export class GitService {
   async getCurrentBranch(): Promise<string> {
     const output = await this.git(["rev-parse", "--abbrev-ref", "HEAD"]);
     return output.trim();
+  }
+
+  // ── Single Commit Detail ──
+
+  async getCommitDetail(
+    hash: string,
+  ): Promise<{ commits: CommitInfo[]; hasMore: boolean }> {
+    const format = `${RECORD_SEP}%H${FIELD_SEP}%h${FIELD_SEP}%s${FIELD_SEP}%an${FIELD_SEP}%ae${FIELD_SEP}%aI${FIELD_SEP}%at${FIELD_SEP}%cI${FIELD_SEP}%ct${FIELD_SEP}%P${FIELD_SEP}%D${FIELD_SEP}%b`;
+    const args = ["log", `--format=${format}`, "--max-count=1", hash, "--"];
+    const output = await this.git(args);
+    const records = output.split(RECORD_SEP).filter((r) => r.trim());
+
+    const commits: CommitInfo[] = [];
+    for (const record of records) {
+      const commit = this._parseLogRecord(record);
+      if (commit) {
+        commits.push(commit);
+      }
+    }
+    return { commits, hasMore: false };
+  }
+
+  // ── Commit Message Template ──
+
+  async getCommitMessageTemplate(): Promise<string> {
+    // Check git config for commit.template
+    try {
+      const templatePath = (
+        await this.git(["config", "--get", "commit.template"])
+      ).trim();
+      if (templatePath) {
+        const resolved = templatePath.startsWith("~")
+          ? path.join(
+              process.env.HOME || "",
+              templatePath.substring(1),
+            )
+          : path.isAbsolute(templatePath)
+            ? templatePath
+            : path.join(this._workspaceRoot, templatePath);
+        if (fs.existsSync(resolved)) {
+          return fs.readFileSync(resolved, "utf-8");
+        }
+      }
+    } catch {
+      // No template configured
+    }
+    // Check for .gitmessage in workspace root
+    const localTemplate = path.join(this._workspaceRoot, ".gitmessage");
+    if (fs.existsSync(localTemplate)) {
+      return fs.readFileSync(localTemplate, "utf-8");
+    }
+    return "";
   }
 }

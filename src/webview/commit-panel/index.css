@@ -269,6 +269,83 @@ body {
   z-index: 1000;
 }
 
+/* ── Shelf Section ── */
+.shelf-section {
+  border-top: 1px solid var(--vscode-panel-border, var(--vscode-sideBar-border));
+}
+
+.shelf-list {
+  max-height: 200px;
+  overflow-y: auto;
+}
+
+.shelf-entry {
+  display: flex;
+  align-items: center;
+  padding: 4px 12px;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.shelf-entry:hover {
+  background: var(--vscode-list-hoverBackground);
+}
+
+.shelf-entry:hover .shelf-actions {
+  visibility: visible;
+}
+
+.shelf-name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.shelf-date {
+  color: var(--vscode-foreground);
+  opacity: 0.5;
+  font-size: 10px;
+  flex-shrink: 0;
+}
+
+.shelf-actions {
+  display: flex;
+  gap: 2px;
+  visibility: hidden;
+  flex-shrink: 0;
+}
+
+/* ── Context Menu ── */
+.context-menu {
+  position: fixed;
+  z-index: 1000;
+  min-width: 160px;
+  background: var(--vscode-menu-background, var(--vscode-editor-background));
+  border: 1px solid var(--vscode-menu-border, var(--vscode-panel-border));
+  border-radius: 4px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
+  padding: 4px 0;
+}
+
+.context-menu-item {
+  padding: 6px 16px;
+  cursor: pointer;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.context-menu-item:hover {
+  background: var(--vscode-menu-selectionBackground, var(--vscode-list-hoverBackground));
+  color: var(--vscode-menu-selectionForeground, var(--vscode-foreground));
+}
+
+.context-menu-separator {
+  height: 1px;
+  margin: 4px 0;
+  background: var(--vscode-menu-separatorBackground, var(--vscode-panel-border));
+}
+
 /* ── Scrollbar ── */
 ::-webkit-scrollbar {
   width: 6px;

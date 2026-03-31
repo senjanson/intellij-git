@@ -55,6 +55,17 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         await this._loadStatus();
         break;
 
+      case "fetch-commit-message-template": {
+        try {
+          const template =
+            await this._gitService.getCommitMessageTemplate();
+          this._postMessage({ type: "commit-message-template", template });
+        } catch {
+          this._postMessage({ type: "commit-message-template", template: "" });
+        }
+        break;
+      }
+
       case "stage-file":
         await this._gitService.stageFile(msg.path);
         await this._loadStatus();
@@ -207,7 +218,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
 
       case "unshelve":
         try {
-          await this._shelfManager.unshelve(msg.id);
+          await this._shelfManager.unshelve(msg.id, true);
           await this._loadStatus();
           this._postMessage({
             type: "shelves-loaded",
@@ -216,6 +227,16 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
           vscode.window.showInformationMessage("Unshelved successfully");
         } catch (e: any) {
           vscode.window.showErrorMessage(`Unshelve failed: ${e.message}`);
+        }
+        break;
+
+      case "apply-shelf":
+        try {
+          await this._shelfManager.unshelve(msg.id, false);
+          await this._loadStatus();
+          vscode.window.showInformationMessage("Shelf applied (kept)");
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Apply shelf failed: ${e.message}`);
         }
         break;
 
@@ -290,6 +311,15 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         "index.css",
       ),
     );
+    const codiconsUri = webview.asWebviewUri(
+      vscode.Uri.joinPath(
+        this._extensionUri,
+        "node_modules",
+        "@vscode/codicons",
+        "dist",
+        "codicon.css",
+      ),
+    );
 
     return /* html */ `<!DOCTYPE html>
 <html lang="en">
@@ -301,6 +331,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
     font-src ${webview.cspSource};
     script-src 'nonce-${nonce}';">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link href="${codiconsUri}" rel="stylesheet">
   <link href="${styleUri}" rel="stylesheet">
   <title>Commit</title>
 </head>

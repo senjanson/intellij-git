@@ -17,7 +17,7 @@ let state = {
   currentBranch: "",
   selectedCommit: null as CommitInfo | null,
   selectedFiles: [] as FileChange[],
-  filter: {} as LogFilter,
+  filter: { sortOrder: "topo" } as LogFilter,
   loading: false,
   hasMore: false,
   branchSearchText: "",
@@ -186,6 +186,9 @@ function renderFilterToolbar(): string {
           placeholder="File path..." value="${escapeHtml((state.filter.paths && state.filter.paths[0]) || "")}">
       </div>
       <div class="filter-actions">
+        <button class="filter-btn ${state.filter.sortOrder === "date" ? "active" : ""}"
+          id="btn-sort" title="Toggle sort: ${state.filter.sortOrder === "date" ? "Date Order" : "Topo Order"}">⇅</button>
+        <button class="icon-btn" id="btn-go-to-hash" title="Go to Hash">▶</button>
         <button class="icon-btn" id="btn-refresh" title="Refresh">↺</button>
       </div>
     </div>
@@ -202,7 +205,7 @@ function renderCommitList(): void {
   }
 
   // Virtual scroll container
-  const totalHeight = state.commits.length * ROW_HEIGHT;
+  const totalHeight = state.commits.length * ROW_HEIGHT + (state.hasMore ? 36 : 0);
   container.innerHTML = `
     <div class="commit-list-header">
       <div class="col-graph">Graph</div>
@@ -265,7 +268,27 @@ function renderVisible(): void {
     const isSelected = state.selectedCommit?.hash === commit.hash;
     rows.push(renderCommitRow(commit, i, isSelected));
   }
+
+  // Add "Load More" button if there are more commits
+  if (state.hasMore) {
+    const loadMoreY = state.commits.length * ROW_HEIGHT;
+    rows.push(`
+      <div class="load-more-row" style="position: absolute; top: ${loadMoreY}px; height: 36px; left: 0; right: 0;">
+        <button class="btn-load-more" id="btn-load-more">Load More Commits...</button>
+      </div>
+    `);
+  }
+
   _contentEl.innerHTML = rows.join("");
+
+  // Load More click handler
+  document.getElementById("btn-load-more")?.addEventListener("click", () => {
+    vscode.postMessage({
+      type: "fetch-more-log",
+      offset: state.commits.length,
+      filter: state.filter,
+    });
+  });
 
   // Attach click handlers
   _contentEl.querySelectorAll(".commit-row").forEach((row) => {
@@ -300,6 +323,61 @@ function ensureRowVisible(index: number): void {
   } else if (rowBottom > viewBottom) {
     _scrollEl.scrollTop = rowBottom - _scrollEl.clientHeight;
   }
+}
+
+function renderRefTags(refs: import("../shared/types").RefTag[]): string {
+  // Group local and remote refs to detect combined display (e.g. "⑂ origin & branch")
+  const localRefs = refs.filter((r) => r.type === "local");
+  const remoteRefs = refs.filter((r) => r.type === "remote");
+  const otherRefs = refs.filter((r) => r.type === "head" || r.type === "tag");
+
+  const used = new Set<string>();
+  const tags: string[] = [];
+
+  // HEAD first
+  for (const ref of otherRefs) {
+    if (ref.type === "head") {
+      tags.push(`<span class="ref-tag ref-head">${escapeHtml(ref.name)}</span>`);
+    }
+  }
+
+  // Combined local + remote
+  for (const local of localRefs) {
+    const matchingRemote = remoteRefs.find(
+      (r) => r.name.endsWith("/" + local.name) && !used.has(r.name),
+    );
+    if (matchingRemote) {
+      used.add(matchingRemote.name);
+      const remoteName = matchingRemote.remote || "origin";
+      tags.push(
+        `<span class="ref-tag ref-combined">⑂ ${escapeHtml(remoteName)} &amp; ${escapeHtml(local.name)}</span>`,
+      );
+    } else {
+      tags.push(
+        `<span class="ref-tag ref-local">⑂ ${escapeHtml(local.name)}</span>`,
+      );
+    }
+  }
+
+  // Remaining remotes
+  for (const remote of remoteRefs) {
+    if (!used.has(remote.name)) {
+      tags.push(
+        `<span class="ref-tag ref-remote">${escapeHtml(remote.name)}</span>`,
+      );
+    }
+  }
+
+  // Tags
+  for (const ref of otherRefs) {
+    if (ref.type === "tag") {
+      tags.push(
+        `<span class="ref-tag ref-tag-label">▷ ${escapeHtml(ref.name)}</span>`,
+      );
+    }
+  }
+
+  return tags.join("");
 }
 
 function renderCommitRow(
@@ -360,31 +438,8 @@ function renderCommitRow(
     graphSvg = `<svg class="graph-svg" width="${graphWidth}" height="28">${cols.join("")}</svg>`;
   }
 
-  // Render ref tags
-  const refTags = commit.refs
-    .map((ref) => {
-      let cls = "ref-tag";
-      let icon = "";
-      switch (ref.type) {
-        case "head":
-          cls += " ref-head";
-          break;
-        case "local":
-          cls += " ref-local";
-          icon = "⑂ ";
-          break;
-        case "remote":
-          cls += " ref-remote";
-          icon = "";
-          break;
-        case "tag":
-          cls += " ref-tag-label";
-          icon = "▷ ";
-          break;
-      }
-      return `<span class="${cls}">${icon}${escapeHtml(ref.name)}</span>`;
-    })
-    .join("");
+  // Render ref tags with combined remote/local display
+  const refTags = renderRefTags(commit.refs);
 
   const date = formatDate(commit.authorTimestamp);
 
@@ -593,6 +648,9 @@ function renderTreeNode(node: BranchTreeNode, depth: number): string {
   const aheadBadge = node.branch?.ahead
     ? `<span class="ahead-badge">↑ ${node.branch.ahead}</span>`
     : "";
+  const behindBadge = node.branch?.behind
+    ? `<span class="behind-badge">↓ ${node.branch.behind}</span>`
+    : "";
 
   let html = `
     <div class="tree-node ${isCollapsed ? "collapsed" : ""}" style="padding-left: ${indent}px;">
@@ -602,7 +660,7 @@ function renderTreeNode(node: BranchTreeNode, depth: number): string {
         data-node-type="${node.type}">
         ${icon}
         <span class="tree-node-name">${escapeHtml(node.name)}</span>
-        ${aheadBadge}
+        ${aheadBadge}${behindBadge}
       </span>
     </div>
   `;
@@ -1129,6 +1187,20 @@ function setupFilterHandlers(): void {
 
   document.getElementById("btn-refresh")?.addEventListener("click", () => {
     vscode.postMessage({ type: "refresh" });
+  });
+
+  document.getElementById("btn-sort")?.addEventListener("click", () => {
+    state.filter.sortOrder =
+      state.filter.sortOrder === "date" ? "topo" : "date";
+    vscode.postMessage({ type: "fetch-log", filter: state.filter });
+    render();
+  });
+
+  document.getElementById("btn-go-to-hash")?.addEventListener("click", () => {
+    const hashInput = prompt("Enter commit hash:");
+    if (hashInput && hashInput.trim()) {
+      vscode.postMessage({ type: "go-to-hash", hash: hashInput.trim() });
+    }
   });
 
   // File history exit button

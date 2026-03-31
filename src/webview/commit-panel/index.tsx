@@ -25,6 +25,7 @@ document.addEventListener("DOMContentLoaded", () => {
   render();
   vscode.postMessage({ type: "webview-ready" });
   vscode.postMessage({ type: "fetch-shelves" });
+  vscode.postMessage({ type: "fetch-commit-message-template" });
 });
 
 window.addEventListener("message", (event) => {
@@ -55,6 +56,18 @@ window.addEventListener("message", (event) => {
     case "shelves-loaded":
       state.shelves = msg.shelves;
       renderShelf();
+      break;
+    case "commit-message-template":
+      if (msg.template && !state.commitMessage) {
+        state.commitMessage = msg.template;
+        const ta = document.getElementById(
+          "commit-message",
+        ) as HTMLTextAreaElement;
+        if (ta) {
+          ta.value = msg.template;
+        }
+        saveState();
+      }
       break;
   }
 });
@@ -370,7 +383,8 @@ function renderShelf(): void {
             <span class="shelf-name">${escapeHtml(entry.name)}</span>
             <span class="shelf-date">${new Date(entry.createdAt).toLocaleString()}</span>
             <div class="shelf-actions">
-              <button class="icon-btn shelf-unshelve-btn" data-id="${escapeHtml(entry.id)}" title="Unshelve">↩</button>
+              <button class="icon-btn shelf-apply-btn" data-id="${escapeHtml(entry.id)}" title="Apply (keep shelf)">⤓</button>
+              <button class="icon-btn shelf-unshelve-btn" data-id="${escapeHtml(entry.id)}" title="Unshelve (remove)">↩</button>
               <button class="icon-btn shelf-delete-btn" data-id="${escapeHtml(entry.id)}" title="Delete">×</button>
             </div>
           </div>
@@ -386,6 +400,14 @@ function renderShelf(): void {
   document.getElementById("btn-toggle-shelf")?.addEventListener("click", () => {
     state.shelfExpanded = !state.shelfExpanded;
     renderShelf();
+  });
+
+  container.querySelectorAll(".shelf-apply-btn").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const id = (el as HTMLElement).dataset.id!;
+      vscode.postMessage({ type: "apply-shelf", id });
+    });
   });
 
   container.querySelectorAll(".shelf-unshelve-btn").forEach((el) => {

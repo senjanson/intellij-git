@@ -120,6 +120,7 @@ export interface LogFilter {
   dateTo?: string;
   paths?: string[];
   maxCount?: number;
+  sortOrder?: "topo" | "date";
 }
 
 // ── Webview Messages ──
@@ -147,7 +148,8 @@ export type ExtensionToWebviewMessage =
   | { type: "branches-containing-loaded"; hash: string; branches: string[] }
   | { type: "shelves-loaded"; shelves: ShelfEntry[] }
   | { type: "file-history-mode"; filePath: string; commits: CommitInfo[] }
-  | { type: "select-commit"; hash: string };
+  | { type: "select-commit"; hash: string }
+  | { type: "commit-message-template"; template: string };
 
 export type WebviewToExtensionMessage =
   | { type: "fetch-log"; filter: LogFilter }
@@ -195,12 +197,16 @@ export type WebviewToExtensionMessage =
   | { type: "ignore-file"; path: string }
   | { type: "shelve-files"; filePaths: string[]; name: string }
   | { type: "unshelve"; id: string }
+  | { type: "apply-shelf"; id: string }
   | { type: "delete-shelf"; id: string }
   | { type: "rename-shelf"; id: string; name: string }
   | { type: "fetch-shelves" }
+  | { type: "commit-no-verify"; message: string; amend: boolean }
+  | { type: "commit-and-push-no-verify"; message: string; amend: boolean }
   | { type: "new-branch-from-branch"; from: string }
   | { type: "new-branch-from-commit"; from: string }
   | { type: "rename-branch-dialog"; name: string }
   | { type: "new-tag-at-commit"; hash: string }
-  | { type: "commit-no-verify"; message: string; amend: boolean }
-  | { type: "commit-and-push-no-verify"; message: string; amend: boolean };
+  | { type: "sort-order"; order: "topo" | "date" }
+  | { type: "go-to-hash"; hash: string }
+  | { type: "fetch-commit-message-template" };
