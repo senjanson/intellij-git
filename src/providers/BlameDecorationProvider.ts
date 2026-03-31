@@ -172,7 +172,7 @@ export class BlameDecorationProvider {
     md.appendMarkdown(
       `${new Date(blame.authorTimestamp * 1000).toLocaleString()}\n\n`,
     );
-    const args = encodeURIComponent(JSON.stringify(blame.hash));
+    const args = encodeURIComponent(JSON.stringify({ hash: blame.hash }));
     md.appendMarkdown(
       `[在 Git Log 中查看](command:intellijGit.openCommitInLog?${args})`,
     );

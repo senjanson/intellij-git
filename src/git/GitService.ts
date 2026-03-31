@@ -180,6 +180,7 @@ export class GitService {
   async getCommitFiles(hash: string): Promise<FileChange[]> {
     const output = await this.git([
       "diff-tree",
+      "--root",
       "--no-commit-id",
       "-r",
       "--name-status",

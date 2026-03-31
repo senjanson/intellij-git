@@ -60,7 +60,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
   }
 
   public async selectCommit(hash: string): Promise<void> {
-    this._postMessage({ type: "select-commit" as any, hash });
+    this._postMessage({ type: "select-commit", hash });
   }
 
   private async _handleMessage(msg: WebviewToExtensionMessage): Promise<void> {

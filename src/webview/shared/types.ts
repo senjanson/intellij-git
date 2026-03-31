@@ -79,6 +79,14 @@ export interface BranchTreeNode {
   expanded?: boolean;
 }
 
+export interface ShelfEntry {
+  id: string;
+  name: string;
+  createdAt: number;
+  files: FileChange[];
+  patches: Record<string, string>;
+}
+
 // VS Code API type for the webview
 declare global {
   function acquireVsCodeApi(): {

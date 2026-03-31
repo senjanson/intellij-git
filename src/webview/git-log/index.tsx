@@ -422,7 +422,8 @@ function renderBranchTree(): void {
     el.addEventListener("contextmenu", (e) => {
       e.preventDefault();
       const name = (el as HTMLElement).dataset.branch;
-      if (name && name !== "__all__") {
+      const nodeType = (el as HTMLElement).dataset.nodeType;
+      if (name && name !== "__all__" && nodeType !== "group") {
         showBranchContextMenu(e as MouseEvent, name);
       }
     });

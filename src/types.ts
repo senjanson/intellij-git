@@ -146,7 +146,8 @@ export type ExtensionToWebviewMessage =
   | { type: "authors-loaded"; authors: string[] }
   | { type: "branches-containing-loaded"; hash: string; branches: string[] }
   | { type: "shelves-loaded"; shelves: ShelfEntry[] }
-  | { type: "file-history-mode"; filePath: string; commits: CommitInfo[] };
+  | { type: "file-history-mode"; filePath: string; commits: CommitInfo[] }
+  | { type: "select-commit"; hash: string };
 
 export type WebviewToExtensionMessage =
   | { type: "fetch-log"; filter: LogFilter }

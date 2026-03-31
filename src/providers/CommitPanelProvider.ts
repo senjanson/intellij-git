@@ -220,19 +220,27 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         break;
 
       case "delete-shelf":
-        this._shelfManager.deleteEntry(msg.id);
-        this._postMessage({
-          type: "shelves-loaded",
-          shelves: this._shelfManager.getEntries(),
-        });
+        try {
+          this._shelfManager.deleteEntry(msg.id);
+          this._postMessage({
+            type: "shelves-loaded",
+            shelves: this._shelfManager.getEntries(),
+          });
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Delete shelf failed: ${e.message}`);
+        }
         break;
 
       case "rename-shelf":
-        this._shelfManager.renameEntry(msg.id, msg.name);
-        this._postMessage({
-          type: "shelves-loaded",
-          shelves: this._shelfManager.getEntries(),
-        });
+        try {
+          this._shelfManager.renameEntry(msg.id, msg.name);
+          this._postMessage({
+            type: "shelves-loaded",
+            shelves: this._shelfManager.getEntries(),
+          });
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Rename shelf failed: ${e.message}`);
+        }
         break;
 
       case "ignore-file":
