@@ -1,4 +1,5 @@
 import * as vscode from "vscode";
+import * as path from "path";
 import { GitService } from "../git/GitService";
 import { GraphBuilder } from "../git/GraphBuilder";
 import { getNonce } from "../utils/nonce";
@@ -46,6 +47,20 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       this._loadLog(this._currentFilter),
       this._loadBranches(),
     ]);
+  }
+
+  public postToWebview(msg: ExtensionToWebviewMessage): void {
+    this._postMessage(msg);
+  }
+
+  public async showFileHistory(filePath: string): Promise<void> {
+    const { commits } = await this._gitService.getFileLog(filePath);
+    GraphBuilder.buildGraph(commits);
+    this._postMessage({ type: "file-history-mode", filePath, commits });
+  }
+
+  public async selectCommit(hash: string): Promise<void> {
+    this._postMessage({ type: "select-commit" as any, hash });
   }
 
   private async _handleMessage(msg: WebviewToExtensionMessage): Promise<void> {
@@ -216,6 +231,136 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
 
       case "copy-to-clipboard":
         await vscode.env.clipboard.writeText(msg.text);
+        break;
+
+      case "rename-branch":
+        try {
+          await this._gitService.renameBranch(msg.oldName, msg.newName);
+          vscode.window.showInformationMessage(`Renamed branch '${msg.oldName}' to '${msg.newName}'`);
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Rename branch failed: ${e.message}`);
+        }
+        break;
+
+      case "merge-branch":
+        try {
+          await this._gitService.mergeBranch(msg.name);
+          vscode.window.showInformationMessage(`Merged '${msg.name}' into current branch`);
+          await this.refresh();
+        } catch (e: any) {
+          if (e.message && e.message.toLowerCase().includes("conflict")) {
+            vscode.window.showWarningMessage(`Merge conflicts detected. Please resolve them manually.`);
+          } else {
+            vscode.window.showErrorMessage(`Merge failed: ${e.message}`);
+          }
+          await this.refresh();
+        }
+        break;
+
+      case "rebase-onto":
+        try {
+          await this._gitService.rebaseOnto(msg.name);
+          vscode.window.showInformationMessage(`Rebased onto '${msg.name}'`);
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Rebase failed: ${e.message}`);
+          await this.refresh();
+        }
+        break;
+
+      case "push-branch":
+        try {
+          await this._gitService.pushBranch(msg.remote, msg.name, msg.force, msg.setUpstream);
+          vscode.window.showInformationMessage(`Pushed '${msg.name}' to '${msg.remote}'`);
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Push failed: ${e.message}`);
+        }
+        break;
+
+      case "set-upstream":
+        try {
+          await this._gitService.setUpstream(msg.branch, msg.upstream);
+          vscode.window.showInformationMessage(`Set upstream of '${msg.branch}' to '${msg.upstream}'`);
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Set upstream failed: ${e.message}`);
+        }
+        break;
+
+      case "compare-with-current":
+        try {
+          const current = await this._gitService.getCurrentBranch();
+          const title = `${current} ↔ ${msg.name}`;
+          vscode.window.showInformationMessage(`Compare: ${title} — select a file from the log to see differences`);
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Compare failed: ${e.message}`);
+        }
+        break;
+
+      case "fetch-authors": {
+        try {
+          const authors = await this._gitService.getAuthors();
+          this._postMessage({ type: "authors-loaded", authors });
+        } catch {
+          this._postMessage({ type: "authors-loaded", authors: [] });
+        }
+        break;
+      }
+
+      case "fetch-branches-containing": {
+        try {
+          const branches = await this._gitService.getBranchesContaining(msg.hash);
+          this._postMessage({ type: "branches-containing-loaded", hash: msg.hash, branches });
+        } catch {
+          this._postMessage({ type: "branches-containing-loaded", hash: msg.hash, branches: [] });
+        }
+        break;
+      }
+
+      case "show-file-history": {
+        try {
+          await this.showFileHistory(msg.filePath);
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`File history failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "open-file-readonly": {
+        const uri = vscode.Uri.parse(`intellij-git:${msg.filePath}?ref=${msg.hash}`);
+        await vscode.commands.executeCommand("vscode.open", uri);
+        break;
+      }
+
+      case "diff-with-local": {
+        const leftUri = vscode.Uri.parse(`intellij-git:${msg.filePath}?ref=${msg.hash}`);
+        const absPath = path.join(this._gitService.workspaceRoot, msg.filePath);
+        const rightUri = vscode.Uri.file(absPath);
+        const title = `${msg.filePath} (${msg.hash.substring(0, 8)} ↔ Local)`;
+        await vscode.commands.executeCommand("vscode.diff", leftUri, rightUri, title);
+        break;
+      }
+
+      case "copy-file-path": {
+        let copyPath: string;
+        if (msg.relative) {
+          copyPath = msg.path;
+        } else {
+          copyPath = path.join(this._gitService.workspaceRoot, msg.path);
+        }
+        await vscode.env.clipboard.writeText(copyPath);
+        break;
+      }
+
+      case "ignore-file":
+        try {
+          await this._gitService.ignoreFile(msg.path);
+          vscode.window.showInformationMessage(`Added '${msg.path}' to .gitignore`);
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Ignore failed: ${e.message}`);
+        }
         break;
     }
   }

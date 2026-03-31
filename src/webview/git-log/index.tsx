@@ -21,12 +21,25 @@ let state = {
   loading: false,
   hasMore: false,
   branchSearchText: "",
+  // New state fields
+  authors: [] as string[],
+  selectedIndex: -1,
+  branchesContaining: {} as Record<string, string[]>,
+  fileViewMode: "tree" as "tree" | "flat",
+  fileHistoryMode: false,
+  fileHistoryFilePath: "",
 };
+
+// Module-level references for virtual scroll
+let _scrollEl: HTMLElement | null = null;
+let _contentEl: Element | null = null;
+const ROW_HEIGHT = 28;
 
 // ── Init ──
 document.addEventListener("DOMContentLoaded", () => {
   render();
   vscode.postMessage({ type: "webview-ready" });
+  vscode.postMessage({ type: "fetch-authors" });
 });
 
 window.addEventListener("message", (event) => {
@@ -54,6 +67,24 @@ window.addEventListener("message", (event) => {
       break;
     case "error":
       showError(msg.message);
+      break;
+    case "authors-loaded":
+      state.authors = msg.authors;
+      updateAuthorDropdown();
+      break;
+    case "branches-containing-loaded":
+      state.branchesContaining[msg.hash] = msg.branches;
+      renderBranchesContaining();
+      break;
+    case "file-history-mode":
+      state.fileHistoryMode = true;
+      state.fileHistoryFilePath = msg.filePath;
+      state.commits = msg.commits;
+      state.hasMore = false;
+      render();
+      break;
+    case "select-commit":
+      selectCommit(msg.hash);
       break;
   }
 });
@@ -103,6 +134,16 @@ function render(): void {
 }
 
 function renderFilterToolbar(): string {
+  if (state.fileHistoryMode) {
+    return `
+      <div class="filter-toolbar">
+        <div class="file-history-banner">
+          <span>History for: <strong>${escapeHtml(state.fileHistoryFilePath)}</strong></span>
+          <button class="btn-link" id="btn-exit-file-history">× Exit File History</button>
+        </div>
+      </div>
+    `;
+  }
   return `
     <div class="filter-toolbar">
       <div class="filter-group">
@@ -126,6 +167,12 @@ function renderFilterToolbar(): string {
         </select>
         <select class="filter-select" id="user-filter">
           <option value="">All Users</option>
+          ${state.authors
+            .map(
+              (a) =>
+                `<option value="${escapeHtml(a)}" ${state.filter.author === a ? "selected" : ""}>${escapeHtml(a)}</option>`,
+            )
+            .join("")}
         </select>
         <select class="filter-select" id="date-filter">
           <option value="">All Dates</option>
@@ -133,6 +180,10 @@ function renderFilterToolbar(): string {
           <option value="week">This Week</option>
           <option value="month">This Month</option>
         </select>
+      </div>
+      <div class="filter-group">
+        <input type="text" class="search-input filter-search" id="paths-filter"
+          placeholder="File path..." value="${escapeHtml((state.filter.paths && state.filter.paths[0]) || "")}">
       </div>
       <div class="filter-actions">
         <button class="icon-btn" id="btn-refresh" title="Refresh">↺</button>
@@ -151,7 +202,6 @@ function renderCommitList(): void {
   }
 
   // Virtual scroll container
-  const ROW_HEIGHT = 28;
   const totalHeight = state.commits.length * ROW_HEIGHT;
   container.innerHTML = `
     <div class="commit-list-header">
@@ -160,55 +210,92 @@ function renderCommitList(): void {
       <div class="col-author">Author</div>
       <div class="col-date">Date</div>
     </div>
-    <div class="virtual-scroll" id="virtual-scroll" style="height: calc(100% - 28px); overflow-y: auto;">
+    <div class="virtual-scroll" id="virtual-scroll" tabindex="0" style="height: calc(100% - 28px); overflow-y: auto;">
       <div class="scroll-content" style="height: ${totalHeight}px; position: relative;">
       </div>
     </div>
   `;
 
-  const scrollEl = document.getElementById("virtual-scroll")!;
-  const contentEl = scrollEl.querySelector(".scroll-content")!;
+  _scrollEl = document.getElementById("virtual-scroll")!;
+  _contentEl = _scrollEl.querySelector(".scroll-content")!;
 
-  function renderVisible() {
-    const scrollTop = scrollEl.scrollTop;
-    const viewHeight = scrollEl.clientHeight;
-    const startIdx = Math.floor(scrollTop / ROW_HEIGHT);
-    const endIdx = Math.min(
-      startIdx + Math.ceil(viewHeight / ROW_HEIGHT) + 5,
-      state.commits.length,
-    );
+  _scrollEl.addEventListener("scroll", () => renderVisible());
 
-    const rows: string[] = [];
-    for (let i = startIdx; i < endIdx; i++) {
-      const commit = state.commits[i];
-      const isSelected = state.selectedCommit?.hash === commit.hash;
-      rows.push(renderCommitRow(commit, i, isSelected));
+  // Keyboard navigation
+  _scrollEl.addEventListener("keydown", (e: KeyboardEvent) => {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      const newIdx = Math.min(state.selectedIndex + 1, state.commits.length - 1);
+      if (newIdx >= 0 && newIdx !== state.selectedIndex) {
+        selectCommit(state.commits[newIdx].hash);
+        ensureRowVisible(newIdx);
+      }
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      const newIdx = Math.max(state.selectedIndex - 1, 0);
+      if (state.commits.length > 0 && newIdx !== state.selectedIndex) {
+        selectCommit(state.commits[newIdx].hash);
+        ensureRowVisible(newIdx);
+      }
     }
-    contentEl.innerHTML = rows.join("");
+  });
 
-    // Attach click handlers
-    contentEl.querySelectorAll(".commit-row").forEach((row) => {
-      row.addEventListener("click", () => {
-        const hash = (row as HTMLElement).dataset.hash!;
-        selectCommit(hash);
-      });
-      row.addEventListener("dblclick", () => {
-        const hash = (row as HTMLElement).dataset.hash!;
-        vscode.postMessage({ type: "open-diff", hash, filePath: "" });
-      });
-      row.addEventListener("contextmenu", (e) => {
-        e.preventDefault();
-        const hash = (row as HTMLElement).dataset.hash!;
-        showCommitContextMenu(e as MouseEvent, hash);
-      });
-    });
-  }
-
-  scrollEl.addEventListener("scroll", renderVisible);
   renderVisible();
 
   // Setup filter handlers
   setupFilterHandlers();
+}
+
+function renderVisible(): void {
+  if (!_scrollEl || !_contentEl) return;
+  const scrollTop = _scrollEl.scrollTop;
+  const viewHeight = _scrollEl.clientHeight;
+  const startIdx = Math.floor(scrollTop / ROW_HEIGHT);
+  const endIdx = Math.min(
+    startIdx + Math.ceil(viewHeight / ROW_HEIGHT) + 5,
+    state.commits.length,
+  );
+
+  const rows: string[] = [];
+  for (let i = startIdx; i < endIdx; i++) {
+    const commit = state.commits[i];
+    const isSelected = state.selectedCommit?.hash === commit.hash;
+    rows.push(renderCommitRow(commit, i, isSelected));
+  }
+  _contentEl.innerHTML = rows.join("");
+
+  // Attach click handlers
+  _contentEl.querySelectorAll(".commit-row").forEach((row) => {
+    row.addEventListener("click", () => {
+      const hash = (row as HTMLElement).dataset.hash!;
+      selectCommit(hash);
+    });
+    row.addEventListener("dblclick", () => {
+      const hash = (row as HTMLElement).dataset.hash!;
+      const filePath = state.selectedFiles.length > 0 ? state.selectedFiles[0].path : "";
+      if (filePath) {
+        vscode.postMessage({ type: "open-diff", hash, filePath });
+      }
+    });
+    row.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      const hash = (row as HTMLElement).dataset.hash!;
+      showCommitContextMenu(e as MouseEvent, hash);
+    });
+  });
+}
+
+function ensureRowVisible(index: number): void {
+  if (!_scrollEl) return;
+  const rowTop = index * ROW_HEIGHT;
+  const rowBottom = rowTop + ROW_HEIGHT;
+  const viewTop = _scrollEl.scrollTop;
+  const viewBottom = viewTop + _scrollEl.clientHeight;
+  if (rowTop < viewTop) {
+    _scrollEl.scrollTop = rowTop;
+  } else if (rowBottom > viewBottom) {
+    _scrollEl.scrollTop = rowBottom - _scrollEl.clientHeight;
+  }
 }
 
 function renderCommitRow(
@@ -582,17 +669,18 @@ function renderCommitDetail(): void {
               .join(", ")}</div>`
           : ""
       }
+      <div id="branches-containing"></div>
     </div>
     <div class="detail-files">
       <div class="files-header">
         <span class="files-title">Changed Files (${files.length})</span>
         <div class="files-toolbar">
-          <button class="icon-btn" id="btn-tree-view" title="Tree view">🌲</button>
-          <button class="icon-btn" id="btn-flat-view" title="Flat view">☰</button>
+          <button class="icon-btn ${state.fileViewMode === "tree" ? "active" : ""}" id="btn-tree-view" title="Tree view">🌲</button>
+          <button class="icon-btn ${state.fileViewMode === "flat" ? "active" : ""}" id="btn-flat-view" title="Flat view">☰</button>
         </div>
       </div>
       <div class="file-tree" id="file-tree">
-        ${renderFileTree(fileTree, 0)}
+        ${state.fileViewMode === "tree" ? renderFileTree(fileTree, 0) : renderFlatFileList(files)}
       </div>
     </div>
   `;
@@ -623,14 +711,32 @@ function renderCommitDetail(): void {
 
   container.querySelectorAll(".file-node").forEach((el) => {
     el.addEventListener("click", () => {
-      const path = (el as HTMLElement).dataset.path!;
+      const filePath = (el as HTMLElement).dataset.path!;
       vscode.postMessage({
         type: "open-diff",
         hash: commit.hash,
-        filePath: path,
+        filePath,
       });
     });
+    el.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      const filePath = (el as HTMLElement).dataset.path!;
+      showFileContextMenu(e as MouseEvent, commit.hash, filePath);
+    });
   });
+
+  // Tree / Flat toggle
+  document.getElementById("btn-tree-view")?.addEventListener("click", () => {
+    state.fileViewMode = "tree";
+    renderCommitDetail();
+  });
+  document.getElementById("btn-flat-view")?.addEventListener("click", () => {
+    state.fileViewMode = "flat";
+    renderCommitDetail();
+  });
+
+  // Render branches containing if available
+  renderBranchesContaining();
 }
 
 interface FileTreeNode {
@@ -760,9 +866,25 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
         vscode.postMessage({ type: "copy-to-clipboard", text: hash }),
     },
     {
+      label: "Copy Revision Number",
+      action: () =>
+        vscode.postMessage({ type: "copy-to-clipboard", text: commit.shortHash }),
+    },
+    {
       label: "Copy Commit Message",
       action: () =>
         vscode.postMessage({ type: "copy-to-clipboard", text: commit.subject }),
+    },
+    { label: "─", action: () => {} },
+    {
+      label: "Compare with Local",
+      action: () => {
+        if (state.selectedFiles.length > 0) {
+          vscode.postMessage({ type: "diff-with-local", hash, filePath: state.selectedFiles[0].path });
+        } else {
+          alert("Please select a file first");
+        }
+      },
     },
     { label: "─", action: () => {} },
     {
@@ -816,6 +938,48 @@ function showBranchContextMenu(e: MouseEvent, branchName: string): void {
     {
       label: "New Branch from Here...",
       action: () => createBranchFromCommit(branchName),
+    },
+    { label: "─", action: () => {} },
+    {
+      label: "Rename Branch...",
+      action: () => {
+        const newName = prompt("New branch name:", branchName);
+        if (newName && newName !== branchName) {
+          vscode.postMessage({ type: "rename-branch", oldName: branchName, newName });
+        }
+      },
+    },
+    {
+      label: "Merge into Current",
+      action: () => {
+        if (confirm(`Merge '${branchName}' into current branch?`)) {
+          vscode.postMessage({ type: "merge-branch", name: branchName });
+        }
+      },
+    },
+    {
+      label: "Rebase Current onto This",
+      action: () => {
+        if (confirm(`Rebase current branch onto '${branchName}'?`)) {
+          vscode.postMessage({ type: "rebase-onto", name: branchName });
+        }
+      },
+    },
+    { label: "─", action: () => {} },
+    {
+      label: "Compare with Current",
+      action: () =>
+        vscode.postMessage({ type: "compare-with-current", name: branchName }),
+    },
+    {
+      label: "Push Branch",
+      action: () =>
+        vscode.postMessage({ type: "push-branch", name: branchName, remote: "origin", force: false, setUpstream: false }),
+    },
+    {
+      label: "Set as Upstream",
+      action: () =>
+        vscode.postMessage({ type: "set-upstream", branch: branchName, upstream: "origin/" + branchName }),
     },
     { label: "─", action: () => {} },
     {
@@ -908,6 +1072,20 @@ function setupFilterHandlers(): void {
     vscode.postMessage({ type: "fetch-log", filter: state.filter });
   });
 
+  document.getElementById("user-filter")?.addEventListener("change", (e) => {
+    state.filter.author = (e.target as HTMLSelectElement).value || undefined;
+    vscode.postMessage({ type: "fetch-log", filter: state.filter });
+  });
+
+  document.getElementById("paths-filter")?.addEventListener(
+    "input",
+    debounce((e: Event) => {
+      const value = (e.target as HTMLInputElement).value;
+      state.filter.paths = value ? [value] : undefined;
+      vscode.postMessage({ type: "fetch-log", filter: state.filter });
+    }, 500),
+  );
+
   document.getElementById("date-filter")?.addEventListener("change", (e) => {
     const val = (e.target as HTMLSelectElement).value;
     const now = new Date();
@@ -939,6 +1117,13 @@ function setupFilterHandlers(): void {
 
   document.getElementById("btn-refresh")?.addEventListener("click", () => {
     vscode.postMessage({ type: "refresh" });
+  });
+
+  // File history exit button
+  document.getElementById("btn-exit-file-history")?.addEventListener("click", () => {
+    state.fileHistoryMode = false;
+    state.fileHistoryFilePath = "";
+    vscode.postMessage({ type: "fetch-log", filter: state.filter });
   });
 }
 
@@ -1006,9 +1191,11 @@ function selectCommit(hash: string): void {
   const commit = state.commits.find((c) => c.hash === hash);
   if (commit) {
     state.selectedCommit = commit;
+    state.selectedIndex = state.commits.indexOf(commit);
     vscode.postMessage({ type: "fetch-commit-detail", hash });
-    // Re-render commit list to update selection
-    renderCommitList();
+    vscode.postMessage({ type: "fetch-branches-containing", hash });
+    // Re-render visible rows to update selection without rebuilding entire list
+    renderVisible();
   }
 }
 
@@ -1093,4 +1280,74 @@ function debounce<T extends (...args: any[]) => void>(fn: T, ms: number): T {
     clearTimeout(timer);
     timer = setTimeout(() => fn(...args), ms);
   }) as unknown as T;
+}
+
+// ── New Helper Functions ──
+
+function updateAuthorDropdown(): void {
+  const select = document.getElementById("user-filter") as HTMLSelectElement;
+  if (!select) return;
+  const current = state.filter.author || "";
+  select.innerHTML = `<option value="">All Users</option>` +
+    state.authors.map(a =>
+      `<option value="${escapeHtml(a)}" ${current === a ? "selected" : ""}>${escapeHtml(a)}</option>`
+    ).join("");
+}
+
+function renderBranchesContaining(): void {
+  const el = document.getElementById("branches-containing");
+  if (!el || !state.selectedCommit) return;
+  const branches = state.branchesContaining[state.selectedCommit.hash];
+  if (!branches || branches.length === 0) {
+    el.innerHTML = "";
+    return;
+  }
+  el.innerHTML = `<div class="detail-branches-containing">In ${branches.length} branch${branches.length > 1 ? "es" : ""}: ${branches.map(b => `<span class="ref-tag ref-local">${escapeHtml(b)}</span>`).join(" ")}</div>`;
+}
+
+function renderFlatFileList(files: FileChange[]): string {
+  return files.map(file => {
+    const statusClass = `file-status-${file.status || "modified"}`;
+    const fileName = file.path.split("/").pop() || file.path;
+    const dirPath = file.path.substring(0, file.path.length - fileName.length);
+    return `
+      <div class="file-node ${statusClass}" data-path="${escapeHtml(file.path)}">
+        <span class="file-icon">${getFileIcon(fileName)}</span>
+        <span class="file-name">${escapeHtml(fileName)}</span>
+        ${dirPath ? `<span class="file-dir-hint">${escapeHtml(dirPath)}</span>` : ""}
+      </div>
+    `;
+  }).join("");
+}
+
+function showFileContextMenu(e: MouseEvent, hash: string, filePath: string): void {
+  removeContextMenu();
+  const items = [
+    {
+      label: "Show Diff",
+      action: () => vscode.postMessage({ type: "open-diff", hash, filePath }),
+    },
+    {
+      label: "Show Diff with Local",
+      action: () => vscode.postMessage({ type: "diff-with-local", hash, filePath }),
+    },
+    {
+      label: "Open in Editor (Read-only)",
+      action: () => vscode.postMessage({ type: "open-file-readonly", hash, filePath }),
+    },
+    {
+      label: "Show History for File",
+      action: () => vscode.postMessage({ type: "show-file-history", filePath }),
+    },
+    { label: "─", action: () => {} },
+    {
+      label: "Copy Path",
+      action: () => vscode.postMessage({ type: "copy-file-path", path: filePath, relative: false }),
+    },
+    {
+      label: "Copy Relative Path",
+      action: () => vscode.postMessage({ type: "copy-file-path", path: filePath, relative: true }),
+    },
+  ];
+  showContextMenu(e.clientX, e.clientY, items);
 }

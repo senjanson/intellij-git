@@ -1,6 +1,7 @@
 import { execFile } from "child_process";
 import { promisify } from "util";
 import * as path from "path";
+import * as fs from "fs";
 import {
   CommitInfo,
   BranchInfo,
@@ -306,6 +307,94 @@ export class GitService {
     await this.git(["branch", force ? "-D" : "-d", name]);
   }
 
+  async renameBranch(oldName: string, newName: string): Promise<void> {
+    await this.git(["branch", "-m", oldName, newName]);
+  }
+
+  async mergeBranch(branchName: string): Promise<void> {
+    await this.git(["merge", branchName]);
+  }
+
+  async rebaseOnto(branchName: string): Promise<void> {
+    await this.git(["rebase", branchName]);
+  }
+
+  async getRemotes(): Promise<string[]> {
+    const output = await this.git(["remote"]);
+    return output.split("\n").filter(Boolean);
+  }
+
+  async pushBranch(remote: string, branch: string, force?: boolean, setUpstream?: boolean): Promise<string> {
+    const args = ["push"];
+    if (setUpstream) {
+      args.push("-u");
+    }
+    if (force) {
+      args.push("--force-with-lease");
+    }
+    args.push(remote, branch);
+    return this.git(args);
+  }
+
+  async setUpstream(localBranch: string, upstream: string): Promise<void> {
+    await this.git(["branch", `--set-upstream-to=${upstream}`, localBranch]);
+  }
+
+  async getBranchesContaining(hash: string): Promise<string[]> {
+    const output = await this.git(["branch", "-a", "--contains", hash]);
+    return output
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => line.replace(/^\*?\s+/, "").trim())
+      .filter((line) => !line.includes("HEAD detached"));
+  }
+
+  async ignoreFile(filePath: string): Promise<void> {
+    const gitignorePath = path.join(this._workspaceRoot, ".gitignore");
+    let content = "";
+    try {
+      content = fs.readFileSync(gitignorePath, "utf-8");
+    } catch {
+      // File doesn't exist yet
+    }
+    if (!content.endsWith("\n") && content.length > 0) {
+      content += "\n";
+    }
+    content += filePath + "\n";
+    fs.writeFileSync(gitignorePath, content, "utf-8");
+  }
+
+  async getFileLog(filePath: string, maxCount: number = 500): Promise<{ commits: CommitInfo[]; hasMore: boolean }> {
+    const format = `${RECORD_SEP}%H${FIELD_SEP}%h${FIELD_SEP}%s${FIELD_SEP}%an${FIELD_SEP}%ae${FIELD_SEP}%aI${FIELD_SEP}%at${FIELD_SEP}%cI${FIELD_SEP}%ct${FIELD_SEP}%P${FIELD_SEP}%D${FIELD_SEP}%b`;
+    const args = [
+      "log",
+      `--format=${format}`,
+      "--topo-order",
+      "--follow",
+      `--max-count=${maxCount + 1}`,
+      "--",
+      filePath,
+    ];
+
+    const output = await this.git(args);
+    const records = output.split(RECORD_SEP).filter((r) => r.trim());
+
+    const commits: CommitInfo[] = [];
+    for (const record of records) {
+      const commit = this._parseLogRecord(record);
+      if (commit) {
+        commits.push(commit);
+      }
+    }
+
+    const hasMore = commits.length > maxCount;
+    if (hasMore) {
+      commits.pop();
+    }
+
+    return { commits, hasMore };
+  }
+
   // ── Status & Stage ──
 
   async getStatus(): Promise<{ staged: FileChange[]; unstaged: FileChange[] }> {
@@ -442,10 +531,13 @@ export class GitService {
 
   // ── Commit ──
 
-  async commit(message: string, amend: boolean = false): Promise<string> {
+  async commit(message: string, amend: boolean = false, noVerify: boolean = false): Promise<string> {
     const args = ["commit", "-m", message];
     if (amend) {
       args.push("--amend");
+    }
+    if (noVerify) {
+      args.push("--no-verify");
     }
     const output = await this.git(args);
     // Extract hash from output like "[branch abc1234] message"

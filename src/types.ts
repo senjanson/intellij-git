@@ -119,7 +119,11 @@ export type ExtensionToWebviewMessage =
   | { type: 'commit-error'; error: string }
   | { type: 'loading'; loading: boolean }
   | { type: 'error'; message: string }
-  | { type: 'config-updated'; config: Record<string, unknown> };
+  | { type: 'config-updated'; config: Record<string, unknown> }
+  | { type: 'authors-loaded'; authors: string[] }
+  | { type: 'branches-containing-loaded'; hash: string; branches: string[] }
+  | { type: 'shelves-loaded'; shelves: ShelfEntry[] }
+  | { type: 'file-history-mode'; filePath: string; commits: CommitInfo[] };
 
 export type WebviewToExtensionMessage =
   | { type: 'fetch-log'; filter: LogFilter }
@@ -145,4 +149,24 @@ export type WebviewToExtensionMessage =
   | { type: 'refresh' }
   | { type: 'fetch-status' }
   | { type: 'revert-file'; path: string }
-  | { type: 'webview-ready' };
+  | { type: 'webview-ready' }
+  | { type: 'rename-branch'; oldName: string; newName: string }
+  | { type: 'merge-branch'; name: string }
+  | { type: 'rebase-onto'; name: string }
+  | { type: 'push-branch'; name: string; remote: string; force: boolean; setUpstream: boolean }
+  | { type: 'set-upstream'; branch: string; upstream: string }
+  | { type: 'compare-with-current'; name: string }
+  | { type: 'fetch-authors' }
+  | { type: 'fetch-branches-containing'; hash: string }
+  | { type: 'show-file-history'; filePath: string }
+  | { type: 'open-file-readonly'; hash: string; filePath: string }
+  | { type: 'diff-with-local'; hash: string; filePath: string }
+  | { type: 'copy-file-path'; path: string; relative: boolean }
+  | { type: 'ignore-file'; path: string }
+  | { type: 'shelve-files'; filePaths: string[]; name: string }
+  | { type: 'unshelve'; id: string }
+  | { type: 'delete-shelf'; id: string }
+  | { type: 'rename-shelf'; id: string; name: string }
+  | { type: 'fetch-shelves' }
+  | { type: 'commit-no-verify'; message: string; amend: boolean }
+  | { type: 'commit-and-push-no-verify'; message: string; amend: boolean };

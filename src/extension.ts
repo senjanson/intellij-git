@@ -133,8 +133,11 @@ export function activate(context: vscode.ExtensionContext): void {
         return;
       }
       const filePath = vscode.workspace.asRelativePath(editor.document.uri);
-      vscode.commands.executeCommand("intellijGit.gitLog.focus");
-      // The log panel will be opened - we'd need to send a filter message
+      await vscode.commands.executeCommand("intellijGit.gitLog.focus");
+      // Small delay to ensure webview is ready
+      setTimeout(() => {
+        gitLogProvider.showFileHistory(filePath);
+      }, 300);
     }),
     vscode.commands.registerCommand("intellijGit.fetch", async () => {
       try {
@@ -154,6 +157,12 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }),
     vscode.commands.registerCommand("intellijGit.pull", async () => {
+      const strategy = await vscode.window.showQuickPick(
+        ["Merge (default)", "Rebase"],
+        { placeHolder: "Pull strategy" },
+      );
+      if (!strategy) return;
+      const rebase = strategy === "Rebase";
       try {
         await vscode.window.withProgress(
           {
@@ -161,7 +170,7 @@ export function activate(context: vscode.ExtensionContext): void {
             title: "Pulling...",
           },
           async () => {
-            await gitService.pull();
+            await gitService.pull(rebase ? "rebase" : "merge");
           },
         );
         vscode.window.showInformationMessage("Pull complete");
@@ -172,6 +181,11 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }),
     vscode.commands.registerCommand("intellijGit.push", async () => {
+      const option = await vscode.window.showQuickPick(
+        ["Push", "Push (Force with Lease)", "Push & Set Upstream"],
+        { placeHolder: "Push options" },
+      );
+      if (!option) return;
       try {
         await vscode.window.withProgress(
           {
@@ -179,7 +193,20 @@ export function activate(context: vscode.ExtensionContext): void {
             title: "Pushing...",
           },
           async () => {
-            await gitService.push();
+            switch (option) {
+              case "Push":
+                await gitService.push();
+                break;
+              case "Push (Force with Lease)":
+                await gitService.push(undefined, undefined, true);
+                break;
+              case "Push & Set Upstream": {
+                const branch = await gitService.getCurrentBranch();
+                await gitService.push("origin", branch, false);
+                await gitService.setUpstream(branch, `origin/${branch}`);
+                break;
+              }
+            }
           },
         );
         vscode.window.showInformationMessage("Push complete");
@@ -189,10 +216,17 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }),
     vscode.commands.registerCommand("intellijGit.shelveChanges", () => {
-      vscode.window.showInformationMessage("Shelve Changes: coming soon");
+      vscode.commands.executeCommand("intellijGit.commitPanel.focus");
     }),
     vscode.commands.registerCommand("intellijGit.unshelveChanges", () => {
-      vscode.window.showInformationMessage("Unshelve Changes: coming soon");
+      vscode.commands.executeCommand("intellijGit.commitPanel.focus");
+    }),
+    vscode.commands.registerCommand("intellijGit.openCommitInLog", async (args: { hash: string }) => {
+      if (!args?.hash) return;
+      await vscode.commands.executeCommand("intellijGit.gitLog.focus");
+      setTimeout(() => {
+        gitLogProvider.selectCommit(args.hash);
+      }, 300);
     }),
   );
 

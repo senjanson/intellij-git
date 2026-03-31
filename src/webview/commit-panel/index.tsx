@@ -1,4 +1,4 @@
-import { FileChange } from "../shared/types";
+import { FileChange, ShelfEntry } from "../shared/types";
 
 const vscode = acquireVsCodeApi();
 
@@ -9,6 +9,10 @@ let state = {
   amend: false,
   messageHistory: [] as string[],
   historyIndex: -1,
+  // New state fields
+  noVerify: false,
+  shelves: [] as ShelfEntry[],
+  shelfExpanded: true,
 };
 
 // Restore state
@@ -20,6 +24,7 @@ if (saved) {
 document.addEventListener("DOMContentLoaded", () => {
   render();
   vscode.postMessage({ type: "webview-ready" });
+  vscode.postMessage({ type: "fetch-shelves" });
 });
 
 window.addEventListener("message", (event) => {
@@ -47,6 +52,10 @@ window.addEventListener("message", (event) => {
     case "error":
       showError(msg.message);
       break;
+    case "shelves-loaded":
+      state.shelves = msg.shelves;
+      renderShelf();
+      break;
   }
 });
 
@@ -70,16 +79,22 @@ function render(): void {
             <input type="checkbox" id="amend-checkbox" ${state.amend ? "checked" : ""}>
             Amend
           </label>
+          <label class="checkbox-label">
+            <input type="checkbox" id="no-verify" ${state.noVerify ? "checked" : ""}>
+            Skip Hooks (--no-verify)
+          </label>
         </div>
         <div class="commit-buttons">
           <button class="btn btn-primary" id="btn-commit">Commit</button>
           <button class="btn btn-secondary" id="btn-commit-push">Commit && Push</button>
         </div>
       </div>
+      <div id="shelf-area"></div>
     </div>
   `;
 
   renderFileLists();
+  renderShelf();
   setupEventHandlers();
 }
 
@@ -122,29 +137,34 @@ function renderFileLists(): void {
 
   // Attach file handlers
   container.querySelectorAll(".file-item").forEach((el) => {
-    const path = (el as HTMLElement).dataset.path!;
+    const filePath = (el as HTMLElement).dataset.path!;
     const isStaged = (el as HTMLElement).dataset.staged === "true";
 
     el.querySelector(".file-action-btn")?.addEventListener("click", (e) => {
       e.stopPropagation();
       if (isStaged) {
-        vscode.postMessage({ type: "unstage-file", path });
+        vscode.postMessage({ type: "unstage-file", path: filePath });
       } else {
-        vscode.postMessage({ type: "stage-file", path });
+        vscode.postMessage({ type: "stage-file", path: filePath });
       }
     });
 
     el.querySelector(".file-revert-btn")?.addEventListener("click", (e) => {
       e.stopPropagation();
-      vscode.postMessage({ type: "revert-file", path });
+      vscode.postMessage({ type: "revert-file", path: filePath });
     });
 
     el.addEventListener("click", () => {
       vscode.postMessage({
         type: "open-diff",
         hash: "working",
-        filePath: path,
+        filePath,
       });
+    });
+
+    el.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      showFileContextMenu(e as MouseEvent, filePath, isStaged);
     });
   });
 
@@ -225,6 +245,10 @@ function setupEventHandlers(): void {
     saveState();
   });
 
+  document.getElementById("no-verify")?.addEventListener("change", (e) => {
+    state.noVerify = (e.target as HTMLInputElement).checked;
+  });
+
   document.getElementById("btn-commit")?.addEventListener("click", doCommit);
   document
     .getElementById("btn-commit-push")
@@ -237,7 +261,7 @@ function doCommit(): void {
     return;
   }
   vscode.postMessage({
-    type: "commit",
+    type: state.noVerify ? "commit-no-verify" : "commit",
     message: state.commitMessage,
     amend: state.amend,
   });
@@ -249,7 +273,7 @@ function doCommitAndPush(): void {
     return;
   }
   vscode.postMessage({
-    type: "commit-and-push",
+    type: state.noVerify ? "commit-and-push-no-verify" : "commit-and-push",
     message: state.commitMessage,
     amend: state.amend,
   });
@@ -311,4 +335,136 @@ function saveState(): void {
     messageHistory: state.messageHistory,
     historyIndex: state.historyIndex,
   });
+}
+
+// ── Shelf Area ──
+
+function renderShelf(): void {
+  const container = document.getElementById("shelf-area");
+  if (!container) return;
+
+  if (state.shelves.length === 0) {
+    container.innerHTML = `
+      <div class="shelf-section">
+        <div class="section-header">
+          <span class="section-title">Shelf (0)</span>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  container.innerHTML = `
+    <div class="shelf-section">
+      <div class="section-header">
+        <button class="icon-btn" id="btn-toggle-shelf" title="Toggle">${state.shelfExpanded ? "▼" : "▶"}</button>
+        <span class="section-title">Shelf (${state.shelves.length})</span>
+      </div>
+      ${state.shelfExpanded ? `<div class="shelf-list" id="shelf-list">
+        ${state.shelves.map(entry => `
+          <div class="shelf-entry" data-id="${escapeHtml(entry.id)}">
+            <span class="shelf-name">${escapeHtml(entry.name)}</span>
+            <span class="shelf-date">${new Date(entry.createdAt).toLocaleString()}</span>
+            <div class="shelf-actions">
+              <button class="icon-btn shelf-unshelve-btn" data-id="${escapeHtml(entry.id)}" title="Unshelve">↩</button>
+              <button class="icon-btn shelf-delete-btn" data-id="${escapeHtml(entry.id)}" title="Delete">×</button>
+            </div>
+          </div>
+        `).join("")}
+      </div>` : ""}
+    </div>
+  `;
+
+  document.getElementById("btn-toggle-shelf")?.addEventListener("click", () => {
+    state.shelfExpanded = !state.shelfExpanded;
+    renderShelf();
+  });
+
+  container.querySelectorAll(".shelf-unshelve-btn").forEach(el => {
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const id = (el as HTMLElement).dataset.id!;
+      vscode.postMessage({ type: "unshelve", id });
+    });
+  });
+
+  container.querySelectorAll(".shelf-delete-btn").forEach(el => {
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const id = (el as HTMLElement).dataset.id!;
+      if (confirm("Delete this shelf entry?")) {
+        vscode.postMessage({ type: "delete-shelf", id });
+      }
+    });
+  });
+}
+
+// ── File Context Menu ──
+
+function showFileContextMenu(e: MouseEvent, filePath: string, isStaged: boolean): void {
+  removeContextMenu();
+  const items: { label: string; action: () => void }[] = [
+    {
+      label: isStaged ? "Unstage" : "Stage",
+      action: () => vscode.postMessage({ type: isStaged ? "unstage-file" : "stage-file", path: filePath }),
+    },
+    {
+      label: "Show Diff",
+      action: () => vscode.postMessage({ type: "open-diff", hash: "working", filePath }),
+    },
+    {
+      label: "Revert Changes",
+      action: () => vscode.postMessage({ type: "revert-file", path: filePath }),
+    },
+    { label: "─", action: () => {} },
+    {
+      label: "Ignore File",
+      action: () => vscode.postMessage({ type: "ignore-file", path: filePath }),
+    },
+    {
+      label: "Move to Shelf...",
+      action: () => {
+        const name = prompt("Shelf name:");
+        if (name) {
+          vscode.postMessage({ type: "shelve-files", filePaths: [filePath], name });
+        }
+      },
+    },
+  ];
+  showContextMenu(e.clientX, e.clientY, items);
+}
+
+function showContextMenu(
+  x: number,
+  y: number,
+  items: { label: string; action: () => void }[],
+): void {
+  const menu = document.createElement("div");
+  menu.className = "context-menu";
+  menu.style.left = `${x}px`;
+  menu.style.top = `${y}px`;
+
+  for (const item of items) {
+    if (item.label === "─") {
+      const sep = document.createElement("div");
+      sep.className = "context-menu-separator";
+      menu.appendChild(sep);
+    } else {
+      const el = document.createElement("div");
+      el.className = "context-menu-item";
+      el.textContent = item.label;
+      el.addEventListener("click", () => {
+        removeContextMenu();
+        item.action();
+      });
+      menu.appendChild(el);
+    }
+  }
+
+  document.body.appendChild(menu);
+  document.addEventListener("click", removeContextMenu, { once: true });
+}
+
+function removeContextMenu(): void {
+  document.querySelector(".context-menu")?.remove();
 }

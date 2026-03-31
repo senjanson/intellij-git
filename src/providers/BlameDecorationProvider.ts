@@ -164,12 +164,17 @@ export class BlameDecorationProvider {
       return new vscode.MarkdownString("*Not Committed Yet*");
     }
     const md = new vscode.MarkdownString();
+    md.isTrusted = true;
     md.appendMarkdown(`**${this._escapeMarkdown(blame.summary)}**\n\n`);
     md.appendMarkdown(
       `\`${blame.shortHash}\` by ${this._escapeMarkdown(blame.authorName)}\n\n`,
     );
     md.appendMarkdown(
-      `${new Date(blame.authorTimestamp * 1000).toLocaleString()}`,
+      `${new Date(blame.authorTimestamp * 1000).toLocaleString()}\n\n`,
+    );
+    const args = encodeURIComponent(JSON.stringify(blame.hash));
+    md.appendMarkdown(
+      `[在 Git Log 中查看](command:intellijGit.openCommitInLog?${args})`,
     );
     return md;
   }
