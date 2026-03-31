@@ -954,7 +954,10 @@ function showBranchContextMenu(e: MouseEvent, branchName: string): void {
     {
       label: `New Branch from '${branchName}'...`,
       action: () =>
-        vscode.postMessage({ type: "new-branch-from-branch", from: branchName }),
+        vscode.postMessage({
+          type: "new-branch-from-branch",
+          from: branchName,
+        }),
     },
     { label: "─", action: () => {} },
     {
