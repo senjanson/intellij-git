@@ -901,7 +901,8 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
     { label: "─", action: () => {} },
     {
       label: "Create Branch from Here...",
-      action: () => createBranchFromCommit(hash),
+      action: () =>
+        vscode.postMessage({ type: "new-branch-from-commit", from: hash }),
     },
     {
       label: "Checkout This Commit",
@@ -933,7 +934,10 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
         vscode.postMessage({ type: "reset-to-commit", hash, mode: "hard" }),
     },
     { label: "─", action: () => {} },
-    { label: "Create Tag...", action: () => createTagAtCommit(hash) },
+    {
+      label: "Create Tag...",
+      action: () => vscode.postMessage({ type: "new-tag-at-commit", hash }),
+    },
   ];
 
   showContextMenu(e.clientX, e.clientY, items);
@@ -948,22 +952,15 @@ function showBranchContextMenu(e: MouseEvent, branchName: string): void {
         vscode.postMessage({ type: "checkout-branch", name: branchName }),
     },
     {
-      label: "New Branch from Here...",
-      action: () => createBranchFromCommit(branchName),
+      label: `New Branch from '${branchName}'...`,
+      action: () =>
+        vscode.postMessage({ type: "new-branch-from-branch", from: branchName }),
     },
     { label: "─", action: () => {} },
     {
       label: "Rename Branch...",
-      action: () => {
-        const newName = prompt("New branch name:", branchName);
-        if (newName && newName !== branchName) {
-          vscode.postMessage({
-            type: "rename-branch",
-            oldName: branchName,
-            newName,
-          });
-        }
-      },
+      action: () =>
+        vscode.postMessage({ type: "rename-branch-dialog", name: branchName }),
     },
     {
       label: "Merge into Current",
@@ -1054,20 +1051,6 @@ function showContextMenu(
 
 function removeContextMenu(): void {
   document.querySelector(".context-menu")?.remove();
-}
-
-function createBranchFromCommit(from: string): void {
-  const name = prompt("New branch name:");
-  if (name) {
-    vscode.postMessage({ type: "create-branch", name, from });
-  }
-}
-
-function createTagAtCommit(hash: string): void {
-  const name = prompt("Tag name:");
-  if (name) {
-    vscode.postMessage({ type: "create-tag", name, hash });
-  }
 }
 
 // ── Filter Handlers ──

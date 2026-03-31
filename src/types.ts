@@ -198,5 +198,9 @@ export type WebviewToExtensionMessage =
   | { type: "delete-shelf"; id: string }
   | { type: "rename-shelf"; id: string; name: string }
   | { type: "fetch-shelves" }
+  | { type: "new-branch-from-branch"; from: string }
+  | { type: "new-branch-from-commit"; from: string }
+  | { type: "rename-branch-dialog"; name: string }
+  | { type: "new-tag-at-commit"; hash: string }
   | { type: "commit-no-verify"; message: string; amend: boolean }
   | { type: "commit-and-push-no-verify"; message: string; amend: boolean };

@@ -21,12 +21,19 @@ export interface CommitInfo {
 
 export interface RefTag {
   name: string;
-  type: 'head' | 'local' | 'remote' | 'tag';
+  type: "head" | "local" | "remote" | "tag";
   remote?: string;
 }
 
 export interface GraphColumn {
-  type: 'commit' | 'pass-through' | 'merge-left' | 'merge-right' | 'fork-left' | 'fork-right' | 'empty';
+  type:
+    | "commit"
+    | "pass-through"
+    | "merge-left"
+    | "merge-right"
+    | "fork-left"
+    | "fork-right"
+    | "empty";
   color: number;
 }
 
@@ -46,7 +53,14 @@ export interface TagInfo {
   hash: string;
 }
 
-export type FileStatus = 'added' | 'modified' | 'deleted' | 'renamed' | 'copied' | 'untracked' | 'conflicted';
+export type FileStatus =
+  | "added"
+  | "modified"
+  | "deleted"
+  | "renamed"
+  | "copied"
+  | "untracked"
+  | "conflicted";
 
 export interface FileChange {
   path: string;
@@ -72,7 +86,7 @@ export interface LogFilter {
 export interface BranchTreeNode {
   name: string;
   fullPath: string;
-  type: 'head' | 'group' | 'local' | 'remote' | 'tag';
+  type: "head" | "group" | "local" | "remote" | "tag";
   children?: BranchTreeNode[];
   branch?: BranchInfo;
   tag?: TagInfo;

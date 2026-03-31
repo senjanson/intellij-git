@@ -400,6 +400,82 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
           vscode.window.showErrorMessage(`Ignore failed: ${e.message}`);
         }
         break;
+
+      case "new-branch-from-branch":
+      case "new-branch-from-commit": {
+        const from = msg.from;
+        const branchName = await vscode.window.showInputBox({
+          title: `New Branch from '${from}'`,
+          prompt: "Enter new branch name",
+          placeHolder: "branch-name",
+          validateInput: (v) =>
+            v.trim() ? undefined : "Branch name cannot be empty",
+        });
+        if (!branchName) {
+          break;
+        }
+        try {
+          await this._gitService.createBranch(branchName.trim(), from);
+          vscode.window.showInformationMessage(
+            `Created and switched to branch '${branchName.trim()}'`,
+          );
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Create branch failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "rename-branch-dialog": {
+        const oldName = msg.name;
+        const newName = await vscode.window.showInputBox({
+          title: `Rename Branch '${oldName}'`,
+          prompt: "Enter new branch name",
+          value: oldName,
+          validateInput: (v) =>
+            v.trim() && v.trim() !== oldName
+              ? undefined
+              : v.trim() === oldName
+                ? "New name must differ from the current name"
+                : "Branch name cannot be empty",
+        });
+        if (!newName) {
+          break;
+        }
+        try {
+          await this._gitService.renameBranch(oldName, newName.trim());
+          vscode.window.showInformationMessage(
+            `Renamed branch '${oldName}' to '${newName.trim()}'`,
+          );
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Rename branch failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "new-tag-at-commit": {
+        const tagName = await vscode.window.showInputBox({
+          title: "Create Tag",
+          prompt: `Enter tag name for commit ${msg.hash.substring(0, 8)}`,
+          placeHolder: "tag-name",
+          validateInput: (v) =>
+            v.trim() ? undefined : "Tag name cannot be empty",
+        });
+        if (!tagName) {
+          break;
+        }
+        try {
+          await this._gitService.createTag(tagName.trim(), msg.hash);
+          vscode.window.showInformationMessage(
+            `Created tag '${tagName.trim()}'`,
+          );
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Create tag failed: ${e.message}`);
+        }
+        break;
+      }
     }
   }
 
