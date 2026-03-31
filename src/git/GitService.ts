@@ -324,7 +324,12 @@ export class GitService {
     return output.split("\n").filter(Boolean);
   }
 
-  async pushBranch(remote: string, branch: string, force?: boolean, setUpstream?: boolean): Promise<string> {
+  async pushBranch(
+    remote: string,
+    branch: string,
+    force?: boolean,
+    setUpstream?: boolean,
+  ): Promise<string> {
     const args = ["push"];
     if (setUpstream) {
       args.push("-u");
@@ -364,7 +369,10 @@ export class GitService {
     fs.writeFileSync(gitignorePath, content, "utf-8");
   }
 
-  async getFileLog(filePath: string, maxCount: number = 500): Promise<{ commits: CommitInfo[]; hasMore: boolean }> {
+  async getFileLog(
+    filePath: string,
+    maxCount: number = 500,
+  ): Promise<{ commits: CommitInfo[]; hasMore: boolean }> {
     const format = `${RECORD_SEP}%H${FIELD_SEP}%h${FIELD_SEP}%s${FIELD_SEP}%an${FIELD_SEP}%ae${FIELD_SEP}%aI${FIELD_SEP}%at${FIELD_SEP}%cI${FIELD_SEP}%ct${FIELD_SEP}%P${FIELD_SEP}%D${FIELD_SEP}%b`;
     const args = [
       "log",
@@ -531,7 +539,11 @@ export class GitService {
 
   // ── Commit ──
 
-  async commit(message: string, amend: boolean = false, noVerify: boolean = false): Promise<string> {
+  async commit(
+    message: string,
+    amend: boolean = false,
+    noVerify: boolean = false,
+  ): Promise<string> {
     const args = ["commit", "-m", message];
     if (amend) {
       args.push("--amend");

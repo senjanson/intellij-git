@@ -225,7 +225,10 @@ function renderCommitList(): void {
   _scrollEl.addEventListener("keydown", (e: KeyboardEvent) => {
     if (e.key === "ArrowDown") {
       e.preventDefault();
-      const newIdx = Math.min(state.selectedIndex + 1, state.commits.length - 1);
+      const newIdx = Math.min(
+        state.selectedIndex + 1,
+        state.commits.length - 1,
+      );
       if (newIdx >= 0 && newIdx !== state.selectedIndex) {
         selectCommit(state.commits[newIdx].hash);
         ensureRowVisible(newIdx);
@@ -272,7 +275,8 @@ function renderVisible(): void {
     });
     row.addEventListener("dblclick", () => {
       const hash = (row as HTMLElement).dataset.hash!;
-      const filePath = state.selectedFiles.length > 0 ? state.selectedFiles[0].path : "";
+      const filePath =
+        state.selectedFiles.length > 0 ? state.selectedFiles[0].path : "";
       if (filePath) {
         vscode.postMessage({ type: "open-diff", hash, filePath });
       }
@@ -868,7 +872,10 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
     {
       label: "Copy Revision Number",
       action: () =>
-        vscode.postMessage({ type: "copy-to-clipboard", text: commit.shortHash }),
+        vscode.postMessage({
+          type: "copy-to-clipboard",
+          text: commit.shortHash,
+        }),
     },
     {
       label: "Copy Commit Message",
@@ -880,7 +887,11 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
       label: "Compare with Local",
       action: () => {
         if (state.selectedFiles.length > 0) {
-          vscode.postMessage({ type: "diff-with-local", hash, filePath: state.selectedFiles[0].path });
+          vscode.postMessage({
+            type: "diff-with-local",
+            hash,
+            filePath: state.selectedFiles[0].path,
+          });
         } else {
           alert("Please select a file first");
         }
@@ -945,7 +956,11 @@ function showBranchContextMenu(e: MouseEvent, branchName: string): void {
       action: () => {
         const newName = prompt("New branch name:", branchName);
         if (newName && newName !== branchName) {
-          vscode.postMessage({ type: "rename-branch", oldName: branchName, newName });
+          vscode.postMessage({
+            type: "rename-branch",
+            oldName: branchName,
+            newName,
+          });
         }
       },
     },
@@ -974,12 +989,22 @@ function showBranchContextMenu(e: MouseEvent, branchName: string): void {
     {
       label: "Push Branch",
       action: () =>
-        vscode.postMessage({ type: "push-branch", name: branchName, remote: "origin", force: false, setUpstream: false }),
+        vscode.postMessage({
+          type: "push-branch",
+          name: branchName,
+          remote: "origin",
+          force: false,
+          setUpstream: false,
+        }),
     },
     {
       label: "Set as Upstream",
       action: () =>
-        vscode.postMessage({ type: "set-upstream", branch: branchName, upstream: "origin/" + branchName }),
+        vscode.postMessage({
+          type: "set-upstream",
+          branch: branchName,
+          upstream: "origin/" + branchName,
+        }),
     },
     { label: "─", action: () => {} },
     {
@@ -1120,11 +1145,13 @@ function setupFilterHandlers(): void {
   });
 
   // File history exit button
-  document.getElementById("btn-exit-file-history")?.addEventListener("click", () => {
-    state.fileHistoryMode = false;
-    state.fileHistoryFilePath = "";
-    vscode.postMessage({ type: "fetch-log", filter: state.filter });
-  });
+  document
+    .getElementById("btn-exit-file-history")
+    ?.addEventListener("click", () => {
+      state.fileHistoryMode = false;
+      state.fileHistoryFilePath = "";
+      vscode.postMessage({ type: "fetch-log", filter: state.filter });
+    });
 }
 
 function setupBranchSearch(): void {
@@ -1288,10 +1315,14 @@ function updateAuthorDropdown(): void {
   const select = document.getElementById("user-filter") as HTMLSelectElement;
   if (!select) return;
   const current = state.filter.author || "";
-  select.innerHTML = `<option value="">All Users</option>` +
-    state.authors.map(a =>
-      `<option value="${escapeHtml(a)}" ${current === a ? "selected" : ""}>${escapeHtml(a)}</option>`
-    ).join("");
+  select.innerHTML =
+    `<option value="">All Users</option>` +
+    state.authors
+      .map(
+        (a) =>
+          `<option value="${escapeHtml(a)}" ${current === a ? "selected" : ""}>${escapeHtml(a)}</option>`,
+      )
+      .join("");
 }
 
 function renderBranchesContaining(): void {
@@ -1302,25 +1333,34 @@ function renderBranchesContaining(): void {
     el.innerHTML = "";
     return;
   }
-  el.innerHTML = `<div class="detail-branches-containing">In ${branches.length} branch${branches.length > 1 ? "es" : ""}: ${branches.map(b => `<span class="ref-tag ref-local">${escapeHtml(b)}</span>`).join(" ")}</div>`;
+  el.innerHTML = `<div class="detail-branches-containing">In ${branches.length} branch${branches.length > 1 ? "es" : ""}: ${branches.map((b) => `<span class="ref-tag ref-local">${escapeHtml(b)}</span>`).join(" ")}</div>`;
 }
 
 function renderFlatFileList(files: FileChange[]): string {
-  return files.map(file => {
-    const statusClass = `file-status-${file.status || "modified"}`;
-    const fileName = file.path.split("/").pop() || file.path;
-    const dirPath = file.path.substring(0, file.path.length - fileName.length);
-    return `
+  return files
+    .map((file) => {
+      const statusClass = `file-status-${file.status || "modified"}`;
+      const fileName = file.path.split("/").pop() || file.path;
+      const dirPath = file.path.substring(
+        0,
+        file.path.length - fileName.length,
+      );
+      return `
       <div class="file-node ${statusClass}" data-path="${escapeHtml(file.path)}">
         <span class="file-icon">${getFileIcon(fileName)}</span>
         <span class="file-name">${escapeHtml(fileName)}</span>
         ${dirPath ? `<span class="file-dir-hint">${escapeHtml(dirPath)}</span>` : ""}
       </div>
     `;
-  }).join("");
+    })
+    .join("");
 }
 
-function showFileContextMenu(e: MouseEvent, hash: string, filePath: string): void {
+function showFileContextMenu(
+  e: MouseEvent,
+  hash: string,
+  filePath: string,
+): void {
   removeContextMenu();
   const items = [
     {
@@ -1329,11 +1369,13 @@ function showFileContextMenu(e: MouseEvent, hash: string, filePath: string): voi
     },
     {
       label: "Show Diff with Local",
-      action: () => vscode.postMessage({ type: "diff-with-local", hash, filePath }),
+      action: () =>
+        vscode.postMessage({ type: "diff-with-local", hash, filePath }),
     },
     {
       label: "Open in Editor (Read-only)",
-      action: () => vscode.postMessage({ type: "open-file-readonly", hash, filePath }),
+      action: () =>
+        vscode.postMessage({ type: "open-file-readonly", hash, filePath }),
     },
     {
       label: "Show History for File",
@@ -1342,11 +1384,21 @@ function showFileContextMenu(e: MouseEvent, hash: string, filePath: string): voi
     { label: "─", action: () => {} },
     {
       label: "Copy Path",
-      action: () => vscode.postMessage({ type: "copy-file-path", path: filePath, relative: false }),
+      action: () =>
+        vscode.postMessage({
+          type: "copy-file-path",
+          path: filePath,
+          relative: false,
+        }),
     },
     {
       label: "Copy Relative Path",
-      action: () => vscode.postMessage({ type: "copy-file-path", path: filePath, relative: true }),
+      action: () =>
+        vscode.postMessage({
+          type: "copy-file-path",
+          path: filePath,
+          relative: true,
+        }),
     },
   ];
   showContextMenu(e.clientX, e.clientY, items);

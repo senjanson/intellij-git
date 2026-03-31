@@ -360,8 +360,12 @@ function renderShelf(): void {
         <button class="icon-btn" id="btn-toggle-shelf" title="Toggle">${state.shelfExpanded ? "▼" : "▶"}</button>
         <span class="section-title">Shelf (${state.shelves.length})</span>
       </div>
-      ${state.shelfExpanded ? `<div class="shelf-list" id="shelf-list">
-        ${state.shelves.map(entry => `
+      ${
+        state.shelfExpanded
+          ? `<div class="shelf-list" id="shelf-list">
+        ${state.shelves
+          .map(
+            (entry) => `
           <div class="shelf-entry" data-id="${escapeHtml(entry.id)}">
             <span class="shelf-name">${escapeHtml(entry.name)}</span>
             <span class="shelf-date">${new Date(entry.createdAt).toLocaleString()}</span>
@@ -370,8 +374,12 @@ function renderShelf(): void {
               <button class="icon-btn shelf-delete-btn" data-id="${escapeHtml(entry.id)}" title="Delete">×</button>
             </div>
           </div>
-        `).join("")}
-      </div>` : ""}
+        `,
+          )
+          .join("")}
+      </div>`
+          : ""
+      }
     </div>
   `;
 
@@ -380,7 +388,7 @@ function renderShelf(): void {
     renderShelf();
   });
 
-  container.querySelectorAll(".shelf-unshelve-btn").forEach(el => {
+  container.querySelectorAll(".shelf-unshelve-btn").forEach((el) => {
     el.addEventListener("click", (e) => {
       e.stopPropagation();
       const id = (el as HTMLElement).dataset.id!;
@@ -388,7 +396,7 @@ function renderShelf(): void {
     });
   });
 
-  container.querySelectorAll(".shelf-delete-btn").forEach(el => {
+  container.querySelectorAll(".shelf-delete-btn").forEach((el) => {
     el.addEventListener("click", (e) => {
       e.stopPropagation();
       const id = (el as HTMLElement).dataset.id!;
@@ -401,16 +409,25 @@ function renderShelf(): void {
 
 // ── File Context Menu ──
 
-function showFileContextMenu(e: MouseEvent, filePath: string, isStaged: boolean): void {
+function showFileContextMenu(
+  e: MouseEvent,
+  filePath: string,
+  isStaged: boolean,
+): void {
   removeContextMenu();
   const items: { label: string; action: () => void }[] = [
     {
       label: isStaged ? "Unstage" : "Stage",
-      action: () => vscode.postMessage({ type: isStaged ? "unstage-file" : "stage-file", path: filePath }),
+      action: () =>
+        vscode.postMessage({
+          type: isStaged ? "unstage-file" : "stage-file",
+          path: filePath,
+        }),
     },
     {
       label: "Show Diff",
-      action: () => vscode.postMessage({ type: "open-diff", hash: "working", filePath }),
+      action: () =>
+        vscode.postMessage({ type: "open-diff", hash: "working", filePath }),
     },
     {
       label: "Revert Changes",
@@ -426,7 +443,11 @@ function showFileContextMenu(e: MouseEvent, filePath: string, isStaged: boolean)
       action: () => {
         const name = prompt("Shelf name:");
         if (name) {
-          vscode.postMessage({ type: "shelve-files", filePaths: [filePath], name });
+          vscode.postMessage({
+            type: "shelve-files",
+            filePaths: [filePath],
+            name,
+          });
         }
       },
     },

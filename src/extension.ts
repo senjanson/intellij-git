@@ -221,13 +221,16 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("intellijGit.unshelveChanges", () => {
       vscode.commands.executeCommand("intellijGit.commitPanel.focus");
     }),
-    vscode.commands.registerCommand("intellijGit.openCommitInLog", async (args: { hash: string }) => {
-      if (!args?.hash) return;
-      await vscode.commands.executeCommand("intellijGit.gitLog.focus");
-      setTimeout(() => {
-        gitLogProvider.selectCommit(args.hash);
-      }, 300);
-    }),
+    vscode.commands.registerCommand(
+      "intellijGit.openCommitInLog",
+      async (args: { hash: string }) => {
+        if (!args?.hash) return;
+        await vscode.commands.executeCommand("intellijGit.gitLog.focus");
+        setTimeout(() => {
+          gitLogProvider.selectCommit(args.hash);
+        }, 300);
+      },
+    ),
   );
 
   // Enable blame if configured

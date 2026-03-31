@@ -7,9 +7,9 @@ export interface CommitInfo {
   body: string;
   authorName: string;
   authorEmail: string;
-  authorDate: string;      // ISO 8601
-  authorTimestamp: number;  // Unix seconds
-  commitDate: string;       // ISO 8601
+  authorDate: string; // ISO 8601
+  authorTimestamp: number; // Unix seconds
+  commitDate: string; // ISO 8601
   commitTimestamp: number;
   parents: string[];
   refs: RefTag[];
@@ -21,12 +21,19 @@ export interface CommitInfo {
 
 export interface RefTag {
   name: string;
-  type: 'head' | 'local' | 'remote' | 'tag';
+  type: "head" | "local" | "remote" | "tag";
   remote?: string; // e.g. "origin"
 }
 
 export interface GraphColumn {
-  type: 'commit' | 'pass-through' | 'merge-left' | 'merge-right' | 'fork-left' | 'fork-right' | 'empty';
+  type:
+    | "commit"
+    | "pass-through"
+    | "merge-left"
+    | "merge-right"
+    | "fork-left"
+    | "fork-right"
+    | "empty";
   color: number;
 }
 
@@ -51,7 +58,7 @@ export interface TagInfo {
 export interface BranchTreeNode {
   name: string;
   fullPath: string;
-  type: 'head' | 'group' | 'local' | 'remote' | 'tag';
+  type: "head" | "group" | "local" | "remote" | "tag";
   children?: BranchTreeNode[];
   branch?: BranchInfo;
   tag?: TagInfo;
@@ -60,11 +67,18 @@ export interface BranchTreeNode {
 
 // ── File Changes ──
 
-export type FileStatus = 'added' | 'modified' | 'deleted' | 'renamed' | 'copied' | 'untracked' | 'conflicted';
+export type FileStatus =
+  | "added"
+  | "modified"
+  | "deleted"
+  | "renamed"
+  | "copied"
+  | "untracked"
+  | "conflicted";
 
 export interface FileChange {
   path: string;
-  oldPath?: string;  // for renames
+  oldPath?: string; // for renames
   status: FileStatus;
   staged: boolean;
   additions?: number;
@@ -111,62 +125,77 @@ export interface LogFilter {
 // ── Webview Messages ──
 
 export type ExtensionToWebviewMessage =
-  | { type: 'git-log-loaded'; commits: CommitInfo[]; hasMore: boolean }
-  | { type: 'branches-loaded'; branches: BranchInfo[]; tags: TagInfo[]; current: string }
-  | { type: 'commit-detail-loaded'; commit: CommitInfo; files: FileChange[] }
-  | { type: 'staged-files-updated'; staged: FileChange[]; unstaged: FileChange[] }
-  | { type: 'commit-success'; hash: string }
-  | { type: 'commit-error'; error: string }
-  | { type: 'loading'; loading: boolean }
-  | { type: 'error'; message: string }
-  | { type: 'config-updated'; config: Record<string, unknown> }
-  | { type: 'authors-loaded'; authors: string[] }
-  | { type: 'branches-containing-loaded'; hash: string; branches: string[] }
-  | { type: 'shelves-loaded'; shelves: ShelfEntry[] }
-  | { type: 'file-history-mode'; filePath: string; commits: CommitInfo[] };
+  | { type: "git-log-loaded"; commits: CommitInfo[]; hasMore: boolean }
+  | {
+      type: "branches-loaded";
+      branches: BranchInfo[];
+      tags: TagInfo[];
+      current: string;
+    }
+  | { type: "commit-detail-loaded"; commit: CommitInfo; files: FileChange[] }
+  | {
+      type: "staged-files-updated";
+      staged: FileChange[];
+      unstaged: FileChange[];
+    }
+  | { type: "commit-success"; hash: string }
+  | { type: "commit-error"; error: string }
+  | { type: "loading"; loading: boolean }
+  | { type: "error"; message: string }
+  | { type: "config-updated"; config: Record<string, unknown> }
+  | { type: "authors-loaded"; authors: string[] }
+  | { type: "branches-containing-loaded"; hash: string; branches: string[] }
+  | { type: "shelves-loaded"; shelves: ShelfEntry[] }
+  | { type: "file-history-mode"; filePath: string; commits: CommitInfo[] };
 
 export type WebviewToExtensionMessage =
-  | { type: 'fetch-log'; filter: LogFilter }
-  | { type: 'fetch-more-log'; offset: number; filter: LogFilter }
-  | { type: 'fetch-branches' }
-  | { type: 'fetch-commit-detail'; hash: string }
-  | { type: 'stage-file'; path: string }
-  | { type: 'unstage-file'; path: string }
-  | { type: 'stage-all' }
-  | { type: 'unstage-all' }
-  | { type: 'commit'; message: string; amend: boolean }
-  | { type: 'commit-and-push'; message: string; amend: boolean }
-  | { type: 'checkout-branch'; name: string }
-  | { type: 'create-branch'; name: string; from: string }
-  | { type: 'delete-branch'; name: string; force: boolean }
-  | { type: 'open-diff'; hash: string; filePath: string }
-  | { type: 'open-file-at-revision'; hash: string; filePath: string }
-  | { type: 'copy-to-clipboard'; text: string }
-  | { type: 'cherry-pick'; hash: string }
-  | { type: 'revert-commit'; hash: string }
-  | { type: 'reset-to-commit'; hash: string; mode: 'soft' | 'mixed' | 'hard' }
-  | { type: 'create-tag'; name: string; hash: string }
-  | { type: 'refresh' }
-  | { type: 'fetch-status' }
-  | { type: 'revert-file'; path: string }
-  | { type: 'webview-ready' }
-  | { type: 'rename-branch'; oldName: string; newName: string }
-  | { type: 'merge-branch'; name: string }
-  | { type: 'rebase-onto'; name: string }
-  | { type: 'push-branch'; name: string; remote: string; force: boolean; setUpstream: boolean }
-  | { type: 'set-upstream'; branch: string; upstream: string }
-  | { type: 'compare-with-current'; name: string }
-  | { type: 'fetch-authors' }
-  | { type: 'fetch-branches-containing'; hash: string }
-  | { type: 'show-file-history'; filePath: string }
-  | { type: 'open-file-readonly'; hash: string; filePath: string }
-  | { type: 'diff-with-local'; hash: string; filePath: string }
-  | { type: 'copy-file-path'; path: string; relative: boolean }
-  | { type: 'ignore-file'; path: string }
-  | { type: 'shelve-files'; filePaths: string[]; name: string }
-  | { type: 'unshelve'; id: string }
-  | { type: 'delete-shelf'; id: string }
-  | { type: 'rename-shelf'; id: string; name: string }
-  | { type: 'fetch-shelves' }
-  | { type: 'commit-no-verify'; message: string; amend: boolean }
-  | { type: 'commit-and-push-no-verify'; message: string; amend: boolean };
+  | { type: "fetch-log"; filter: LogFilter }
+  | { type: "fetch-more-log"; offset: number; filter: LogFilter }
+  | { type: "fetch-branches" }
+  | { type: "fetch-commit-detail"; hash: string }
+  | { type: "stage-file"; path: string }
+  | { type: "unstage-file"; path: string }
+  | { type: "stage-all" }
+  | { type: "unstage-all" }
+  | { type: "commit"; message: string; amend: boolean }
+  | { type: "commit-and-push"; message: string; amend: boolean }
+  | { type: "checkout-branch"; name: string }
+  | { type: "create-branch"; name: string; from: string }
+  | { type: "delete-branch"; name: string; force: boolean }
+  | { type: "open-diff"; hash: string; filePath: string }
+  | { type: "open-file-at-revision"; hash: string; filePath: string }
+  | { type: "copy-to-clipboard"; text: string }
+  | { type: "cherry-pick"; hash: string }
+  | { type: "revert-commit"; hash: string }
+  | { type: "reset-to-commit"; hash: string; mode: "soft" | "mixed" | "hard" }
+  | { type: "create-tag"; name: string; hash: string }
+  | { type: "refresh" }
+  | { type: "fetch-status" }
+  | { type: "revert-file"; path: string }
+  | { type: "webview-ready" }
+  | { type: "rename-branch"; oldName: string; newName: string }
+  | { type: "merge-branch"; name: string }
+  | { type: "rebase-onto"; name: string }
+  | {
+      type: "push-branch";
+      name: string;
+      remote: string;
+      force: boolean;
+      setUpstream: boolean;
+    }
+  | { type: "set-upstream"; branch: string; upstream: string }
+  | { type: "compare-with-current"; name: string }
+  | { type: "fetch-authors" }
+  | { type: "fetch-branches-containing"; hash: string }
+  | { type: "show-file-history"; filePath: string }
+  | { type: "open-file-readonly"; hash: string; filePath: string }
+  | { type: "diff-with-local"; hash: string; filePath: string }
+  | { type: "copy-file-path"; path: string; relative: boolean }
+  | { type: "ignore-file"; path: string }
+  | { type: "shelve-files"; filePaths: string[]; name: string }
+  | { type: "unshelve"; id: string }
+  | { type: "delete-shelf"; id: string }
+  | { type: "rename-shelf"; id: string; name: string }
+  | { type: "fetch-shelves" }
+  | { type: "commit-no-verify"; message: string; amend: boolean }
+  | { type: "commit-and-push-no-verify"; message: string; amend: boolean };

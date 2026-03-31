@@ -14,7 +14,10 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
     private readonly _extensionUri: vscode.Uri,
     private readonly _gitService: GitService,
   ) {
-    this._shelfManager = new ShelfManager(_gitService, _gitService.workspaceRoot);
+    this._shelfManager = new ShelfManager(
+      _gitService,
+      _gitService.workspaceRoot,
+    );
   }
 
   resolveWebviewView(
@@ -107,10 +110,16 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
             vscode.window.showErrorMessage("Commit message cannot be empty");
             return;
           }
-          const hash = await this._gitService.commit(msg.message, msg.amend, true);
+          const hash = await this._gitService.commit(
+            msg.message,
+            msg.amend,
+            true,
+          );
           this._postMessage({ type: "commit-success", hash });
           await this._loadStatus();
-          vscode.window.showInformationMessage(`Committed (no-verify): ${hash}`);
+          vscode.window.showInformationMessage(
+            `Committed (no-verify): ${hash}`,
+          );
         } catch (e: any) {
           this._postMessage({ type: "commit-error", error: e.message });
           vscode.window.showErrorMessage(`Commit failed: ${e.message}`);
@@ -140,11 +149,17 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
             vscode.window.showErrorMessage("Commit message cannot be empty");
             return;
           }
-          const hash = await this._gitService.commit(msg.message, msg.amend, true);
+          const hash = await this._gitService.commit(
+            msg.message,
+            msg.amend,
+            true,
+          );
           await this._gitService.push();
           this._postMessage({ type: "commit-success", hash });
           await this._loadStatus();
-          vscode.window.showInformationMessage(`Committed and pushed (no-verify): ${hash}`);
+          vscode.window.showInformationMessage(
+            `Committed and pushed (no-verify): ${hash}`,
+          );
         } catch (e: any) {
           this._postMessage({ type: "commit-error", error: e.message });
           vscode.window.showErrorMessage(`Commit & Push failed: ${e.message}`);
@@ -168,15 +183,23 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       }
 
       case "fetch-shelves":
-        this._postMessage({ type: "shelves-loaded", shelves: this._shelfManager.getEntries() });
+        this._postMessage({
+          type: "shelves-loaded",
+          shelves: this._shelfManager.getEntries(),
+        });
         break;
 
       case "shelve-files":
         try {
           await this._shelfManager.shelveFiles(msg.filePaths, msg.name);
           await this._loadStatus();
-          this._postMessage({ type: "shelves-loaded", shelves: this._shelfManager.getEntries() });
-          vscode.window.showInformationMessage(`Shelved ${msg.filePaths.length} file(s)`);
+          this._postMessage({
+            type: "shelves-loaded",
+            shelves: this._shelfManager.getEntries(),
+          });
+          vscode.window.showInformationMessage(
+            `Shelved ${msg.filePaths.length} file(s)`,
+          );
         } catch (e: any) {
           vscode.window.showErrorMessage(`Shelve failed: ${e.message}`);
         }
@@ -186,7 +209,10 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         try {
           await this._shelfManager.unshelve(msg.id);
           await this._loadStatus();
-          this._postMessage({ type: "shelves-loaded", shelves: this._shelfManager.getEntries() });
+          this._postMessage({
+            type: "shelves-loaded",
+            shelves: this._shelfManager.getEntries(),
+          });
           vscode.window.showInformationMessage("Unshelved successfully");
         } catch (e: any) {
           vscode.window.showErrorMessage(`Unshelve failed: ${e.message}`);
@@ -195,19 +221,27 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
 
       case "delete-shelf":
         this._shelfManager.deleteEntry(msg.id);
-        this._postMessage({ type: "shelves-loaded", shelves: this._shelfManager.getEntries() });
+        this._postMessage({
+          type: "shelves-loaded",
+          shelves: this._shelfManager.getEntries(),
+        });
         break;
 
       case "rename-shelf":
         this._shelfManager.renameEntry(msg.id, msg.name);
-        this._postMessage({ type: "shelves-loaded", shelves: this._shelfManager.getEntries() });
+        this._postMessage({
+          type: "shelves-loaded",
+          shelves: this._shelfManager.getEntries(),
+        });
         break;
 
       case "ignore-file":
         try {
           await this._gitService.ignoreFile(msg.path);
           await this._loadStatus();
-          vscode.window.showInformationMessage(`Added '${msg.path}' to .gitignore`);
+          vscode.window.showInformationMessage(
+            `Added '${msg.path}' to .gitignore`,
+          );
         } catch (e: any) {
           vscode.window.showErrorMessage(`Ignore failed: ${e.message}`);
         }
