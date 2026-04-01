@@ -18,6 +18,50 @@ body {
   height: 100vh;
 }
 
+.commit-toolwindow {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.commit-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 34px;
+  padding: 0 10px;
+  border-bottom: 1px solid
+    var(--vscode-panel-border, var(--vscode-sideBar-border));
+  background: color-mix(
+    in srgb,
+    var(--vscode-sideBar-background, var(--vscode-editor-background)) 92%,
+    var(--vscode-editorGroupHeader-tabsBackground, var(--vscode-editor-background))
+      8%
+  );
+}
+
+.commit-header-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.commit-header-label {
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.commit-header-meta {
+  font-size: 11px;
+  color: var(--vscode-descriptionForeground);
+}
+
+.commit-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
 .commit-panel {
   display: flex;
   flex-direction: column;
@@ -39,7 +83,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 6px 12px;
+  padding: 7px 12px;
   font-size: 11px;
   font-weight: 600;
   text-transform: uppercase;
@@ -57,7 +101,12 @@ body {
 }
 
 .icon-btn {
-  padding: 2px 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 24px;
+  padding: 0 6px;
   background: transparent;
   color: var(--vscode-foreground);
   border: none;
@@ -65,6 +114,12 @@ body {
   cursor: pointer;
   font-size: 14px;
   line-height: 1;
+}
+
+.compact-icon-btn {
+  width: 22px;
+  min-width: 22px;
+  height: 22px;
 }
 
 .icon-btn:hover {
@@ -147,6 +202,14 @@ body {
   color: var(--vscode-foreground);
 }
 
+.file-type-icon {
+  width: 14px;
+  color: var(--vscode-descriptionForeground);
+  display: inline-flex;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
 .status-deleted .file-basename {
   text-decoration: line-through;
   color: #e06c75;
@@ -180,9 +243,34 @@ body {
 
 /* ── Commit Area ── */
 .commit-area {
-  padding: 8px 12px;
+  padding: 8px 12px 10px;
   border-top: 1px solid var(--vscode-panel-border, var(--vscode-sideBar-border));
   flex-shrink: 0;
+  background: color-mix(
+    in srgb,
+    var(--vscode-sideBar-background, var(--vscode-editor-background)) 96%,
+    var(--vscode-editorWidget-background, var(--vscode-editor-background)) 4%
+  );
+}
+
+.commit-editor-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.commit-editor-title {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--vscode-descriptionForeground);
+}
+
+.commit-editor-hint {
+  font-size: 10px;
+  color: var(--vscode-descriptionForeground);
 }
 
 .commit-message-wrapper {
@@ -222,7 +310,10 @@ body {
 }
 
 .commit-options {
-  padding: 4px 0;
+  padding: 6px 0 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
 .checkbox-label {
@@ -395,6 +486,7 @@ body {
   padding: 6px 10px;
   font-size: 12px;
   border-bottom: 1px solid var(--vscode-editorWidget-border);
+  gap: 12px;
 }
 
 .operation-banner.op-merge {
@@ -425,6 +517,7 @@ body {
 .op-actions {
   display: flex;
   gap: 4px;
+  align-items: center;
 }
 
 .op-btn {
@@ -444,6 +537,11 @@ body {
 .op-btn-danger {
   background: var(--vscode-inputValidation-errorBackground, #5a1d1d);
   color: var(--vscode-inputValidation-errorForeground, #f48771);
+}
+
+.op-hint {
+  font-size: 11px;
+  color: var(--vscode-descriptionForeground);
 }
 
 /* ── Stash Section ── */

@@ -162,25 +162,55 @@ const GRAPH_COLORS = [
 function render(): void {
   const root = document.getElementById("root")!;
   root.innerHTML = `
-    <div class="git-log-container">
-      <div class="branch-panel" id="branch-panel">
-        <div class="panel-header">
-          <input type="text" class="search-input" id="branch-search"
-            placeholder="Search branches..." value="${escapeHtml(state.branchSearchText)}">
+    <div class="toolwindow-shell">
+      <div class="toolwindow-header">
+        <div class="toolwindow-tabs">
+          <button class="header-tab active">Git</button>
+          <div class="header-divider"></div>
+          <button class="header-subtab active">Log</button>
         </div>
-        <div class="branch-tree" id="branch-tree"></div>
-        <div id="stash-section"></div>
+        <div class="toolwindow-actions">
+          <button class="icon-btn header-icon-btn" title="Toggle Details">
+            <span class="codicon codicon-layout-sidebar-right-off"></span>
+          </button>
+          <button class="icon-btn header-icon-btn" title="Settings">
+            <span class="codicon codicon-gear"></span>
+          </button>
+          <button class="icon-btn header-icon-btn" title="Maximize">
+            <span class="codicon codicon-screen-full"></span>
+          </button>
+          <button class="icon-btn header-icon-btn" title="Close">
+            <span class="codicon codicon-close"></span>
+          </button>
+        </div>
       </div>
-      <div class="resize-handle" id="resize-left"></div>
-      <div class="commit-list-panel">
-        <div id="operation-banner"></div>
-        ${renderFilterToolbar()}
-        <div class="commit-list" id="commit-list"></div>
-      </div>
-      <div class="resize-handle" id="resize-right"></div>
-      <div class="detail-panel" id="detail-panel">
-        <div id="commit-detail" class="commit-detail">
-          <div class="empty-state">Select a commit to view details</div>
+      <div class="git-log-container">
+        <div class="branch-panel" id="branch-panel">
+          <div class="panel-header panel-header-with-title">
+            <div class="panel-title-row">
+              <span class="panel-title">Refs</span>
+              <span class="panel-subtitle">${escapeHtml(state.currentBranch || "All")}</span>
+            </div>
+            <input type="text" class="search-input" id="branch-search"
+              placeholder="Filter branches and tags" value="${escapeHtml(state.branchSearchText)}">
+          </div>
+          <div class="branch-tree" id="branch-tree"></div>
+          <div id="stash-section"></div>
+        </div>
+        <div class="resize-handle" id="resize-left"></div>
+        <div class="commit-list-panel">
+          <div id="operation-banner"></div>
+          ${renderFilterToolbar()}
+          <div class="commit-list" id="commit-list"></div>
+        </div>
+        <div class="resize-handle" id="resize-right"></div>
+        <div class="detail-panel" id="detail-panel">
+          <div id="commit-detail" class="commit-detail">
+            <div class="empty-state">
+              <div class="empty-state-icon codicon codicon-git-commit"></div>
+              <div>Select a commit to inspect details</div>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -246,10 +276,11 @@ function renderFilterToolbar(): string {
           placeholder="File path..." value="${escapeHtml((state.filter.paths && state.filter.paths[0]) || "")}">
       </div>
       <div class="filter-actions">
+        <span class="toolbar-separator"></span>
         <button class="filter-btn ${state.filter.sortOrder === "date" ? "active" : ""}"
-          id="btn-sort" title="Toggle sort: ${state.filter.sortOrder === "date" ? "Date Order" : "Topo Order"}">⇅</button>
-        <button class="icon-btn" id="btn-go-to-hash" title="Go to Hash">▶</button>
-        <button class="icon-btn" id="btn-refresh" title="Refresh">↺</button>
+          id="btn-sort" title="Toggle sort: ${state.filter.sortOrder === "date" ? "Date Order" : "Topo Order"}"><span class="codicon codicon-arrow-swap"></span></button>
+        <button class="icon-btn" id="btn-go-to-hash" title="Go to Hash"><span class="codicon codicon-arrow-right"></span></button>
+        <button class="icon-btn" id="btn-refresh" title="Refresh"><span class="codicon codicon-refresh"></span></button>
       </div>
     </div>
   `;
@@ -517,8 +548,8 @@ function renderCommitRow(
       style="position: absolute; top: ${y}px; height: 28px; left: 0; right: 0;">
       <div class="col-graph" style="min-width: ${Math.max(graphWidth, 50)}px">${graphSvg}</div>
       <div class="col-message">
-        ${refTags}
         <span class="commit-subject" title="${escapeHtml(commit.subject)}">${escapeHtml(commit.subject)}</span>
+        ${refTags}
       </div>
       <div class="col-author" title="${escapeHtml(commit.authorName)}">${escapeHtml(commit.authorName)}</div>
       <div class="col-date">${date}</div>
@@ -561,12 +592,13 @@ function renderBranchTree(): void {
       e.stopPropagation();
       const parent = (el as HTMLElement).closest(".tree-node")!;
       const isNowCollapsed = parent.classList.toggle("collapsed");
-      // Update toggle arrow
-      el.textContent = isNowCollapsed ? "▶" : "▼";
+      el.classList.toggle("codicon-chevron-right", isNowCollapsed);
+      el.classList.toggle("codicon-chevron-down", !isNowCollapsed);
       // Update folder icon if this is a group node
       const folderIcon = parent.querySelector(".group-icon");
       if (folderIcon) {
-        folderIcon.textContent = isNowCollapsed ? "📁" : "📂";
+        folderIcon.classList.toggle("codicon-folder", isNowCollapsed);
+        folderIcon.classList.toggle("codicon-folder-opened", !isNowCollapsed);
       }
       const children = parent.nextElementSibling;
       if (children?.classList.contains("tree-children")) {
@@ -701,19 +733,19 @@ function renderTreeNode(node: BranchTreeNode, depth: number): string {
   let icon = "";
   switch (node.type) {
     case "head":
-      icon = '<span class="tree-icon head-icon">●</span>';
+      icon = '<span class="tree-icon codicon codicon-git-branch head-icon"></span>';
       break;
     case "local":
-      icon = '<span class="tree-icon branch-icon">⑂</span>';
+      icon = '<span class="tree-icon codicon codicon-git-branch branch-icon"></span>';
       break;
     case "remote":
-      icon = '<span class="tree-icon remote-icon">🌐</span>';
+      icon = '<span class="tree-icon codicon codicon-cloud remote-icon"></span>';
       break;
     case "tag":
-      icon = '<span class="tree-icon tag-icon">◇</span>';
+      icon = '<span class="tree-icon codicon codicon-tag tag-icon"></span>';
       break;
     case "group":
-      icon = `<span class="tree-icon group-icon">${isCollapsed ? "📁" : "📂"}</span>`;
+      icon = `<span class="tree-icon codicon ${isCollapsed ? "codicon-folder" : "codicon-folder-opened"} group-icon"></span>`;
       break;
   }
 
@@ -726,7 +758,7 @@ function renderTreeNode(node: BranchTreeNode, depth: number): string {
 
   let html = `
     <div class="tree-node ${isCollapsed ? "collapsed" : ""}" style="padding-left: ${indent}px;">
-      ${hasChildren ? `<span class="tree-toggle">${isCollapsed ? "▶" : "▼"}</span>` : '<span class="tree-spacer"></span>'}
+      ${hasChildren ? `<span class="tree-toggle codicon ${isCollapsed ? "codicon-chevron-right" : "codicon-chevron-down"}"></span>` : '<span class="tree-spacer"></span>'}
       <span class="tree-node-label ${isCurrent ? "current-branch" : ""}"
         data-branch="${escapeHtml(node.fullPath)}"
         data-node-type="${node.type}">
@@ -810,8 +842,8 @@ function renderCommitDetail(): void {
       <div class="files-header">
         <span class="files-title">Changed Files (${files.length})</span>
         <div class="files-toolbar">
-          <button class="icon-btn ${state.fileViewMode === "tree" ? "active" : ""}" id="btn-tree-view" title="Tree view">🌲</button>
-          <button class="icon-btn ${state.fileViewMode === "flat" ? "active" : ""}" id="btn-flat-view" title="Flat view">☰</button>
+          <button class="icon-btn ${state.fileViewMode === "tree" ? "active" : ""}" id="btn-tree-view" title="Tree view"><span class="codicon codicon-list-tree"></span></button>
+          <button class="icon-btn ${state.fileViewMode === "flat" ? "active" : ""}" id="btn-flat-view" title="Flat view"><span class="codicon codicon-list-flat"></span></button>
         </div>
       </div>
       <div class="file-tree" id="file-tree">
@@ -839,7 +871,12 @@ function renderCommitDetail(): void {
       const children = dir.nextElementSibling;
       if (children?.classList.contains("tree-children")) {
         children.classList.toggle("hidden");
-        el.textContent = children.classList.contains("hidden") ? "▶" : "▼";
+        const collapsed = children.classList.contains("hidden");
+        el.classList.toggle("codicon-chevron-right", collapsed);
+        el.classList.toggle("codicon-chevron-down", !collapsed);
+        const folderIcon = dir.querySelector(".dir-icon");
+        folderIcon?.classList.toggle("codicon-folder", collapsed);
+        folderIcon?.classList.toggle("codicon-folder-opened", !collapsed);
       }
     });
   });
@@ -967,8 +1004,8 @@ function renderFileTree(nodes: FileTreeNode[], depth: number): string {
       if (node.isDir) {
         return `
         <div class="tree-dir" style="padding-left: ${indent}px;">
-          <span class="tree-toggle">▼</span>
-          <span class="dir-icon">📁</span>
+          <span class="tree-toggle codicon codicon-chevron-down"></span>
+          <span class="dir-icon codicon codicon-folder-opened"></span>
           <span class="dir-name">${escapeHtml(node.name)}</span>
           <span class="file-count">${node.fileCount} file${node.fileCount > 1 ? "s" : ""}</span>
         </div>
@@ -1551,28 +1588,28 @@ function getFileIcon(name: string): string {
   switch (ext) {
     case "ts":
     case "tsx":
-      return "📘";
+      return '<span class="codicon codicon-symbol-class"></span>';
     case "js":
     case "jsx":
-      return "📒";
+      return '<span class="codicon codicon-symbol-method"></span>';
     case "dart":
-      return "🔵";
+      return '<span class="codicon codicon-symbol-color dart-file-icon"></span>';
     case "json":
-      return "📋";
+      return '<span class="codicon codicon-symbol-key"></span>';
     case "md":
-      return "📝";
+      return '<span class="codicon codicon-markdown"></span>';
     case "css":
     case "scss":
-      return "🎨";
+      return '<span class="codicon codicon-symbol-color"></span>';
     case "html":
-      return "🌐";
+      return '<span class="codicon codicon-code"></span>';
     case "svg":
-      return "🖼️";
+      return '<span class="codicon codicon-symbol-file"></span>';
     case "yaml":
     case "yml":
-      return "⚙️";
+      return '<span class="codicon codicon-settings-gear"></span>';
     default:
-      return "📄";
+      return '<span class="codicon codicon-file"></span>';
   }
 }
 
@@ -1680,7 +1717,7 @@ function renderStashSection(): void {
       <div class="stash-section">
         <div class="section-header">
           <span class="section-title">Stashes (0)</span>
-          <button class="icon-btn" id="btn-stash-push" title="Stash Changes">+</button>
+          <button class="icon-btn" id="btn-stash-push" title="Stash Changes"><span class="codicon codicon-add"></span></button>
         </div>
       </div>
     `;
@@ -1690,8 +1727,8 @@ function renderStashSection(): void {
         <div class="section-header">
           <span class="section-title">Stashes (${state.stashes.length})</span>
           <div class="section-actions">
-            <button class="icon-btn" id="btn-stash-push" title="Stash Changes">+</button>
-            <button class="icon-btn" id="btn-stash-clear" title="Clear All Stashes">×</button>
+            <button class="icon-btn" id="btn-stash-push" title="Stash Changes"><span class="codicon codicon-add"></span></button>
+            <button class="icon-btn" id="btn-stash-clear" title="Clear All Stashes"><span class="codicon codicon-clear-all"></span></button>
           </div>
         </div>
         <div class="stash-list">
@@ -1701,9 +1738,9 @@ function renderStashSection(): void {
             <div class="stash-entry" data-index="${s.index}">
               <span class="stash-name" title="${escapeHtml(s.message)}">${escapeHtml(s.message || `stash@{${s.index}}`)}</span>
               <div class="stash-actions">
-                <button class="icon-btn stash-apply-btn" data-index="${s.index}" title="Apply">⤓</button>
-                <button class="icon-btn stash-pop-btn" data-index="${s.index}" title="Pop">↩</button>
-                <button class="icon-btn stash-drop-btn" data-index="${s.index}" title="Drop">×</button>
+                <button class="icon-btn stash-apply-btn" data-index="${s.index}" title="Apply"><span class="codicon codicon-run"></span></button>
+                <button class="icon-btn stash-pop-btn" data-index="${s.index}" title="Pop"><span class="codicon codicon-reply"></span></button>
+                <button class="icon-btn stash-drop-btn" data-index="${s.index}" title="Drop"><span class="codicon codicon-close"></span></button>
               </div>
             </div>
           `,

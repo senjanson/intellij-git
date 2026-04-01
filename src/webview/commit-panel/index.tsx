@@ -94,36 +94,53 @@ window.addEventListener("message", (event) => {
 function render(): void {
   const root = document.getElementById("root")!;
   root.innerHTML = `
-    <div class="commit-panel">
-      <div id="operation-banner"></div>
-      <div class="file-lists" id="file-lists"></div>
-      <div class="commit-area">
-        <div class="commit-message-wrapper">
-          <textarea
-            id="commit-message"
-            class="commit-message"
-            placeholder="Commit Message (Ctrl+Enter to commit)"
-            rows="4"
-          >${escapeHtml(state.commitMessage)}</textarea>
-          <div class="message-info" id="message-info"></div>
+    <div class="commit-toolwindow">
+      <div class="commit-header">
+        <div class="commit-header-title">
+          <span class="commit-header-label">Commit</span>
+          <span class="commit-header-meta">${state.staged.length} staged / ${state.unstaged.length} changed</span>
         </div>
-        <div class="commit-options">
-          <label class="checkbox-label">
-            <input type="checkbox" id="amend-checkbox" ${state.amend ? "checked" : ""}>
-            Amend
-          </label>
-          <label class="checkbox-label">
-            <input type="checkbox" id="no-verify" ${state.noVerify ? "checked" : ""}>
-            Skip Hooks (--no-verify)
-          </label>
-        </div>
-        <div class="commit-buttons">
-          <button class="btn btn-primary" id="btn-commit">Commit</button>
-          <button class="btn btn-secondary" id="btn-commit-push">Commit && Push</button>
+        <div class="commit-header-actions">
+          <button class="icon-btn compact-icon-btn" id="btn-refresh-status" title="Refresh">
+            <span class="codicon codicon-refresh"></span>
+          </button>
         </div>
       </div>
-      <div id="shelf-area"></div>
-      <div id="stash-area"></div>
+      <div class="commit-panel">
+        <div id="operation-banner"></div>
+        <div class="file-lists" id="file-lists"></div>
+        <div class="commit-area">
+          <div class="commit-editor-header">
+            <span class="commit-editor-title">Commit Message</span>
+            <span class="commit-editor-hint">Ctrl/Cmd+Enter</span>
+          </div>
+          <div class="commit-message-wrapper">
+            <textarea
+              id="commit-message"
+              class="commit-message"
+              placeholder="Commit Message"
+              rows="4"
+            >${escapeHtml(state.commitMessage)}</textarea>
+            <div class="message-info" id="message-info"></div>
+          </div>
+          <div class="commit-options">
+            <label class="checkbox-label">
+              <input type="checkbox" id="amend-checkbox" ${state.amend ? "checked" : ""}>
+              Amend
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" id="no-verify" ${state.noVerify ? "checked" : ""}>
+              Skip Hooks (--no-verify)
+            </label>
+          </div>
+          <div class="commit-buttons">
+            <button class="btn btn-primary" id="btn-commit">Commit</button>
+            <button class="btn btn-secondary" id="btn-commit-push">Commit && Push</button>
+          </div>
+        </div>
+        <div id="shelf-area"></div>
+        <div id="stash-area"></div>
+      </div>
     </div>
   `;
 
@@ -143,7 +160,7 @@ function renderFileLists(): void {
       <div class="section-header">
         <span class="section-title">Staged Changes (${state.staged.length})</span>
         <div class="section-actions">
-          <button class="icon-btn" id="btn-unstage-all" title="Unstage All">−</button>
+          <button class="icon-btn" id="btn-unstage-all" title="Unstage All"><span class="codicon codicon-remove"></span></button>
         </div>
       </div>
       <div class="file-list" id="staged-list">
@@ -158,7 +175,7 @@ function renderFileLists(): void {
       <div class="section-header">
         <span class="section-title">Changes (${state.unstaged.length})</span>
         <div class="section-actions">
-          <button class="icon-btn" id="btn-stage-all" title="Stage All">+</button>
+          <button class="icon-btn" id="btn-stage-all" title="Stage All"><span class="codicon codicon-add"></span></button>
         </div>
       </div>
       <div class="file-list" id="unstaged-list">
@@ -218,13 +235,14 @@ function renderFileItem(file: FileChange, isStaged: boolean): string {
   return `
     <div class="file-item ${statusClass}" data-path="${escapeHtml(file.path)}" data-staged="${isStaged}">
       <span class="file-status-icon">${statusChar}</span>
+      <span class="file-type-icon">${getCommitFileIcon(fileName)}</span>
       <span class="file-path" title="${escapeHtml(file.path)}">
         ${dirPath ? `<span class="file-dir">${escapeHtml(dirPath)}</span>` : ""}
         <span class="file-basename">${escapeHtml(fileName)}</span>
       </span>
       <div class="file-actions">
-        ${!isStaged ? `<button class="file-revert-btn" title="Revert">↩</button>` : ""}
-        <button class="file-action-btn" title="${isStaged ? "Unstage" : "Stage"}">${isStaged ? "−" : "+"}</button>
+        ${!isStaged ? `<button class="file-revert-btn" title="Revert"><span class="codicon codicon-discard"></span></button>` : ""}
+        <button class="file-action-btn" title="${isStaged ? "Unstage" : "Stage"}"><span class="codicon ${isStaged ? "codicon-remove" : "codicon-add"}"></span></button>
       </div>
     </div>
   `;
@@ -286,6 +304,10 @@ function setupEventHandlers(): void {
   document
     .getElementById("btn-commit-push")
     ?.addEventListener("click", doCommitAndPush);
+  document.getElementById("btn-refresh-status")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "fetch-status" });
+    vscode.postMessage({ type: "fetch-operation-state" });
+  });
 }
 
 function doCommit(): void {
@@ -345,6 +367,30 @@ function getStatusChar(status: string): string {
   }
 }
 
+function getCommitFileIcon(name: string): string {
+  const ext = name.split(".").pop()?.toLowerCase();
+  switch (ext) {
+    case "ts":
+    case "tsx":
+      return '<span class="codicon codicon-symbol-class"></span>';
+    case "js":
+    case "jsx":
+      return '<span class="codicon codicon-symbol-method"></span>';
+    case "json":
+      return '<span class="codicon codicon-symbol-key"></span>';
+    case "md":
+      return '<span class="codicon codicon-markdown"></span>';
+    case "css":
+    case "scss":
+      return '<span class="codicon codicon-symbol-color"></span>';
+    case "yml":
+    case "yaml":
+      return '<span class="codicon codicon-settings-gear"></span>';
+    default:
+      return '<span class="codicon codicon-file"></span>';
+  }
+}
+
 function escapeHtml(text: string): string {
   const div = document.createElement("div");
   div.textContent = text;
@@ -393,7 +439,7 @@ function renderShelf(): void {
   container.innerHTML = `
     <div class="shelf-section">
       <div class="section-header">
-        <button class="icon-btn" id="btn-toggle-shelf" title="Toggle">${state.shelfExpanded ? "▼" : "▶"}</button>
+        <button class="icon-btn" id="btn-toggle-shelf" title="Toggle"><span class="codicon ${state.shelfExpanded ? "codicon-chevron-down" : "codicon-chevron-right"}"></span></button>
         <span class="section-title">Shelf (${state.shelves.length})</span>
       </div>
       ${
@@ -406,9 +452,9 @@ function renderShelf(): void {
             <span class="shelf-name">${escapeHtml(entry.name)}</span>
             <span class="shelf-date">${new Date(entry.createdAt).toLocaleString()}</span>
             <div class="shelf-actions">
-              <button class="icon-btn shelf-apply-btn" data-id="${escapeHtml(entry.id)}" title="Apply (keep shelf)">⤓</button>
-              <button class="icon-btn shelf-unshelve-btn" data-id="${escapeHtml(entry.id)}" title="Unshelve (remove)">↩</button>
-              <button class="icon-btn shelf-delete-btn" data-id="${escapeHtml(entry.id)}" title="Delete">×</button>
+              <button class="icon-btn shelf-apply-btn" data-id="${escapeHtml(entry.id)}" title="Apply (keep shelf)"><span class="codicon codicon-run"></span></button>
+              <button class="icon-btn shelf-unshelve-btn" data-id="${escapeHtml(entry.id)}" title="Unshelve (remove)"><span class="codicon codicon-reply"></span></button>
+              <button class="icon-btn shelf-delete-btn" data-id="${escapeHtml(entry.id)}" title="Delete"><span class="codicon codicon-close"></span></button>
             </div>
           </div>
         `,
@@ -606,7 +652,7 @@ function renderStashArea(): void {
       <div class="stash-section">
         <div class="section-header">
           <span class="section-title">Stashes (0)</span>
-          <button class="icon-btn" id="btn-stash-push-cp" title="Stash Changes">+</button>
+          <button class="icon-btn" id="btn-stash-push-cp" title="Stash Changes"><span class="codicon codicon-add"></span></button>
         </div>
       </div>
     `;
@@ -614,11 +660,11 @@ function renderStashArea(): void {
     container.innerHTML = `
       <div class="stash-section">
         <div class="section-header">
-          <button class="icon-btn" id="btn-toggle-stash" title="Toggle">${state.stashExpanded ? "▼" : "▶"}</button>
+          <button class="icon-btn" id="btn-toggle-stash" title="Toggle"><span class="codicon ${state.stashExpanded ? "codicon-chevron-down" : "codicon-chevron-right"}"></span></button>
           <span class="section-title">Stashes (${state.stashes.length})</span>
           <div class="section-actions">
-            <button class="icon-btn" id="btn-stash-push-cp" title="Stash Changes">+</button>
-            <button class="icon-btn" id="btn-stash-clear-cp" title="Clear All">×</button>
+            <button class="icon-btn" id="btn-stash-push-cp" title="Stash Changes"><span class="codicon codicon-add"></span></button>
+            <button class="icon-btn" id="btn-stash-clear-cp" title="Clear All"><span class="codicon codicon-clear-all"></span></button>
           </div>
         </div>
         ${
@@ -630,9 +676,9 @@ function renderStashArea(): void {
             <div class="stash-entry" data-index="${s.index}">
               <span class="stash-name" title="${escapeHtml(s.message)}">${escapeHtml(s.message || "stash@{" + s.index + "}")}</span>
               <div class="stash-actions">
-                <button class="icon-btn stash-apply-btn" data-index="${s.index}" title="Apply">⤓</button>
-                <button class="icon-btn stash-pop-btn" data-index="${s.index}" title="Pop">↩</button>
-                <button class="icon-btn stash-drop-btn" data-index="${s.index}" title="Drop">×</button>
+                <button class="icon-btn stash-apply-btn" data-index="${s.index}" title="Apply"><span class="codicon codicon-run"></span></button>
+                <button class="icon-btn stash-pop-btn" data-index="${s.index}" title="Pop"><span class="codicon codicon-reply"></span></button>
+                <button class="icon-btn stash-drop-btn" data-index="${s.index}" title="Drop"><span class="codicon codicon-close"></span></button>
               </div>
             </div>
           `,
