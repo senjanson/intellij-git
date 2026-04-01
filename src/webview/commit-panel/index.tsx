@@ -191,11 +191,7 @@ function renderFileLists(): void {
     });
 
     el.addEventListener("click", () => {
-      vscode.postMessage({
-        type: "open-diff",
-        hash: "working",
-        filePath,
-      });
+      vscode.postMessage(buildCommitPanelDiffMessage(filePath, isStaged));
     });
 
     el.addEventListener("contextmenu", (e) => {
@@ -489,8 +485,7 @@ function showFileContextMenu(
     },
     {
       label: "Show Diff",
-      action: () =>
-        vscode.postMessage({ type: "open-diff", hash: "working", filePath }),
+      action: () => vscode.postMessage(buildCommitPanelDiffMessage(filePath, isStaged)),
     },
     {
       label: "Revert Changes",
@@ -719,6 +714,9 @@ function renderOperationBanner(): void {
     revert: "Reverting",
   };
   const label = labels[opType] || opType;
+  const hasConflicts = state.staged.concat(state.unstaged).some(
+    (file) => file.status === "conflicted",
+  );
 
   let buttons = "";
   if (opType === "rebase") {
@@ -733,7 +731,9 @@ function renderOperationBanner(): void {
       <button class="op-btn op-btn-danger" id="cp-op-abort">Abort</button>
     `;
   } else if (opType === "merge") {
-    buttons = `<button class="op-btn op-btn-danger" id="cp-op-abort">Abort Merge</button>`;
+    buttons = hasConflicts
+      ? `<span class="op-hint">Resolve all conflicts to complete merge</span><button class="op-btn op-btn-danger" id="cp-op-abort">Abort Merge</button>`
+      : `<button class="op-btn" id="cp-op-complete">Complete Merge</button><button class="op-btn op-btn-danger" id="cp-op-abort">Abort Merge</button>`;
   } else if (opType === "revert") {
     buttons = `<button class="op-btn op-btn-danger" id="cp-op-abort">Abort Revert</button>`;
   }
@@ -751,9 +751,41 @@ function renderOperationBanner(): void {
   document.getElementById("cp-op-skip")?.addEventListener("click", () => {
     vscode.postMessage({ type: "rebase-skip" });
   });
+  document.getElementById("cp-op-complete")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "complete-merge" });
+  });
   document.getElementById("cp-op-abort")?.addEventListener("click", () => {
     vscode.postMessage({ type: `${opType}-abort` as any });
   });
+}
+
+function buildCommitPanelDiffMessage(filePath: string, isStaged: boolean) {
+  const hasStagedVersion = state.staged.some((file) => file.path === filePath);
+  const unstagedFile = state.unstaged.find((file) => file.path === filePath);
+  const stagedFile = state.staged.find((file) => file.path === filePath);
+
+  if (isStaged) {
+    return {
+      type: "open-diff" as const,
+      filePath,
+      leftRef: stagedFile?.status === "added" ? "__empty__" : "HEAD",
+      rightRef: "__index__",
+      title: `${filePath} (HEAD ↔ Index)`,
+    };
+  }
+
+  return {
+    type: "open-diff" as const,
+    filePath,
+    leftRef:
+      unstagedFile?.status === "untracked"
+        ? "__empty__"
+        : hasStagedVersion || unstagedFile?.status === "added"
+          ? "__index__"
+          : "HEAD",
+    rightRef: "__working__",
+    title: `${filePath} (${unstagedFile?.status === "untracked" ? "Initial" : hasStagedVersion ? "Index" : "HEAD"} ↔ Working Tree)`,
+  };
 }
 
 function showShelfContextMenu(e: MouseEvent, id: string): void {

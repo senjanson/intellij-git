@@ -18,6 +18,9 @@ export class GitFileContentProvider implements vscode.TextDocumentContentProvide
       if (ref === "__empty__") {
         return "";
       }
+      if (ref === "__index__") {
+        return await this._gitService.getFileFromIndex(filePath);
+      }
       return await this._gitService.getFileAtRevision(ref, filePath);
     } catch {
       return '';

@@ -366,19 +366,12 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
               `No differences between '${current}' and '${msg.name}'`,
             );
           } else {
-            // Open the first file's diff as a starting point
-            const leftUri = vscode.Uri.parse(
-              `intellij-git:${diffFiles[0].path}?ref=${current}`,
-            );
-            const rightUri = vscode.Uri.parse(
-              `intellij-git:${diffFiles[0].path}?ref=${msg.name}`,
-            );
-            await vscode.commands.executeCommand(
-              "vscode.diff",
-              leftUri,
-              rightUri,
-              `${diffFiles[0].path} (${current} ↔ ${msg.name})`,
-            );
+            this._postMessage({
+              type: "compare-commits-loaded",
+              hash1: current,
+              hash2: msg.name,
+              files: diffFiles,
+            });
           }
         } catch (e: any) {
           vscode.window.showErrorMessage(`Compare failed: ${e.message}`);

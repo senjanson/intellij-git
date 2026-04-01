@@ -138,6 +138,11 @@
         "category": "IntelliJ Git"
       },
       {
+        "command": "intellijGit.completeMerge",
+        "title": "Complete Merge",
+        "category": "IntelliJ Git"
+      },
+      {
         "command": "intellijGit.rebaseContinue",
         "title": "Rebase Continue",
         "category": "IntelliJ Git"

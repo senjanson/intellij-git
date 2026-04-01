@@ -235,6 +235,10 @@ export class GitService {
     return this.git(["show", `${hash}:${filePath}`]);
   }
 
+  async getFileFromIndex(filePath: string): Promise<string> {
+    return this.git(["show", `:${filePath}`]);
+  }
+
   async getCompareFiles(
     branch1: string,
     branch2: string,
@@ -572,7 +576,28 @@ export class GitService {
   }
 
   async revertFile(filePath: string): Promise<void> {
-    await this.git(["checkout", "--", filePath]);
+    const untracked = (
+      await this.gitAllowNonZero([
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+        "--",
+        filePath,
+      ])
+    )
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean);
+
+    if (untracked.includes(filePath)) {
+      const absPath = path.join(this._workspaceRoot, filePath);
+      if (fs.existsSync(absPath)) {
+        fs.rmSync(absPath, { recursive: true, force: true });
+      }
+      return;
+    }
+
+    await this.resetFileToHead(filePath);
   }
 
   async resetFileToHead(filePath: string): Promise<void> {
@@ -981,6 +1006,16 @@ export class GitService {
 
   async mergeAbort(): Promise<void> {
     await this.git(["merge", "--abort"]);
+  }
+
+  async completeMerge(message?: string): Promise<string> {
+    const args = ["commit"];
+    if (message?.trim()) {
+      args.push("-m", message.trim());
+    } else {
+      args.push("--no-edit");
+    }
+    return this.git(args);
   }
 
   async revertAbort(): Promise<void> {

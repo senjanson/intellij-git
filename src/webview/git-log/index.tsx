@@ -1833,9 +1833,11 @@ function showCompareResult(
 ): void {
   const container = document.getElementById("commit-detail");
   if (!container) return;
+  const leftLabel = formatRefLabel(hash1);
+  const rightLabel = formatRefLabel(hash2);
   container.innerHTML = `
     <div class="detail-meta">
-      <div class="detail-subject">Comparing ${hash1.substring(0, 8)} ↔ ${hash2.substring(0, 8)}</div>
+      <div class="detail-subject">Comparing ${escapeHtml(leftLabel)} ↔ ${escapeHtml(rightLabel)}</div>
       <div class="detail-info">
         <span>${files.length} file(s) changed</span>
       </div>
@@ -1857,7 +1859,7 @@ function showCompareResult(
         type: "open-diff",
         leftRef: hash1,
         rightRef: hash2,
-        title: `${filePath} (${hash1.substring(0, 8)} ↔ ${hash2.substring(0, 8)})`,
+        title: `${filePath} (${leftLabel} ↔ ${rightLabel})`,
         filePath,
       });
     });
@@ -2016,4 +2018,8 @@ function setupFocusTracking(): void {
   window.addEventListener("focus", () => postFocus(true));
   window.addEventListener("blur", () => postFocus(false));
   document.addEventListener("pointerdown", () => postFocus(true));
+}
+
+function formatRefLabel(ref: string): string {
+  return /^[a-f0-9]{8,40}$/i.test(ref) ? ref.substring(0, 8) : ref;
 }

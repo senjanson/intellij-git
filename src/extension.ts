@@ -386,6 +386,16 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
 
     // ── Merge / Rebase / Cherry-pick abort ──
+    vscode.commands.registerCommand("intellijGit.completeMerge", async () => {
+      try {
+        await gitService.completeMerge();
+        vscode.window.showInformationMessage("Merge commit created");
+        gitLogProvider.refresh();
+        commitPanelProvider.refresh();
+      } catch (e: any) {
+        vscode.window.showErrorMessage(`Complete merge failed: ${e.message}`);
+      }
+    }),
     vscode.commands.registerCommand("intellijGit.mergeAbort", async () => {
       try {
         await gitService.mergeAbort();

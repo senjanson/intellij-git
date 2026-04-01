@@ -265,6 +265,7 @@ export type WebviewToExtensionMessage =
   | { type: "rebase-continue" }
   | { type: "rebase-abort" }
   | { type: "rebase-skip" }
+  | { type: "complete-merge" }
   | { type: "merge-abort" }
   | { type: "revert-abort" }
   | { type: "delete-tag"; name: string }

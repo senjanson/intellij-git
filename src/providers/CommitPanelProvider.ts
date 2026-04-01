@@ -2,6 +2,7 @@ import * as vscode from "vscode";
 import * as path from "path";
 import { GitService } from "../git/GitService";
 import { ShelfManager } from "../git/ShelfManager";
+import { GitFileContentProvider } from "./GitFileContentProvider";
 import { getNonce } from "../utils/nonce";
 import { WebviewToExtensionMessage, ExtensionToWebviewMessage } from "../types";
 
@@ -178,17 +179,30 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         break;
 
       case "open-diff": {
-        const fileUri = vscode.Uri.file(
-          path.join(this._gitService.workspaceRoot, msg.filePath),
-        );
-        const headUri = vscode.Uri.parse(
-          `intellij-git:${msg.filePath}?ref=HEAD`,
-        );
+        const leftRef = msg.leftRef || "HEAD";
+        const rightRef = msg.rightRef || "__working__";
+        const leftUri = vscode.Uri.from({
+          scheme: GitFileContentProvider.scheme,
+          path: msg.filePath.startsWith("/") ? msg.filePath : `/${msg.filePath}`,
+          query: `ref=${encodeURIComponent(leftRef)}`,
+        });
+        const rightUri =
+          rightRef === "__working__"
+            ? vscode.Uri.file(
+                path.join(this._gitService.workspaceRoot, msg.filePath),
+              )
+            : vscode.Uri.from({
+                scheme: GitFileContentProvider.scheme,
+                path: msg.filePath.startsWith("/")
+                  ? msg.filePath
+                  : `/${msg.filePath}`,
+                query: `ref=${encodeURIComponent(rightRef)}`,
+              });
         await vscode.commands.executeCommand(
           "vscode.diff",
-          headUri,
-          fileUri,
-          `${msg.filePath} (Working Tree)`,
+          leftUri,
+          rightUri,
+          msg.title || `${msg.filePath} (${leftRef} ↔ ${rightRef})`,
         );
         break;
       }
@@ -430,6 +444,17 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
           await this._refreshState();
         } catch (e: any) {
           vscode.window.showErrorMessage(`Rebase skip failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "complete-merge": {
+        try {
+          await this._gitService.completeMerge();
+          vscode.window.showInformationMessage("Merge commit created");
+          await this._refreshState();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Complete merge failed: ${e.message}`);
         }
         break;
       }
