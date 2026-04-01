@@ -30,6 +30,7 @@ let state = {
   historyIndex: -1,
   // New state fields
   noVerify: false,
+  signCommit: false,
   shelves: [] as ShelfEntry[],
   shelfExpanded: true,
   stashes: [] as StashEntry[],
@@ -166,6 +167,10 @@ function render(): void {
             <label class="checkbox-label">
               <input type="checkbox" id="no-verify" ${state.noVerify ? "checked" : ""}>
               Skip Hooks (--no-verify)
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" id="sign-commit" ${state.signCommit ? "checked" : ""}>
+              Sign (GPG)
             </label>
           </div>
           <div class="commit-buttons">
@@ -688,6 +693,11 @@ function setupEventHandlers(): void {
     saveState();
   });
 
+  document.getElementById("sign-commit")?.addEventListener("change", (e) => {
+    state.signCommit = (e.target as HTMLInputElement).checked;
+    saveState();
+  });
+
   document.getElementById("btn-commit")?.addEventListener("click", doCommit);
   document
     .getElementById("btn-commit-push")
@@ -705,11 +715,20 @@ function doCommit(): void {
     showError("Please enter a commit message");
     return;
   }
-  vscode.postMessage({
-    type: state.noVerify ? "commit-no-verify" : "commit",
-    message: state.commitMessage,
-    amend: state.amend,
-  });
+  if (state.signCommit) {
+    vscode.postMessage({
+      type: "commit-signed",
+      message: state.commitMessage,
+      amend: state.amend,
+      noVerify: state.noVerify,
+    });
+  } else {
+    vscode.postMessage({
+      type: state.noVerify ? "commit-no-verify" : "commit",
+      message: state.commitMessage,
+      amend: state.amend,
+    });
+  }
 }
 
 function doCommitAndPush(): void {
@@ -802,6 +821,7 @@ function saveState(): void {
     commitMessage: state.commitMessage,
     amend: state.amend,
     noVerify: state.noVerify,
+    signCommit: state.signCommit,
     messageHistory: state.messageHistory,
     historyIndex: state.historyIndex,
     shelfExpanded: state.shelfExpanded,

@@ -214,7 +214,30 @@ export type ExtensionToWebviewMessage =
       commits: CommitInfo[];
     }
   // ── Commit Diff (detail panel) ──
-  | { type: "commit-diff-loaded"; hash: string; files: FileChange[] };
+  | { type: "commit-diff-loaded"; hash: string; files: FileChange[] }
+  // ── GPG Config ──
+  | {
+      type: "gpg-config-loaded";
+      signCommits: boolean;
+      signingKey: string;
+    }
+  // ── Submodules ──
+  | {
+      type: "submodules-loaded";
+      submodules: { path: string; hash: string; name: string }[];
+    }
+  // ── Worktrees ──
+  | {
+      type: "worktrees-loaded";
+      worktrees: { path: string; head: string; branch: string }[];
+    }
+  // ── Bisect ──
+  | { type: "bisect-output"; output: string }
+  // ── Saved Filters ──
+  | {
+      type: "saved-filters-loaded";
+      filters: { name: string; filter: LogFilter }[];
+    };
 
 // ── Changelist ──
 
@@ -388,4 +411,62 @@ export type WebviewToExtensionMessage =
   // ── Compare branches ──
   | { type: "compare-branches"; from: string; to: string }
   // ── Commit Diff (detail panel) ──
-  | { type: "fetch-commit-diff"; hash: string };
+  | { type: "fetch-commit-diff"; hash: string }
+  // ── Merge with strategy ──
+  | {
+      type: "merge-branch-with-strategy";
+      name: string;
+      strategy: "default" | "no-ff" | "squash" | "ff-only";
+      message?: string;
+    }
+  // ── Pull with options ──
+  | {
+      type: "pull-with-options";
+      remote?: string;
+      branch?: string;
+      strategy?: "merge" | "rebase" | "ff-only";
+    }
+  // ── Reset with mode selection ──
+  | {
+      type: "reset-to-commit-with-mode";
+      hash: string;
+      mode: "soft" | "mixed" | "hard" | "keep";
+    }
+  // ── GPG ──
+  | {
+      type: "commit-signed";
+      message: string;
+      amend: boolean;
+      noVerify: boolean;
+    }
+  | { type: "fetch-gpg-config" }
+  | { type: "set-gpg-sign-commits"; enabled: boolean }
+  // ── Clone ──
+  | {
+      type: "clone-repo";
+      url: string;
+      directory: string;
+      shallow?: boolean;
+      branch?: string;
+    }
+  // ── Bisect ──
+  | { type: "bisect-start"; bad?: string; good?: string }
+  | { type: "bisect-bad"; ref?: string }
+  | { type: "bisect-good"; ref?: string }
+  | { type: "bisect-reset" }
+  | { type: "bisect-log" }
+  // ── Submodule ──
+  | { type: "fetch-submodules" }
+  | { type: "submodule-add"; url: string; path?: string }
+  | { type: "submodule-update"; init?: boolean }
+  | { type: "submodule-sync" }
+  // ── Worktree ──
+  | { type: "fetch-worktrees" }
+  | { type: "worktree-add"; path: string; branch: string }
+  | { type: "worktree-remove"; path: string }
+  // ── Patch Import ──
+  | { type: "apply-patch-file"; filePath: string }
+  // ── Log filter persistence ──
+  | { type: "save-log-filter"; name: string; filter: LogFilter }
+  | { type: "fetch-saved-filters" }
+  | { type: "delete-saved-filter"; name: string };

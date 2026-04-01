@@ -15,11 +15,48 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = "intellijGit.gitLog";
   private _view?: vscode.WebviewView;
   private _currentFilter: LogFilter = {};
+  private _savedFilters: Map<string, LogFilter> = new Map();
 
   constructor(
     private readonly _extensionUri: vscode.Uri,
     private readonly _gitService: GitService,
-  ) {}
+  ) {
+    this._loadSavedFilters();
+  }
+
+  private _getSavedFiltersPath(): string {
+    return path.join(
+      this._gitService.workspaceRoot,
+      ".intellij-git",
+      "saved-filters.json",
+    );
+  }
+
+  private _loadSavedFilters(): void {
+    try {
+      const filtersPath = this._getSavedFiltersPath();
+      if (fs.existsSync(filtersPath)) {
+        const data = JSON.parse(fs.readFileSync(filtersPath, "utf-8"));
+        this._savedFilters = new Map(Object.entries(data));
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  private _persistSavedFilters(): void {
+    try {
+      const filtersPath = this._getSavedFiltersPath();
+      const dir = path.dirname(filtersPath);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      const obj = Object.fromEntries(this._savedFilters);
+      fs.writeFileSync(filtersPath, JSON.stringify(obj, null, 2), "utf-8");
+    } catch {
+      /* ignore */
+    }
+  }
 
   resolveWebviewView(
     webviewView: vscode.WebviewView,
@@ -1394,6 +1431,398 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
             `Compare branches failed: ${e.message}`,
           );
         }
+        break;
+      }
+
+      // ── Merge with strategy ──
+
+      case "merge-branch-with-strategy": {
+        try {
+          await this._gitService.mergeBranchWithStrategy(
+            msg.name,
+            msg.strategy,
+            msg.message,
+          );
+          vscode.window.showInformationMessage(
+            `Merged '${msg.name}' into current branch (${msg.strategy})`,
+          );
+          await this.refresh();
+        } catch (e: any) {
+          if (e.message && e.message.toLowerCase().includes("conflict")) {
+            vscode.window.showWarningMessage(
+              `Merge conflicts detected. Please resolve them manually.`,
+            );
+          } else {
+            vscode.window.showErrorMessage(`Merge failed: ${e.message}`);
+          }
+          await this.refresh();
+        }
+        break;
+      }
+
+      // ── Pull with options ──
+
+      case "pull-with-options": {
+        try {
+          await this._gitService.pullWithOptions(
+            msg.remote,
+            msg.branch,
+            msg.strategy,
+          );
+          vscode.window.showInformationMessage("Pull complete");
+          await this.refresh();
+        } catch (e: any) {
+          if (e.message && e.message.toLowerCase().includes("conflict")) {
+            vscode.window.showWarningMessage(
+              "Pull resulted in conflicts. Please resolve them.",
+            );
+          } else {
+            vscode.window.showErrorMessage(`Pull failed: ${e.message}`);
+          }
+          await this.refresh();
+        }
+        break;
+      }
+
+      // ── Reset with mode (including keep) ──
+
+      case "reset-to-commit-with-mode": {
+        const confirmReset = await vscode.window.showWarningMessage(
+          `Reset to ${msg.hash.substring(0, 8)} (${msg.mode})? ${msg.mode === "hard" ? "This will discard all changes!" : ""}`,
+          { modal: true },
+          "Reset",
+        );
+        if (confirmReset === "Reset") {
+          try {
+            if (msg.mode === "keep") {
+              await this._gitService.resetToCommitKeep(msg.hash);
+            } else {
+              await this._gitService.resetToCommit(msg.hash, msg.mode);
+            }
+            vscode.window.showInformationMessage(
+              `Reset to ${msg.hash.substring(0, 8)} (${msg.mode})`,
+            );
+            await this.refresh();
+          } catch (e: any) {
+            vscode.window.showErrorMessage(`Reset failed: ${e.message}`);
+          }
+        }
+        break;
+      }
+
+      // ── GPG Config ──
+
+      case "commit-signed": {
+        try {
+          const hash = await this._gitService.commitSigned(
+            msg.message,
+            msg.amend,
+          );
+          vscode.window.showInformationMessage(
+            `Signed commit created: ${hash}`,
+          );
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Signed commit failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "fetch-gpg-config": {
+        try {
+          const [signCommits, signingKey] = await Promise.all([
+            this._gitService.getGpgSignCommits(),
+            this._gitService.getGpgSigningKey(),
+          ]);
+          this._postMessage({
+            type: "gpg-config-loaded",
+            signCommits,
+            signingKey,
+          });
+        } catch {
+          this._postMessage({
+            type: "gpg-config-loaded",
+            signCommits: false,
+            signingKey: "",
+          });
+        }
+        break;
+      }
+
+      case "set-gpg-sign-commits": {
+        try {
+          await this._gitService.setGpgSignCommits(msg.enabled);
+          vscode.window.showInformationMessage(
+            `GPG signing ${msg.enabled ? "enabled" : "disabled"}`,
+          );
+        } catch (e: any) {
+          vscode.window.showErrorMessage(
+            `Set GPG signing failed: ${e.message}`,
+          );
+        }
+        break;
+      }
+
+      // ── Clone ──
+
+      case "clone-repo": {
+        try {
+          await vscode.window.withProgress(
+            {
+              location: vscode.ProgressLocation.Notification,
+              title: "Cloning repository...",
+              cancellable: false,
+            },
+            async () => {
+              await this._gitService.cloneRepo(
+                msg.url,
+                msg.directory,
+                msg.shallow,
+                msg.branch,
+              );
+            },
+          );
+          vscode.window.showInformationMessage(`Cloned to ${msg.directory}`);
+          // Offer to open the cloned directory
+          const open = await vscode.window.showInformationMessage(
+            "Open cloned repository?",
+            "Open",
+            "Open in New Window",
+          );
+          if (open === "Open") {
+            await vscode.commands.executeCommand(
+              "vscode.openFolder",
+              vscode.Uri.file(msg.directory),
+              false,
+            );
+          } else if (open === "Open in New Window") {
+            await vscode.commands.executeCommand(
+              "vscode.openFolder",
+              vscode.Uri.file(msg.directory),
+              true,
+            );
+          }
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Clone failed: ${e.message}`);
+        }
+        break;
+      }
+
+      // ── Bisect ──
+
+      case "bisect-start": {
+        try {
+          const output = await this._gitService.bisectStart(msg.bad, msg.good);
+          this._postMessage({ type: "bisect-output", output });
+          vscode.window.showInformationMessage("Bisect started");
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Bisect start failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "bisect-bad": {
+        try {
+          const output = await this._gitService.bisectBad(msg.ref);
+          this._postMessage({ type: "bisect-output", output });
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Bisect bad failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "bisect-good": {
+        try {
+          const output = await this._gitService.bisectGood(msg.ref);
+          this._postMessage({ type: "bisect-output", output });
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Bisect good failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "bisect-reset": {
+        try {
+          await this._gitService.bisectReset();
+          vscode.window.showInformationMessage("Bisect session ended");
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Bisect reset failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "bisect-log": {
+        try {
+          const output = await this._gitService.bisectLog();
+          this._postMessage({ type: "bisect-output", output });
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Bisect log failed: ${e.message}`);
+        }
+        break;
+      }
+
+      // ── Submodules ──
+
+      case "fetch-submodules": {
+        try {
+          const submodules = await this._gitService.submoduleList();
+          this._postMessage({ type: "submodules-loaded", submodules });
+        } catch {
+          this._postMessage({ type: "submodules-loaded", submodules: [] });
+        }
+        break;
+      }
+
+      case "submodule-add": {
+        try {
+          await this._gitService.submoduleAdd(msg.url, msg.path);
+          vscode.window.showInformationMessage(
+            `Added submodule from ${msg.url}`,
+          );
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Add submodule failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "submodule-update": {
+        try {
+          await vscode.window.withProgress(
+            {
+              location: vscode.ProgressLocation.Notification,
+              title: "Updating submodules...",
+            },
+            async () => {
+              await this._gitService.submoduleUpdate(msg.init);
+            },
+          );
+          vscode.window.showInformationMessage("Submodules updated");
+        } catch (e: any) {
+          vscode.window.showErrorMessage(
+            `Submodule update failed: ${e.message}`,
+          );
+        }
+        break;
+      }
+
+      case "submodule-sync": {
+        try {
+          await this._gitService.submoduleSync();
+          vscode.window.showInformationMessage("Submodules synced");
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Submodule sync failed: ${e.message}`);
+        }
+        break;
+      }
+
+      // ── Worktrees ──
+
+      case "fetch-worktrees": {
+        try {
+          const worktrees = await this._gitService.worktreeList();
+          this._postMessage({ type: "worktrees-loaded", worktrees });
+        } catch {
+          this._postMessage({ type: "worktrees-loaded", worktrees: [] });
+        }
+        break;
+      }
+
+      case "worktree-add": {
+        try {
+          await this._gitService.worktreeAdd(msg.path, msg.branch);
+          vscode.window.showInformationMessage(`Added worktree at ${msg.path}`);
+          const worktrees = await this._gitService.worktreeList();
+          this._postMessage({ type: "worktrees-loaded", worktrees });
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Add worktree failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "worktree-remove": {
+        const confirmWt = await vscode.window.showWarningMessage(
+          `Remove worktree at '${msg.path}'?`,
+          { modal: true },
+          "Remove",
+        );
+        if (confirmWt === "Remove") {
+          try {
+            await this._gitService.worktreeRemove(msg.path);
+            vscode.window.showInformationMessage("Worktree removed");
+            const worktrees = await this._gitService.worktreeList();
+            this._postMessage({ type: "worktrees-loaded", worktrees });
+          } catch (e: any) {
+            vscode.window.showErrorMessage(
+              `Remove worktree failed: ${e.message}`,
+            );
+          }
+        }
+        break;
+      }
+
+      // ── Patch Import ──
+
+      case "apply-patch-file": {
+        try {
+          // First check if patch applies cleanly
+          try {
+            await this._gitService.applyPatchFromFile(msg.filePath, true);
+          } catch (checkErr: any) {
+            const proceed = await vscode.window.showWarningMessage(
+              `Patch may not apply cleanly: ${checkErr.message}. Apply anyway?`,
+              { modal: true },
+              "Apply",
+            );
+            if (proceed !== "Apply") break;
+          }
+          await this._gitService.applyPatchFromFile(msg.filePath);
+          vscode.window.showInformationMessage("Patch applied successfully");
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Apply patch failed: ${e.message}`);
+        }
+        break;
+      }
+
+      // ── Saved Filters ──
+
+      case "save-log-filter": {
+        this._savedFilters.set(msg.name, msg.filter);
+        this._persistSavedFilters();
+        this._postMessage({
+          type: "saved-filters-loaded",
+          filters: Array.from(this._savedFilters.entries()).map(
+            ([name, filter]) => ({ name, filter }),
+          ),
+        });
+        break;
+      }
+
+      case "fetch-saved-filters": {
+        this._loadSavedFilters();
+        this._postMessage({
+          type: "saved-filters-loaded",
+          filters: Array.from(this._savedFilters.entries()).map(
+            ([name, filter]) => ({ name, filter }),
+          ),
+        });
+        break;
+      }
+
+      case "delete-saved-filter": {
+        this._savedFilters.delete(msg.name);
+        this._persistSavedFilters();
+        this._postMessage({
+          type: "saved-filters-loaded",
+          filters: Array.from(this._savedFilters.entries()).map(
+            ([name, filter]) => ({ name, filter }),
+          ),
+        });
         break;
       }
     }

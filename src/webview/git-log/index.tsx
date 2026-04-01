@@ -36,6 +36,7 @@ let state = {
   operationState: { type: "none" } as OperationState,
   stashes: [] as StashEntry[],
   compareHash: null as string | null, // for compare-two-commits
+  selectedCommits: new Set<string>(), // multi-select hashes for batch operations
   pendingAction: null as null | {
     kind: "diff-first-file" | "diff-with-local-first-file";
     hash: string;
@@ -188,6 +189,21 @@ window.addEventListener("message", (event) => {
         renderCommitDetail();
       }
       break;
+    case "gpg-config-loaded":
+      showGpgConfigInfo(msg.signCommits, msg.signingKey);
+      break;
+    case "submodules-loaded":
+      showSubmodulesInfo(msg.submodules);
+      break;
+    case "worktrees-loaded":
+      showWorktreesInfo(msg.worktrees);
+      break;
+    case "bisect-output":
+      showBisectOutput(msg.output);
+      break;
+    case "saved-filters-loaded":
+      renderSavedFilters(msg.filters);
+      break;
   }
 });
 
@@ -328,8 +344,11 @@ function renderFilterToolbar(): string {
         <button class="filter-btn ${state.filter.sortOrder === "date" ? "active" : ""}"
           id="btn-sort" title="Toggle sort: ${state.filter.sortOrder === "date" ? "Date Order" : "Topo Order"}"><span class="codicon codicon-arrow-swap"></span></button>
         <button class="icon-btn" id="btn-go-to-hash" title="Go to Hash"><span class="codicon codicon-arrow-right"></span></button>
+        <button class="icon-btn" id="btn-save-filter" title="Save Current Filter"><span class="codicon codicon-save"></span></button>
+        <button class="icon-btn" id="btn-load-filter" title="Load Saved Filter"><span class="codicon codicon-list-selection"></span></button>
         <button class="icon-btn" id="btn-refresh" title="Refresh"><span class="codicon codicon-refresh"></span></button>
       </div>
+      <div id="saved-filters-list" style="display:none;position:absolute;right:0;top:100%;background:var(--vscode-dropdown-background);border:1px solid var(--vscode-dropdown-border);z-index:100;min-width:200px;box-shadow:0 2px 8px rgba(0,0,0,0.3)"></div>
     </div>
   `;
 }
@@ -438,9 +457,27 @@ function renderVisible(): void {
 
   // Attach click handlers
   _contentEl.querySelectorAll(".commit-row").forEach((row) => {
-    row.addEventListener("click", () => {
+    row.addEventListener("click", (e) => {
       const hash = (row as HTMLElement).dataset.hash!;
-      selectCommit(hash);
+      const evt = e as MouseEvent;
+      if (evt.ctrlKey || evt.metaKey) {
+        // Toggle multi-select
+        if (state.selectedCommits.has(hash)) {
+          state.selectedCommits.delete(hash);
+        } else {
+          state.selectedCommits.add(hash);
+        }
+        // Also set as primary selected
+        selectCommit(hash);
+        // Update row selection visuals
+        _contentEl?.querySelectorAll(".commit-row").forEach((r) => {
+          const h = (r as HTMLElement).dataset.hash!;
+          r.classList.toggle("multi-selected", state.selectedCommits.has(h));
+        });
+      } else {
+        state.selectedCommits.clear();
+        selectCommit(hash);
+      }
     });
     row.addEventListener("dblclick", () => {
       const hash = (row as HTMLElement).dataset.hash!;
@@ -1111,8 +1148,39 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
   if (!commit) return;
 
   const isHead = commit.refs.some((r) => r.type === "head");
+  const multiSelected =
+    state.selectedCommits.size > 1 && state.selectedCommits.has(hash);
 
-  const items: { label: string; action: () => void }[] = [
+  const items: { label: string; action: () => void }[] = [];
+
+  // Multi-select operations
+  if (multiSelected) {
+    items.push(
+      {
+        label: `Cherry-Pick ${state.selectedCommits.size} Commits`,
+        action: () => {
+          for (const h of state.selectedCommits) {
+            vscode.postMessage({ type: "cherry-pick", hash: h });
+          }
+          state.selectedCommits.clear();
+        },
+      },
+      {
+        label: `Compare First ↔ Last`,
+        action: () => {
+          const hashes = Array.from(state.selectedCommits);
+          vscode.postMessage({
+            type: "compare-two-commits",
+            hash1: hashes[0],
+            hash2: hashes[hashes.length - 1],
+          });
+        },
+      },
+      { label: "─", action: () => {} },
+    );
+  }
+
+  items.push(
     {
       label: "Copy Commit Hash",
       action: () =>
@@ -1153,7 +1221,7 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
         }
       },
     },
-  ];
+  );
 
   // Compare Two Commits
   if (state.compareHash && state.compareHash !== hash) {
@@ -1254,6 +1322,15 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
       label: "Reset Current Branch → Hard",
       action: () =>
         vscode.postMessage({ type: "reset-to-commit", hash, mode: "hard" }),
+    },
+    {
+      label: "Reset Current Branch → Keep",
+      action: () =>
+        vscode.postMessage({
+          type: "reset-to-commit-with-mode",
+          hash,
+          mode: "keep",
+        }),
     },
   );
 
@@ -1585,6 +1662,29 @@ function setupFilterHandlers(): void {
     if (hashInput && hashInput.trim()) {
       state.pendingAction = null;
       vscode.postMessage({ type: "go-to-hash", hash: hashInput.trim() });
+    }
+  });
+
+  // ── Save / Load Filter ──
+  document.getElementById("btn-save-filter")?.addEventListener("click", () => {
+    const name = prompt("Save current filter as:");
+    if (name && name.trim()) {
+      vscode.postMessage({
+        type: "save-log-filter",
+        name: name.trim(),
+        filter: state.filter,
+      });
+    }
+  });
+
+  document.getElementById("btn-load-filter")?.addEventListener("click", () => {
+    const list = document.getElementById("saved-filters-list");
+    if (!list) return;
+    if (list.style.display === "none") {
+      list.style.display = "block";
+      vscode.postMessage({ type: "fetch-saved-filters" });
+    } else {
+      list.style.display = "none";
     }
   });
 
@@ -2300,16 +2400,112 @@ function getGravatarUrl(email: string, size: number = 16): string {
 }
 
 function md5(str: string): string {
-  // Simple MD5 for gravatar - using a basic hash since we only need it for avatar URLs
-  let hash = 0;
-  for (let i = 0; i < str.length; i++) {
-    const char = str.charCodeAt(i);
-    hash = (hash << 5) - hash + char;
-    hash = hash & hash; // Convert to 32bit
+  // RFC 1321 MD5 implementation for Gravatar hashing
+  function toUTF8(s: string): number[] {
+    const bytes: number[] = [];
+    for (let i = 0; i < s.length; i++) {
+      let c = s.charCodeAt(i);
+      if (c < 0x80) bytes.push(c);
+      else if (c < 0x800) {
+        bytes.push(0xc0 | (c >> 6));
+        bytes.push(0x80 | (c & 0x3f));
+      } else if (c < 0x10000) {
+        bytes.push(0xe0 | (c >> 12));
+        bytes.push(0x80 | ((c >> 6) & 0x3f));
+        bytes.push(0x80 | (c & 0x3f));
+      } else {
+        c -= 0x10000;
+        bytes.push(0xf0 | (c >> 18));
+        bytes.push(0x80 | ((c >> 12) & 0x3f));
+        bytes.push(0x80 | ((c >> 6) & 0x3f));
+        bytes.push(0x80 | (c & 0x3f));
+      }
+    }
+    return bytes;
   }
-  // Convert to hex and pad to 32 chars
-  const hex = Math.abs(hash).toString(16);
-  return hex.padStart(32, "0");
+  const msg = toUTF8(str);
+  const len = msg.length;
+  // Pad message
+  msg.push(0x80);
+  while (msg.length % 64 !== 56) msg.push(0);
+  // Append bit length (little-endian, 64-bit)
+  const bitLen = len * 8;
+  for (let i = 0; i < 8; i++) msg.push((bitLen >>> (i * 8)) & 0xff);
+
+  // MD5 helper functions
+  const add32 = (a: number, b: number) => (a + b) & 0xffffffff;
+  const rotl = (x: number, n: number) => (x << n) | (x >>> (32 - n));
+
+  const S = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5,
+    9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11,
+    16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10,
+    15, 21,
+  ];
+  const K = [
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a,
+    0xa8304613, 0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be,
+    0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340,
+    0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8,
+    0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c,
+    0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+    0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92,
+    0xffeff47d, 0x85845dd1, 0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1,
+    0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+  ];
+
+  let a0 = 0x67452301,
+    b0 = 0xefcdab89,
+    c0 = 0x98badcfe,
+    d0 = 0x10325476;
+
+  for (let offset = 0; offset < msg.length; offset += 64) {
+    const M: number[] = [];
+    for (let j = 0; j < 16; j++) {
+      const i = offset + j * 4;
+      M[j] =
+        msg[i] | (msg[i + 1] << 8) | (msg[i + 2] << 16) | (msg[i + 3] << 24);
+    }
+    let A = a0,
+      B = b0,
+      C = c0,
+      D = d0;
+    for (let i = 0; i < 64; i++) {
+      let F: number, g: number;
+      if (i < 16) {
+        F = (B & C) | (~B & D);
+        g = i;
+      } else if (i < 32) {
+        F = (D & B) | (~D & C);
+        g = (5 * i + 1) % 16;
+      } else if (i < 48) {
+        F = B ^ C ^ D;
+        g = (3 * i + 5) % 16;
+      } else {
+        F = C ^ (B | ~D);
+        g = (7 * i) % 16;
+      }
+      F = add32(add32(F, A), add32(K[i], M[g]));
+      A = D;
+      D = C;
+      C = B;
+      B = add32(B, rotl(F, S[i]));
+    }
+    a0 = add32(a0, A);
+    b0 = add32(b0, B);
+    c0 = add32(c0, C);
+    d0 = add32(d0, D);
+  }
+
+  // Convert to hex string (little-endian)
+  let hex = "";
+  for (const v of [a0, b0, c0, d0]) {
+    for (let i = 0; i < 4; i++)
+      hex += ((v >>> (i * 8)) & 0xff).toString(16).padStart(2, "0");
+  }
+  return hex;
 }
 
 // ── Feature 12: GPG Signature Icons ──
@@ -2531,4 +2727,237 @@ function renderTrackingProgress(branch: BranchInfo): string {
     <span class="tracking-behind" style="width:${100 - aheadPct}%"></span>
   </span>
   <span class="tracking-counts">↑${ahead} ↓${behind}</span>`;
+}
+
+// ── GPG Config Info Dialog ──
+
+function showGpgConfigInfo(signCommits: boolean, signingKey: string): void {
+  const overlay = document.createElement("div");
+  overlay.className = "modal-overlay";
+  overlay.innerHTML = `
+    <div class="modal-dialog" style="width:400px">
+      <div class="modal-header">
+        <span>GPG Signing Configuration</span>
+        <button class="modal-close" id="btn-close-gpg">×</button>
+      </div>
+      <div class="modal-body" style="padding:12px">
+        <div style="margin-bottom:8px">
+          <label>
+            <input type="checkbox" id="gpg-sign-commits" ${signCommits ? "checked" : ""}> Sign commits by default
+          </label>
+        </div>
+        <div style="margin-bottom:8px">
+          <label>Signing Key:</label>
+          <input type="text" id="gpg-signing-key" value="${signingKey}" style="width:100%;box-sizing:border-box;margin-top:4px;background:var(--vscode-input-background);color:var(--vscode-input-foreground);border:1px solid var(--vscode-input-border);padding:4px 6px" placeholder="GPG key ID">
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-primary" id="btn-save-gpg">Save</button>
+        <button class="btn" id="btn-cancel-gpg">Close</button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(overlay);
+
+  document.getElementById("btn-save-gpg")?.addEventListener("click", () => {
+    const enabled = (
+      document.getElementById("gpg-sign-commits") as HTMLInputElement
+    )?.checked;
+    vscode.postMessage({ type: "set-gpg-sign-commits", enabled });
+    overlay.remove();
+  });
+  document
+    .getElementById("btn-cancel-gpg")
+    ?.addEventListener("click", () => overlay.remove());
+  document
+    .getElementById("btn-close-gpg")
+    ?.addEventListener("click", () => overlay.remove());
+}
+
+// ── Submodules Info Dialog ──
+
+function showSubmodulesInfo(
+  submodules: { path: string; hash: string; name: string }[],
+): void {
+  const overlay = document.createElement("div");
+  overlay.className = "modal-overlay";
+  overlay.innerHTML = `
+    <div class="modal-dialog" style="width:500px;max-height:400px">
+      <div class="modal-header">
+        <span>Submodules (${submodules.length})</span>
+        <button class="modal-close" id="btn-close-submodules">×</button>
+      </div>
+      <div class="modal-body" style="padding:8px;overflow-y:auto;max-height:280px">
+        ${
+          submodules.length === 0
+            ? "<p style='padding:8px;opacity:0.7'>No submodules found</p>"
+            : submodules
+                .map(
+                  (s) => `
+            <div style="padding:4px 8px;border-bottom:1px solid var(--vscode-widget-border)">
+              <strong>${s.name}</strong>
+              <span style="opacity:0.6;margin-left:8px">${s.hash.substring(0, 8)}</span>
+            </div>
+          `,
+                )
+                .join("")
+        }
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-primary" id="btn-update-submodules">Update All</button>
+        <button class="btn" id="btn-sync-submodules">Sync</button>
+        <button class="btn" id="btn-close-submodules2">Close</button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(overlay);
+
+  document
+    .getElementById("btn-update-submodules")
+    ?.addEventListener("click", () => {
+      vscode.postMessage({ type: "submodule-update", init: true });
+      overlay.remove();
+    });
+  document
+    .getElementById("btn-sync-submodules")
+    ?.addEventListener("click", () => {
+      vscode.postMessage({ type: "submodule-sync" });
+      overlay.remove();
+    });
+  document
+    .getElementById("btn-close-submodules")
+    ?.addEventListener("click", () => overlay.remove());
+  document
+    .getElementById("btn-close-submodules2")
+    ?.addEventListener("click", () => overlay.remove());
+}
+
+// ── Worktrees Info Dialog ──
+
+function showWorktreesInfo(
+  worktrees: { path: string; head: string; branch: string }[],
+): void {
+  const overlay = document.createElement("div");
+  overlay.className = "modal-overlay";
+  overlay.innerHTML = `
+    <div class="modal-dialog" style="width:500px;max-height:400px">
+      <div class="modal-header">
+        <span>Worktrees (${worktrees.length})</span>
+        <button class="modal-close" id="btn-close-wt">×</button>
+      </div>
+      <div class="modal-body" style="padding:8px;overflow-y:auto;max-height:280px">
+        ${worktrees
+          .map(
+            (wt) => `
+          <div style="padding:4px 8px;border-bottom:1px solid var(--vscode-widget-border);display:flex;justify-content:space-between;align-items:center">
+            <div>
+              <div><strong>${wt.branch || "(detached)"}</strong></div>
+              <div style="opacity:0.6;font-size:11px">${wt.path}</div>
+            </div>
+            <button class="btn btn-remove-wt" data-path="${wt.path}" title="Remove" style="padding:2px 6px">×</button>
+          </div>
+        `,
+          )
+          .join("")}
+      </div>
+      <div class="modal-footer">
+        <button class="btn" id="btn-close-wt2">Close</button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(overlay);
+
+  overlay.querySelectorAll(".btn-remove-wt").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const wtPath = (btn as HTMLElement).dataset.path!;
+      if (confirm(`Remove worktree at ${wtPath}?`)) {
+        vscode.postMessage({ type: "worktree-remove", path: wtPath });
+        overlay.remove();
+      }
+    });
+  });
+  document
+    .getElementById("btn-close-wt")
+    ?.addEventListener("click", () => overlay.remove());
+  document
+    .getElementById("btn-close-wt2")
+    ?.addEventListener("click", () => overlay.remove());
+}
+
+// ── Bisect Output Panel ──
+
+function showBisectOutput(output: string): void {
+  const overlay = document.createElement("div");
+  overlay.className = "modal-overlay";
+  overlay.innerHTML = `
+    <div class="modal-dialog" style="width:500px">
+      <div class="modal-header">
+        <span>Bisect Output</span>
+        <button class="modal-close" id="btn-close-bisect">×</button>
+      </div>
+      <div class="modal-body" style="padding:8px">
+        <pre style="white-space:pre-wrap;font-family:var(--vscode-editor-font-family);font-size:12px;max-height:300px;overflow-y:auto">${output}</pre>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-primary" id="btn-bisect-good">Good</button>
+        <button class="btn" id="btn-bisect-bad" style="background:var(--vscode-errorForeground);color:#fff">Bad</button>
+        <button class="btn" id="btn-bisect-reset">End Bisect</button>
+        <button class="btn" id="btn-close-bisect2">Close</button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(overlay);
+
+  document.getElementById("btn-bisect-good")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "bisect-good" });
+    overlay.remove();
+  });
+  document.getElementById("btn-bisect-bad")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "bisect-bad" });
+    overlay.remove();
+  });
+  document.getElementById("btn-bisect-reset")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "bisect-reset" });
+    overlay.remove();
+  });
+  document
+    .getElementById("btn-close-bisect")
+    ?.addEventListener("click", () => overlay.remove());
+  document
+    .getElementById("btn-close-bisect2")
+    ?.addEventListener("click", () => overlay.remove());
+}
+
+// ── Saved Filters ──
+
+function renderSavedFilters(
+  filters: { name: string; filter: LogFilter }[],
+): void {
+  const container = document.getElementById("saved-filters-list");
+  if (!container) return;
+  container.innerHTML = filters
+    .map(
+      (f) => `
+    <div class="saved-filter-item" style="display:flex;justify-content:space-between;align-items:center;padding:2px 4px">
+      <span class="saved-filter-name" data-filter='${JSON.stringify(f.filter)}'>${f.name}</span>
+      <button class="btn-delete-filter" data-name="${f.name}" style="opacity:0.5;cursor:pointer;border:none;background:none;color:inherit">×</button>
+    </div>
+  `,
+    )
+    .join("");
+
+  container.querySelectorAll(".saved-filter-name").forEach((el) => {
+    el.addEventListener("click", () => {
+      const filterData = JSON.parse((el as HTMLElement).dataset.filter || "{}");
+      state.filter = { ...state.filter, ...filterData };
+      vscode.postMessage({ type: "fetch-log", filter: state.filter });
+      render();
+    });
+  });
+  container.querySelectorAll(".btn-delete-filter").forEach((el) => {
+    el.addEventListener("click", () => {
+      const name = (el as HTMLElement).dataset.name!;
+      vscode.postMessage({ type: "delete-saved-filter", name });
+    });
+  });
 }

@@ -479,6 +479,18 @@ body {
   color: var(--vscode-list-activeSelectionForeground);
 }
 
+.commit-row.multi-selected {
+  background: var(--vscode-list-inactiveSelectionBackground);
+  color: var(--vscode-list-inactiveSelectionForeground);
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: -1px;
+}
+
+.commit-row.multi-selected.selected {
+  background: var(--vscode-list-activeSelectionBackground);
+  color: var(--vscode-list-activeSelectionForeground);
+}
+
 .col-graph {
   flex-shrink: 0;
   min-width: 40px;

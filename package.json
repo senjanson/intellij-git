@@ -176,6 +176,78 @@
         "command": "intellijGit.cleanupMergedBranches",
         "title": "Cleanup Merged Branches",
         "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.uncommit",
+        "title": "Uncommit (Undo Last Commit)",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.cloneRepository",
+        "title": "Clone Repository",
+        "category": "IntelliJ Git",
+        "icon": "$(repo-clone)"
+      },
+      {
+        "command": "intellijGit.initRepository",
+        "title": "Initialize Repository",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.configureRemotes",
+        "title": "Configure Remotes",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.mergeBranch",
+        "title": "Merge Branch...",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.createTag",
+        "title": "Create Tag",
+        "category": "IntelliJ Git",
+        "icon": "$(tag)"
+      },
+      {
+        "command": "intellijGit.resetHead",
+        "title": "Reset HEAD...",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.bisectStart",
+        "title": "Bisect Start",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.bisectGood",
+        "title": "Bisect Good",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.bisectBad",
+        "title": "Bisect Bad",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.bisectReset",
+        "title": "Bisect Reset",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.submoduleUpdate",
+        "title": "Submodule Update (Init)",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.worktreeAdd",
+        "title": "Add Worktree",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.applyPatch",
+        "title": "Apply Patch from File",
+        "category": "IntelliJ Git"
       }
     ],
     "menus": {

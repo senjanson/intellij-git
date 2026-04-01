@@ -157,9 +157,7 @@ export function activate(context: vscode.ExtensionContext): void {
           gitLogProvider.refresh();
           commitPanelProvider.refresh();
         } catch (e: any) {
-          vscode.window.showErrorMessage(
-            `Commit & Push failed: ${e.message}`,
-          );
+          vscode.window.showErrorMessage(`Commit & Push failed: ${e.message}`);
         }
       })();
     }),
@@ -343,6 +341,458 @@ export function activate(context: vscode.ExtensionContext): void {
         }, 300);
       },
     ),
+
+    // ── Uncommit command ──
+    vscode.commands.registerCommand("intellijGit.uncommit", async () => {
+      try {
+        await gitService.uncommit();
+        vscode.window.showInformationMessage(
+          "Last commit undone, changes preserved",
+        );
+        gitLogProvider.refresh();
+        commitPanelProvider.refresh();
+      } catch (e: any) {
+        vscode.window.showErrorMessage(`Uncommit failed: ${e.message}`);
+      }
+    }),
+
+    // ── Clone repository ──
+    vscode.commands.registerCommand("intellijGit.cloneRepository", async () => {
+      const url = await vscode.window.showInputBox({
+        title: "Clone Repository",
+        prompt: "Enter repository URL",
+        placeHolder: "https://github.com/user/repo.git",
+        validateInput: (v) => (v.trim() ? undefined : "URL cannot be empty"),
+      });
+      if (!url) return;
+
+      const defaultDir = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath
+        ? path.dirname(vscode.workspace.workspaceFolders[0].uri.fsPath)
+        : require("os").homedir();
+      const repoName =
+        url
+          .replace(/\.git$/, "")
+          .split("/")
+          .pop() || "repo";
+      const destUri = await vscode.window.showOpenDialog({
+        canSelectFiles: false,
+        canSelectFolders: true,
+        canSelectMany: false,
+        openLabel: "Select Destination Folder",
+        defaultUri: vscode.Uri.file(defaultDir),
+      });
+      if (!destUri || destUri.length === 0) return;
+
+      const directory = path.join(destUri[0].fsPath, repoName);
+      const shallow = await vscode.window.showQuickPick(
+        [
+          { label: "Full Clone", shallow: false },
+          { label: "Shallow Clone (--depth 1)", shallow: true },
+        ],
+        { placeHolder: "Clone depth" },
+      );
+      if (!shallow) return;
+
+      try {
+        await vscode.window.withProgress(
+          {
+            location: vscode.ProgressLocation.Notification,
+            title: `Cloning ${url}...`,
+          },
+          async () => {
+            await gitService.cloneRepo(url.trim(), directory, shallow.shallow);
+          },
+        );
+        const openChoice = await vscode.window.showInformationMessage(
+          `Cloned to ${directory}`,
+          "Open",
+          "Open in New Window",
+        );
+        if (openChoice === "Open") {
+          await vscode.commands.executeCommand(
+            "vscode.openFolder",
+            vscode.Uri.file(directory),
+            false,
+          );
+        } else if (openChoice === "Open in New Window") {
+          await vscode.commands.executeCommand(
+            "vscode.openFolder",
+            vscode.Uri.file(directory),
+            true,
+          );
+        }
+      } catch (e: any) {
+        vscode.window.showErrorMessage(`Clone failed: ${e.message}`);
+      }
+    }),
+
+    // ── Init repository ──
+    vscode.commands.registerCommand("intellijGit.initRepository", async () => {
+      try {
+        await gitService.initRepo();
+        vscode.window.showInformationMessage("Git repository initialized");
+        gitLogProvider.refresh();
+        commitPanelProvider.refresh();
+      } catch (e: any) {
+        vscode.window.showErrorMessage(`Init failed: ${e.message}`);
+      }
+    }),
+
+    // ── Configure remotes ──
+    vscode.commands.registerCommand(
+      "intellijGit.configureRemotes",
+      async () => {
+        try {
+          const remotes = await gitService.getRemoteUrls();
+          const items = [
+            { label: "$(add) Add Remote", action: "add" as const },
+            ...remotes.map((r) => ({
+              label: r.name,
+              description: r.fetchUrl,
+              action: "edit" as const,
+              remote: r,
+            })),
+          ];
+          const picked = await vscode.window.showQuickPick(items, {
+            placeHolder: "Configure Remotes",
+          });
+          if (!picked) return;
+
+          if (picked.action === "add") {
+            const name = await vscode.window.showInputBox({
+              prompt: "Remote name",
+              placeHolder: "origin",
+            });
+            if (!name) return;
+            const url = await vscode.window.showInputBox({
+              prompt: "Remote URL",
+              placeHolder: "https://github.com/user/repo.git",
+            });
+            if (!url) return;
+            await gitService.addRemote(name.trim(), url.trim());
+            vscode.window.showInformationMessage(
+              `Added remote '${name.trim()}'`,
+            );
+          } else {
+            const remote = (picked as any).remote;
+            const action = await vscode.window.showQuickPick(
+              ["Change URL", "Rename", "Remove"],
+              { placeHolder: `Remote '${remote.name}'` },
+            );
+            if (!action) return;
+            if (action === "Remove") {
+              await gitService.removeRemote(remote.name);
+              vscode.window.showInformationMessage(
+                `Removed remote '${remote.name}'`,
+              );
+            } else if (action === "Rename") {
+              const newName = await vscode.window.showInputBox({
+                prompt: "New remote name",
+                value: remote.name,
+              });
+              if (newName && newName !== remote.name) {
+                await gitService.renameRemote(remote.name, newName.trim());
+                vscode.window.showInformationMessage(
+                  `Renamed remote to '${newName.trim()}'`,
+                );
+              }
+            } else if (action === "Change URL") {
+              const newUrl = await vscode.window.showInputBox({
+                prompt: "New URL",
+                value: remote.fetchUrl,
+              });
+              if (newUrl) {
+                await gitService.setRemoteUrl(remote.name, newUrl.trim());
+                vscode.window.showInformationMessage("Remote URL updated");
+              }
+            }
+          }
+          gitLogProvider.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(
+            `Configure remotes failed: ${e.message}`,
+          );
+        }
+      },
+    ),
+
+    // ── Merge dialog ──
+    vscode.commands.registerCommand("intellijGit.mergeBranch", async () => {
+      try {
+        const { branches } = await gitService.getBranches();
+        const current = await gitService.getCurrentBranch();
+        const otherBranches = branches
+          .filter((b) => b.name !== current)
+          .map((b) => ({
+            label: b.name,
+            description: b.remote ? "remote" : "local",
+          }));
+
+        const picked = await vscode.window.showQuickPick(otherBranches, {
+          placeHolder: "Select branch to merge into current",
+        });
+        if (!picked) return;
+
+        const strategy = await vscode.window.showQuickPick(
+          [
+            { label: "Merge (default)", value: "default" as const },
+            { label: "No Fast-Forward (--no-ff)", value: "no-ff" as const },
+            { label: "Squash Merge", value: "squash" as const },
+            { label: "Fast-Forward Only", value: "ff-only" as const },
+          ],
+          { placeHolder: "Merge strategy" },
+        );
+        if (!strategy) return;
+
+        await vscode.window.withProgress(
+          {
+            location: vscode.ProgressLocation.Notification,
+            title: `Merging '${picked.label}'...`,
+          },
+          async () => {
+            await gitService.mergeBranchWithStrategy(
+              picked.label,
+              strategy.value,
+            );
+          },
+        );
+        vscode.window.showInformationMessage(
+          `Merged '${picked.label}' (${strategy.label})`,
+        );
+        gitLogProvider.refresh();
+        commitPanelProvider.refresh();
+      } catch (e: any) {
+        if (e.message?.toLowerCase().includes("conflict")) {
+          vscode.window.showWarningMessage(
+            "Merge conflicts detected. Please resolve them.",
+          );
+        } else {
+          vscode.window.showErrorMessage(`Merge failed: ${e.message}`);
+        }
+        gitLogProvider.refresh();
+        commitPanelProvider.refresh();
+      }
+    }),
+
+    // ── Create Tag ──
+    vscode.commands.registerCommand("intellijGit.createTag", async () => {
+      const name = await vscode.window.showInputBox({
+        title: "Create Tag",
+        prompt: "Enter tag name",
+        placeHolder: "v1.0.0",
+        validateInput: (v) =>
+          v.trim() ? undefined : "Tag name cannot be empty",
+      });
+      if (!name) return;
+      const tagType = await vscode.window.showQuickPick(
+        ["Lightweight Tag", "Annotated Tag"],
+        { placeHolder: "Tag type" },
+      );
+      if (!tagType) return;
+
+      try {
+        if (tagType === "Annotated Tag") {
+          const msg = await vscode.window.showInputBox({
+            title: "Tag Message",
+            prompt: "Enter tag message",
+          });
+          if (msg === undefined) return;
+          await gitService.createAnnotatedTag(name.trim(), "HEAD", msg);
+        } else {
+          await gitService.createTag(name.trim(), "HEAD");
+        }
+        vscode.window.showInformationMessage(`Created tag '${name.trim()}'`);
+        gitLogProvider.refresh();
+      } catch (e: any) {
+        vscode.window.showErrorMessage(`Create tag failed: ${e.message}`);
+      }
+    }),
+
+    // ── Reset HEAD ──
+    vscode.commands.registerCommand("intellijGit.resetHead", async () => {
+      const mode = await vscode.window.showQuickPick(
+        [
+          {
+            label: "Soft",
+            description: "Keep all changes staged",
+            value: "soft" as const,
+          },
+          {
+            label: "Mixed (default)",
+            description: "Keep changes but unstage them",
+            value: "mixed" as const,
+          },
+          {
+            label: "Hard",
+            description: "Discard all changes",
+            value: "hard" as const,
+          },
+          {
+            label: "Keep",
+            description: "Reset but keep local changes",
+            value: "keep" as const,
+          },
+        ],
+        { placeHolder: "Select reset mode" },
+      );
+      if (!mode) return;
+
+      const ref = await vscode.window.showInputBox({
+        title: "Reset HEAD",
+        prompt: "Target commit (hash, branch, or HEAD~N)",
+        value: "HEAD~1",
+        placeHolder: "HEAD~1",
+      });
+      if (!ref) return;
+
+      if (mode.value === "hard") {
+        const confirm = await vscode.window.showWarningMessage(
+          `Hard reset to ${ref}? All uncommitted changes will be LOST!`,
+          { modal: true },
+          "Reset",
+        );
+        if (confirm !== "Reset") return;
+      }
+
+      try {
+        if (mode.value === "keep") {
+          await gitService.resetToCommitKeep(ref.trim());
+        } else {
+          await gitService.resetToCommit(ref.trim(), mode.value);
+        }
+        vscode.window.showInformationMessage(`Reset to ${ref} (${mode.label})`);
+        gitLogProvider.refresh();
+        commitPanelProvider.refresh();
+      } catch (e: any) {
+        vscode.window.showErrorMessage(`Reset failed: ${e.message}`);
+      }
+    }),
+
+    // ── Bisect ──
+    vscode.commands.registerCommand("intellijGit.bisectStart", async () => {
+      const bad = await vscode.window.showInputBox({
+        title: "Bisect Start",
+        prompt: "Bad commit (leave empty for HEAD)",
+        placeHolder: "HEAD",
+      });
+      if (bad === undefined) return;
+      const good = await vscode.window.showInputBox({
+        title: "Bisect Start",
+        prompt: "Good commit",
+        placeHolder: "Enter known good commit hash",
+      });
+      if (good === undefined) return;
+
+      try {
+        const output = await gitService.bisectStart(
+          bad.trim() || undefined,
+          good.trim() || undefined,
+        );
+        vscode.window.showInformationMessage(
+          `Bisect started: ${output.trim().substring(0, 100)}`,
+        );
+        gitLogProvider.refresh();
+      } catch (e: any) {
+        vscode.window.showErrorMessage(`Bisect start failed: ${e.message}`);
+      }
+    }),
+
+    vscode.commands.registerCommand("intellijGit.bisectGood", async () => {
+      try {
+        const output = await gitService.bisectGood();
+        vscode.window.showInformationMessage(output.trim().substring(0, 200));
+        gitLogProvider.refresh();
+      } catch (e: any) {
+        vscode.window.showErrorMessage(`Bisect good failed: ${e.message}`);
+      }
+    }),
+
+    vscode.commands.registerCommand("intellijGit.bisectBad", async () => {
+      try {
+        const output = await gitService.bisectBad();
+        vscode.window.showInformationMessage(output.trim().substring(0, 200));
+        gitLogProvider.refresh();
+      } catch (e: any) {
+        vscode.window.showErrorMessage(`Bisect bad failed: ${e.message}`);
+      }
+    }),
+
+    vscode.commands.registerCommand("intellijGit.bisectReset", async () => {
+      try {
+        await gitService.bisectReset();
+        vscode.window.showInformationMessage("Bisect session ended");
+        gitLogProvider.refresh();
+      } catch (e: any) {
+        vscode.window.showErrorMessage(`Bisect reset failed: ${e.message}`);
+      }
+    }),
+
+    // ── Submodule ──
+    vscode.commands.registerCommand("intellijGit.submoduleUpdate", async () => {
+      try {
+        await vscode.window.withProgress(
+          {
+            location: vscode.ProgressLocation.Notification,
+            title: "Updating submodules...",
+          },
+          async () => {
+            await gitService.submoduleUpdate(true);
+          },
+        );
+        vscode.window.showInformationMessage("Submodules updated");
+      } catch (e: any) {
+        vscode.window.showErrorMessage(`Submodule update failed: ${e.message}`);
+      }
+    }),
+
+    // ── Worktree ──
+    vscode.commands.registerCommand("intellijGit.worktreeAdd", async () => {
+      const { branches } = await gitService.getBranches();
+      const picked = await vscode.window.showQuickPick(
+        branches
+          .filter((b) => !b.current && !b.remote)
+          .map((b) => ({ label: b.name })),
+        { placeHolder: "Select branch for worktree" },
+      );
+      if (!picked) return;
+
+      const destUri = await vscode.window.showOpenDialog({
+        canSelectFiles: false,
+        canSelectFolders: true,
+        canSelectMany: false,
+        openLabel: "Select Worktree Location",
+      });
+      if (!destUri || destUri.length === 0) return;
+
+      const wtPath = path.join(destUri[0].fsPath, picked.label);
+      try {
+        await gitService.worktreeAdd(wtPath, picked.label);
+        vscode.window.showInformationMessage(`Added worktree at ${wtPath}`);
+      } catch (e: any) {
+        vscode.window.showErrorMessage(`Add worktree failed: ${e.message}`);
+      }
+    }),
+
+    // ── Apply Patch ──
+    vscode.commands.registerCommand("intellijGit.applyPatch", async () => {
+      const fileUri = await vscode.window.showOpenDialog({
+        canSelectFiles: true,
+        canSelectFolders: false,
+        canSelectMany: false,
+        openLabel: "Select Patch File",
+        filters: { Patches: ["patch", "diff"] },
+      });
+      if (!fileUri || fileUri.length === 0) return;
+
+      try {
+        await gitService.applyPatchFromFile(fileUri[0].fsPath);
+        vscode.window.showInformationMessage("Patch applied successfully");
+        gitLogProvider.refresh();
+        commitPanelProvider.refresh();
+      } catch (e: any) {
+        vscode.window.showErrorMessage(`Apply patch failed: ${e.message}`);
+      }
+    }),
 
     // ── Stash commands ──
     vscode.commands.registerCommand("intellijGit.stashChanges", async () => {

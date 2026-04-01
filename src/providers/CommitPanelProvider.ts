@@ -141,6 +141,28 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         }
         break;
 
+      case "commit-signed":
+        try {
+          if (!msg.message.trim()) {
+            vscode.window.showErrorMessage("Commit message cannot be empty");
+            return;
+          }
+          const hash = await this._gitService.commitSigned(
+            msg.message,
+            msg.amend,
+            msg.noVerify,
+          );
+          this._postMessage({ type: "commit-success", hash });
+          await this._refreshState();
+          vscode.window.showInformationMessage(
+            `Committed (GPG signed): ${hash}`,
+          );
+        } catch (e: any) {
+          this._postMessage({ type: "commit-error", error: e.message });
+          vscode.window.showErrorMessage(`Signed commit failed: ${e.message}`);
+        }
+        break;
+
       case "commit-and-push":
         try {
           if (!msg.message.trim()) {

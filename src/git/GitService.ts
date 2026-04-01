@@ -439,6 +439,38 @@ export class GitService {
     await this.git(["merge", branchName]);
   }
 
+  async mergeBranchWithStrategy(
+    branchName: string,
+    strategy: "default" | "no-ff" | "squash" | "ff-only",
+    message?: string,
+  ): Promise<void> {
+    const args = ["merge"];
+    switch (strategy) {
+      case "no-ff":
+        args.push("--no-ff");
+        break;
+      case "squash":
+        args.push("--squash");
+        break;
+      case "ff-only":
+        args.push("--ff-only");
+        break;
+    }
+    if (message) {
+      args.push("-m", message);
+    }
+    args.push(branchName);
+    await this.git(args);
+    // After squash merge, commit is needed separately
+    if (strategy === "squash") {
+      await this.git([
+        "commit",
+        "-m",
+        message || `Squash merge branch '${branchName}'`,
+      ]);
+    }
+  }
+
   async rebaseOnto(branchName: string): Promise<void> {
     await this.git(["rebase", branchName]);
   }
@@ -732,6 +764,25 @@ export class GitService {
     if (strategy === "rebase") {
       args.push("--rebase");
     }
+    return this.git(args);
+  }
+
+  async pullWithOptions(
+    remote?: string,
+    branch?: string,
+    strategy?: "merge" | "rebase" | "ff-only",
+  ): Promise<string> {
+    const args = ["pull"];
+    switch (strategy) {
+      case "rebase":
+        args.push("--rebase");
+        break;
+      case "ff-only":
+        args.push("--ff-only");
+        break;
+    }
+    if (remote) args.push(remote);
+    if (branch) args.push(branch);
     return this.git(args);
   }
 
@@ -1550,6 +1601,20 @@ export class GitService {
     let hunkHeaderIdx = -1;
     let currentNewLine = 0;
     let currentOldLine = 0;
+    let hunkOldStart = 0;
+    let hunkNewStart = 0;
+
+    // Track per-hunk line counts for header rewriting
+    let hunkOldCount = 0;
+    let hunkNewCount = 0;
+
+    const finalizeHunk = () => {
+      if (hunkHeaderIdx >= 0) {
+        // Rewrite the hunk header with correct counts
+        result[hunkHeaderIdx] =
+          `@@ -${hunkOldStart},${hunkOldCount} +${hunkNewStart},${hunkNewCount} @@`;
+      }
+    };
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
@@ -1560,17 +1625,24 @@ export class GitService {
         line.startsWith("--- ") ||
         line.startsWith("+++ ")
       ) {
+        if (inHunk) finalizeHunk();
+        inHunk = false;
         result.push(line);
         continue;
       }
 
       const hunkMatch = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
       if (hunkMatch) {
+        if (inHunk) finalizeHunk();
         inHunk = true;
         hunkHeaderIdx = result.length;
         result.push(line); // placeholder, will be rewritten
         currentOldLine = parseInt(hunkMatch[1], 10);
         currentNewLine = parseInt(hunkMatch[2], 10);
+        hunkOldStart = currentOldLine;
+        hunkNewStart = currentNewLine;
+        hunkOldCount = 0;
+        hunkNewCount = 0;
         continue;
       }
 
@@ -1579,28 +1651,36 @@ export class GitService {
       if (line.startsWith("+")) {
         if (lineSet.has(currentNewLine)) {
           result.push(line);
+          hunkNewCount++;
         } else {
           // Convert to context line
           result.push(" " + line.substring(1));
+          hunkOldCount++;
+          hunkNewCount++;
         }
         currentNewLine++;
       } else if (line.startsWith("-")) {
         if (lineSet.has(currentOldLine)) {
           result.push(line);
+          hunkOldCount++;
         } else {
           // Convert to context line
           result.push(" " + line.substring(1));
+          hunkOldCount++;
+          hunkNewCount++;
         }
         currentOldLine++;
       } else {
         result.push(line);
         currentOldLine++;
         currentNewLine++;
+        hunkOldCount++;
+        hunkNewCount++;
       }
     }
 
-    // Rewrite hunk headers with correct line counts
-    // For simplicity, just return the modified diff - git apply is lenient
+    if (inHunk) finalizeHunk();
+
     const patchText = result.join("\n");
     return patchText || null;
   }
@@ -1704,6 +1784,148 @@ export class GitService {
           staged: false,
         };
       });
+  }
+
+  // ── GPG Signed Commit ──
+
+  async commitSigned(
+    message: string,
+    amend: boolean = false,
+    noVerify: boolean = false,
+  ): Promise<string> {
+    const args = ["commit", "-S", "-m", message];
+    if (amend) args.push("--amend");
+    if (noVerify) args.push("--no-verify");
+    const output = await this.git(args);
+    const match = output.match(/\[.+?\s+([a-f0-9]+)\]/);
+    return match ? match[1] : "";
+  }
+
+  async getGpgSigningKey(): Promise<string> {
+    try {
+      return (await this.git(["config", "--get", "user.signingkey"])).trim();
+    } catch {
+      return "";
+    }
+  }
+
+  async setGpgSigningKey(key: string): Promise<void> {
+    await this.git(["config", "user.signingkey", key]);
+  }
+
+  async getGpgSignCommits(): Promise<boolean> {
+    try {
+      const val = (
+        await this.git(["config", "--get", "commit.gpgsign"])
+      ).trim();
+      return val === "true";
+    } catch {
+      return false;
+    }
+  }
+
+  async setGpgSignCommits(enabled: boolean): Promise<void> {
+    await this.git(["config", "commit.gpgsign", enabled ? "true" : "false"]);
+  }
+
+  // ── Clone ──
+
+  async cloneRepo(
+    url: string,
+    directory: string,
+    shallow?: boolean,
+    branch?: string,
+  ): Promise<void> {
+    const args = ["clone"];
+    if (shallow) args.push("--depth", "1");
+    if (branch) args.push("--branch", branch);
+    args.push(url, directory);
+    await this.git(args, path.dirname(directory));
+  }
+
+  // ── Bisect ──
+
+  async bisectStart(bad?: string, good?: string): Promise<string> {
+    const args = ["bisect", "start"];
+    if (bad) args.push(bad);
+    if (good) args.push(good);
+    return this.git(args);
+  }
+
+  async bisectBad(ref?: string): Promise<string> {
+    const args = ["bisect", "bad"];
+    if (ref) args.push(ref);
+    return this.git(args);
+  }
+
+  async bisectGood(ref?: string): Promise<string> {
+    const args = ["bisect", "good"];
+    if (ref) args.push(ref);
+    return this.git(args);
+  }
+
+  async bisectReset(): Promise<string> {
+    return this.git(["bisect", "reset"]);
+  }
+
+  async bisectLog(): Promise<string> {
+    return this.git(["bisect", "log"]);
+  }
+
+  // ── Submodule ──
+
+  async submoduleList(): Promise<
+    { path: string; hash: string; name: string }[]
+  > {
+    try {
+      const output = await this.git(["submodule", "status"]);
+      return output
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => {
+          const match = line.match(/^[\s+-]?([a-f0-9]+)\s+(\S+)/);
+          if (!match) return null;
+          return { hash: match[1], path: match[2], name: match[2] };
+        })
+        .filter(Boolean) as { path: string; hash: string; name: string }[];
+    } catch {
+      return [];
+    }
+  }
+
+  async submoduleAdd(url: string, subPath?: string): Promise<void> {
+    const args = ["submodule", "add", url];
+    if (subPath) args.push(subPath);
+    await this.git(args);
+  }
+
+  async submoduleUpdate(init?: boolean): Promise<void> {
+    const args = ["submodule", "update"];
+    if (init) args.push("--init", "--recursive");
+    await this.git(args);
+  }
+
+  async submoduleSync(): Promise<void> {
+    await this.git(["submodule", "sync", "--recursive"]);
+  }
+
+  async submoduleDeinit(subPath: string): Promise<void> {
+    await this.git(["submodule", "deinit", "-f", subPath]);
+  }
+
+  // ── Apply Patch from file ──
+
+  async applyPatchFromFile(filePath: string, check?: boolean): Promise<string> {
+    const args = ["apply"];
+    if (check) args.push("--check");
+    args.push(filePath);
+    return this.git(args);
+  }
+
+  // ── Reset with keep mode ──
+
+  async resetToCommitKeep(hash: string): Promise<void> {
+    await this.git(["reset", "--keep", hash]);
   }
 
   private _quoteShellArg(arg: string): string {
