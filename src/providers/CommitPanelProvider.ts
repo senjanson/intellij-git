@@ -57,8 +57,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
 
       case "fetch-commit-message-template": {
         try {
-          const template =
-            await this._gitService.getCommitMessageTemplate();
+          const template = await this._gitService.getCommitMessageTemplate();
           this._postMessage({ type: "commit-message-template", template });
         } catch {
           this._postMessage({ type: "commit-message-template", template: "" });

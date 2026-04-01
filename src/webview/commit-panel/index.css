@@ -31,7 +31,8 @@ body {
 }
 
 .file-section {
-  border-bottom: 1px solid var(--vscode-panel-border, var(--vscode-sideBar-border));
+  border-bottom: 1px solid
+    var(--vscode-panel-border, var(--vscode-sideBar-border));
 }
 
 .section-header {
@@ -43,7 +44,10 @@ body {
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.5px;
-  color: var(--vscode-sideBarSectionHeader-foreground, var(--vscode-foreground));
+  color: var(
+    --vscode-sideBarSectionHeader-foreground,
+    var(--vscode-foreground)
+  );
   background: var(--vscode-sideBarSectionHeader-background, transparent);
 }
 
@@ -107,12 +111,24 @@ body {
 }
 
 /* Status colors */
-.status-added .file-status-icon { color: #7fb069; }
-.status-modified .file-status-icon { color: #61afef; }
-.status-deleted .file-status-icon { color: #e06c75; }
-.status-renamed .file-status-icon { color: #e5c07b; }
-.status-untracked .file-status-icon { color: #7fb069; }
-.status-conflicted .file-status-icon { color: #e06c75; }
+.status-added .file-status-icon {
+  color: #7fb069;
+}
+.status-modified .file-status-icon {
+  color: #61afef;
+}
+.status-deleted .file-status-icon {
+  color: #e06c75;
+}
+.status-renamed .file-status-icon {
+  color: #e5c07b;
+}
+.status-untracked .file-status-icon {
+  color: #7fb069;
+}
+.status-conflicted .file-status-icon {
+  color: #e06c75;
+}
 
 .file-path {
   flex: 1;
@@ -336,14 +352,20 @@ body {
 }
 
 .context-menu-item:hover {
-  background: var(--vscode-menu-selectionBackground, var(--vscode-list-hoverBackground));
+  background: var(
+    --vscode-menu-selectionBackground,
+    var(--vscode-list-hoverBackground)
+  );
   color: var(--vscode-menu-selectionForeground, var(--vscode-foreground));
 }
 
 .context-menu-separator {
   height: 1px;
   margin: 4px 0;
-  background: var(--vscode-menu-separatorBackground, var(--vscode-panel-border));
+  background: var(
+    --vscode-menu-separatorBackground,
+    var(--vscode-panel-border)
+  );
 }
 
 /* ── Scrollbar ── */

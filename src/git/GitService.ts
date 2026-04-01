@@ -212,7 +212,10 @@ export class GitService {
     return this.git(["show", `${hash}:${filePath}`]);
   }
 
-  async getCompareFiles(branch1: string, branch2: string): Promise<FileChange[]> {
+  async getCompareFiles(
+    branch1: string,
+    branch2: string,
+  ): Promise<FileChange[]> {
     const output = await this.git([
       "diff",
       "--name-status",
@@ -743,10 +746,7 @@ export class GitService {
       ).trim();
       if (templatePath) {
         const resolved = templatePath.startsWith("~")
-          ? path.join(
-              process.env.HOME || "",
-              templatePath.substring(1),
-            )
+          ? path.join(process.env.HOME || "", templatePath.substring(1))
           : path.isAbsolute(templatePath)
             ? templatePath
             : path.join(this._workspaceRoot, templatePath);

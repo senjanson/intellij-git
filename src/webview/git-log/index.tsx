@@ -205,7 +205,8 @@ function renderCommitList(): void {
   }
 
   // Virtual scroll container
-  const totalHeight = state.commits.length * ROW_HEIGHT + (state.hasMore ? 36 : 0);
+  const totalHeight =
+    state.commits.length * ROW_HEIGHT + (state.hasMore ? 36 : 0);
   container.innerHTML = `
     <div class="commit-list-header">
       <div class="col-graph">Graph</div>
@@ -337,7 +338,9 @@ function renderRefTags(refs: import("../shared/types").RefTag[]): string {
   // HEAD first
   for (const ref of otherRefs) {
     if (ref.type === "head") {
-      tags.push(`<span class="ref-tag ref-head">${escapeHtml(ref.name)}</span>`);
+      tags.push(
+        `<span class="ref-tag ref-head">${escapeHtml(ref.name)}</span>`,
+      );
     }
   }
 

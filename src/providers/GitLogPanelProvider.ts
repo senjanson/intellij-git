@@ -344,9 +344,8 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
           this._postMessage({ type: "select-commit", hash: targetHash });
           try {
             const files = await this._gitService.getCommitFiles(targetHash);
-            const { commits } = await this._gitService.getCommitDetail(
-              targetHash,
-            );
+            const { commits } =
+              await this._gitService.getCommitDetail(targetHash);
             if (commits.length > 0) {
               this._postMessage({
                 type: "commit-detail-loaded",
@@ -355,9 +354,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
               });
             }
           } catch (e: any) {
-            vscode.window.showErrorMessage(
-              `Commit not found: ${targetHash}`,
-            );
+            vscode.window.showErrorMessage(`Commit not found: ${targetHash}`);
           }
         }
         break;
@@ -365,8 +362,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
 
       case "fetch-commit-message-template": {
         try {
-          const template =
-            await this._gitService.getCommitMessageTemplate();
+          const template = await this._gitService.getCommitMessageTemplate();
           this._postMessage({ type: "commit-message-template", template });
         } catch {
           this._postMessage({ type: "commit-message-template", template: "" });

@@ -6,7 +6,10 @@
 }
 
 body {
-  font-family: var(--vscode-editor-font-family, 'Menlo, Monaco, Courier New, monospace');
+  font-family: var(
+    --vscode-editor-font-family,
+    "Menlo, Monaco, Courier New, monospace"
+  );
   font-size: var(--vscode-editor-font-size, 13px);
   color: var(--vscode-foreground);
   background: var(--vscode-panel-background, var(--vscode-editor-background));
@@ -35,13 +38,15 @@ body {
   max-width: 400px;
   display: flex;
   flex-direction: column;
-  border-right: 1px solid var(--vscode-panel-border, var(--vscode-editorGroup-border));
+  border-right: 1px solid
+    var(--vscode-panel-border, var(--vscode-editorGroup-border));
   overflow: hidden;
 }
 
 .panel-header {
   padding: 6px;
-  border-bottom: 1px solid var(--vscode-panel-border, var(--vscode-editorGroup-border));
+  border-bottom: 1px solid
+    var(--vscode-panel-border, var(--vscode-editorGroup-border));
 }
 
 .search-input {
@@ -137,10 +142,18 @@ body {
   flex-shrink: 0;
 }
 
-.head-icon { color: #e5c07b; }
-.branch-icon { color: #7fb069; }
-.remote-icon { font-size: 10px; }
-.tag-icon { color: #e5c07b; }
+.head-icon {
+  color: #e5c07b;
+}
+.branch-icon {
+  color: #7fb069;
+}
+.remote-icon {
+  font-size: 10px;
+}
+.tag-icon {
+  color: #e5c07b;
+}
 
 .ahead-badge {
   font-size: 10px;
@@ -191,7 +204,8 @@ body {
   align-items: center;
   gap: 8px;
   padding: 4px 8px;
-  border-bottom: 1px solid var(--vscode-panel-border, var(--vscode-editorGroup-border));
+  border-bottom: 1px solid
+    var(--vscode-panel-border, var(--vscode-editorGroup-border));
   flex-wrap: wrap;
 }
 
@@ -272,14 +286,23 @@ body {
   font-weight: 600;
   color: var(--vscode-foreground);
   opacity: 0.7;
-  border-bottom: 1px solid var(--vscode-panel-border, var(--vscode-editorGroup-border));
+  border-bottom: 1px solid
+    var(--vscode-panel-border, var(--vscode-editorGroup-border));
   padding: 0 8px;
 }
 
-.commit-list-header .col-graph { min-width: 80px; }
-.commit-list-header .col-message { flex: 1; }
-.commit-list-header .col-author { width: 120px; }
-.commit-list-header .col-date { width: 140px; }
+.commit-list-header .col-graph {
+  min-width: 80px;
+}
+.commit-list-header .col-message {
+  flex: 1;
+}
+.commit-list-header .col-author {
+  width: 120px;
+}
+.commit-list-header .col-date {
+  width: 140px;
+}
 
 /* ── Commit List ── */
 .commit-list {
@@ -297,7 +320,8 @@ body {
   height: 28px;
   padding: 0 8px;
   cursor: pointer;
-  border-bottom: 1px solid var(--vscode-list-deemphasizedForeground, rgba(128, 128, 128, 0.1));
+  border-bottom: 1px solid
+    var(--vscode-list-deemphasizedForeground, rgba(128, 128, 128, 0.1));
 }
 
 .commit-row:hover {
@@ -448,7 +472,8 @@ body {
   max-width: 600px;
   display: flex;
   flex-direction: column;
-  border-left: 1px solid var(--vscode-panel-border, var(--vscode-editorGroup-border));
+  border-left: 1px solid
+    var(--vscode-panel-border, var(--vscode-editorGroup-border));
   overflow: hidden;
 }
 
@@ -471,7 +496,8 @@ body {
 /* ── Detail Meta ── */
 .detail-meta {
   padding: 12px;
-  border-bottom: 1px solid var(--vscode-panel-border, var(--vscode-editorGroup-border));
+  border-bottom: 1px solid
+    var(--vscode-panel-border, var(--vscode-editorGroup-border));
 }
 
 .detail-subject {
@@ -562,7 +588,8 @@ body {
   padding: 8px 12px;
   font-size: 12px;
   font-weight: 600;
-  border-bottom: 1px solid var(--vscode-panel-border, var(--vscode-editorGroup-border));
+  border-bottom: 1px solid
+    var(--vscode-panel-border, var(--vscode-editorGroup-border));
 }
 
 .files-toolbar {
@@ -627,12 +654,26 @@ body {
 }
 
 /* File status colors */
-.file-status-added .file-name { color: #7fb069; }
-.file-status-modified .file-name { color: var(--vscode-foreground); }
-.file-status-deleted .file-name { color: #e06c75; text-decoration: line-through; }
-.file-status-renamed .file-name { color: #e5c07b; }
-.file-status-untracked .file-name { color: #7fb069; }
-.file-status-conflicted .file-name { color: #e06c75; font-weight: bold; }
+.file-status-added .file-name {
+  color: #7fb069;
+}
+.file-status-modified .file-name {
+  color: var(--vscode-foreground);
+}
+.file-status-deleted .file-name {
+  color: #e06c75;
+  text-decoration: line-through;
+}
+.file-status-renamed .file-name {
+  color: #e5c07b;
+}
+.file-status-untracked .file-name {
+  color: #7fb069;
+}
+.file-status-conflicted .file-name {
+  color: #e06c75;
+  font-weight: bold;
+}
 
 .file-dir-hint {
   color: var(--vscode-foreground);
@@ -661,14 +702,20 @@ body {
 }
 
 .context-menu-item:hover {
-  background: var(--vscode-menu-selectionBackground, var(--vscode-list-hoverBackground));
+  background: var(
+    --vscode-menu-selectionBackground,
+    var(--vscode-list-hoverBackground)
+  );
   color: var(--vscode-menu-selectionForeground, var(--vscode-foreground));
 }
 
 .context-menu-separator {
   height: 1px;
   margin: 4px 0;
-  background: var(--vscode-menu-separatorBackground, var(--vscode-panel-border));
+  background: var(
+    --vscode-menu-separatorBackground,
+    var(--vscode-panel-border)
+  );
 }
 
 /* ── Loading Bar ── */
@@ -684,9 +731,18 @@ body {
 }
 
 @keyframes loading {
-  0% { width: 0; margin-left: 0; }
-  50% { width: 60%; margin-left: 20%; }
-  100% { width: 0; margin-left: 100%; }
+  0% {
+    width: 0;
+    margin-left: 0;
+  }
+  50% {
+    width: 60%;
+    margin-left: 20%;
+  }
+  100% {
+    width: 0;
+    margin-left: 100%;
+  }
 }
 
 /* ── Error Toast ── */
@@ -705,8 +761,14 @@ body {
 }
 
 @keyframes fadeIn {
-  from { opacity: 0; transform: translateY(10px); }
-  to { opacity: 1; transform: translateY(0); }
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
 /* ── Scrollbar ── */
