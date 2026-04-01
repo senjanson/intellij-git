@@ -10,11 +10,14 @@ export class GitFileContentProvider implements vscode.TextDocumentContentProvide
   constructor(private readonly _gitService: GitService) {}
 
   async provideTextDocumentContent(uri: vscode.Uri): Promise<string> {
-    const filePath = uri.path;
+    const filePath = uri.path.replace(/^\/+/, "");
     const params = new URLSearchParams(uri.query);
     const ref = params.get('ref') || 'HEAD';
 
     try {
+      if (ref === "__empty__") {
+        return "";
+      }
       return await this._gitService.getFileAtRevision(ref, filePath);
     } catch {
       return '';

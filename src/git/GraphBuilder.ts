@@ -104,12 +104,12 @@ export class GraphBuilder {
             // Add merge line
             if (targetLane < columns.length) {
               columns[targetLane] = {
-                type: "merge-right",
+                type: targetLane < commitLane ? "fork-left" : "fork-right",
                 color: laneColors.get(parentHash)!,
               };
             } else {
               columns.push({
-                type: "merge-right",
+                type: targetLane < commitLane ? "fork-left" : "fork-right",
                 color: laneColors.get(parentHash)!,
               });
             }

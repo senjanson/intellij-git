@@ -34,6 +34,12 @@ let state = {
   operationState: { type: "none" } as OperationState,
   stashes: [] as StashEntry[],
   compareHash: null as string | null, // for compare-two-commits
+  pendingAction: null as
+    | null
+    | {
+        kind: "diff-first-file" | "diff-with-local-first-file";
+        hash: string;
+      },
 };
 
 // Module-level references for virtual scroll
@@ -44,6 +50,7 @@ const ROW_HEIGHT = 28;
 // ── Init ──
 document.addEventListener("DOMContentLoaded", () => {
   render();
+  setupFocusTracking();
   vscode.postMessage({ type: "webview-ready" });
   vscode.postMessage({ type: "fetch-authors" });
   vscode.postMessage({ type: "fetch-operation-state" });
@@ -54,8 +61,19 @@ window.addEventListener("message", (event) => {
   const msg = event.data;
   switch (msg.type) {
     case "git-log-loaded":
-      state.commits = msg.commits;
+      state.commits = msg.append
+        ? [...state.commits, ...msg.commits]
+        : msg.commits;
       state.hasMore = msg.hasMore;
+      if (state.selectedCommit) {
+        const updatedSelected = state.commits.find(
+          (commit) => commit.hash === state.selectedCommit?.hash,
+        );
+        if (updatedSelected) {
+          state.selectedCommit = updatedSelected;
+          state.selectedIndex = state.commits.indexOf(updatedSelected);
+        }
+      }
       render();
       break;
     case "branches-loaded":
@@ -68,6 +86,23 @@ window.addEventListener("message", (event) => {
       state.selectedCommit = msg.commit;
       state.selectedFiles = msg.files;
       renderCommitDetail();
+      if (
+        state.pendingAction &&
+        state.pendingAction.hash === msg.commit.hash &&
+        msg.files.length > 0
+      ) {
+        const filePath = msg.files[0].path;
+        if (state.pendingAction.kind === "diff-first-file") {
+          vscode.postMessage({ type: "open-diff", hash: msg.commit.hash, filePath });
+        } else {
+          vscode.postMessage({
+            type: "diff-with-local",
+            hash: msg.commit.hash,
+            filePath,
+          });
+        }
+        state.pendingAction = null;
+      }
       break;
     case "loading":
       state.loading = msg.loading;
@@ -184,7 +219,6 @@ function renderFilterToolbar(): string {
         <select class="filter-select" id="branch-filter">
           <option value="">All Branches</option>
           ${state.branches
-            .filter((b) => !b.remote)
             .map(
               (b) =>
                 `<option value="${escapeHtml(b.name)}" ${state.filter.branch === b.name ? "selected" : ""}>${escapeHtml(b.name)}</option>`,
@@ -325,10 +359,15 @@ function renderVisible(): void {
     });
     row.addEventListener("dblclick", () => {
       const hash = (row as HTMLElement).dataset.hash!;
-      const filePath =
-        state.selectedFiles.length > 0 ? state.selectedFiles[0].path : "";
-      if (filePath) {
-        vscode.postMessage({ type: "open-diff", hash, filePath });
+      if (state.selectedCommit?.hash === hash && state.selectedFiles.length > 0) {
+        vscode.postMessage({
+          type: "open-diff",
+          hash,
+          filePath: state.selectedFiles[0].path,
+        });
+      } else {
+        state.pendingAction = { kind: "diff-first-file", hash };
+        selectCommit(hash);
       }
     });
     row.addEventListener("contextmenu", (e) => {
@@ -980,14 +1019,18 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
     {
       label: "Compare with Local",
       action: () => {
-        if (state.selectedFiles.length > 0) {
+        if (state.selectedCommit?.hash === hash && state.selectedFiles.length > 0) {
           vscode.postMessage({
             type: "diff-with-local",
             hash,
             filePath: state.selectedFiles[0].path,
           });
         } else {
-          alert("Please select a file first");
+          state.pendingAction = {
+            kind: "diff-with-local-first-file",
+            hash,
+          };
+          selectCommit(hash);
         }
       },
     },
@@ -1398,6 +1441,7 @@ function setupFilterHandlers(): void {
   document.getElementById("btn-go-to-hash")?.addEventListener("click", () => {
     const hashInput = prompt("Enter commit hash:");
     if (hashInput && hashInput.trim()) {
+      state.pendingAction = null;
       vscode.postMessage({ type: "go-to-hash", hash: hashInput.trim() });
     }
   });
@@ -1477,11 +1521,12 @@ function selectCommit(hash: string): void {
   if (commit) {
     state.selectedCommit = commit;
     state.selectedIndex = state.commits.indexOf(commit);
-    vscode.postMessage({ type: "fetch-commit-detail", hash });
-    vscode.postMessage({ type: "fetch-branches-containing", hash });
-    // Re-render visible rows to update selection without rebuilding entire list
-    renderVisible();
+  } else {
+    state.selectedIndex = -1;
   }
+  vscode.postMessage({ type: "fetch-commit-detail", hash });
+  vscode.postMessage({ type: "fetch-branches-containing", hash });
+  renderVisible();
 }
 
 function formatDate(timestamp: number): string {
@@ -1810,7 +1855,9 @@ function showCompareResult(
       const filePath = (el as HTMLElement).dataset.path!;
       vscode.postMessage({
         type: "open-diff",
-        hash: hash1 + ".." + hash2,
+        leftRef: hash1,
+        rightRef: hash2,
+        title: `${filePath} (${hash1.substring(0, 8)} ↔ ${hash2.substring(0, 8)})`,
         filePath,
       });
     });
@@ -1960,4 +2007,13 @@ function showFileContextMenu(
     },
   ];
   showContextMenu(e.clientX, e.clientY, items);
+}
+
+function setupFocusTracking(): void {
+  const postFocus = (focused: boolean) => {
+    vscode.postMessage({ type: "webview-focus", focused });
+  };
+  window.addEventListener("focus", () => postFocus(true));
+  window.addEventListener("blur", () => postFocus(false));
+  document.addEventListener("pointerdown", () => postFocus(true));
 }

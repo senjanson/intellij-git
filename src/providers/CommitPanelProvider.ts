@@ -32,6 +32,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       localResourceRoots: [
         vscode.Uri.joinPath(this._extensionUri, "dist"),
         vscode.Uri.joinPath(this._extensionUri, "resources"),
+        vscode.Uri.joinPath(this._extensionUri, "node_modules"),
       ],
     };
 
@@ -44,7 +45,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
   }
 
   async refresh(): Promise<void> {
-    await this._loadStatus();
+    await this._refreshState(true, true);
   }
 
   private async _handleMessage(msg: WebviewToExtensionMessage): Promise<void> {
@@ -67,22 +68,22 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
 
       case "stage-file":
         await this._gitService.stageFile(msg.path);
-        await this._loadStatus();
+        await this._refreshState();
         break;
 
       case "unstage-file":
         await this._gitService.unstageFile(msg.path);
-        await this._loadStatus();
+        await this._refreshState();
         break;
 
       case "stage-all":
         await this._gitService.stageAll();
-        await this._loadStatus();
+        await this._refreshState();
         break;
 
       case "unstage-all":
         await this._gitService.unstageAll();
-        await this._loadStatus();
+        await this._refreshState();
         break;
 
       case "revert-file": {
@@ -93,7 +94,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         );
         if (confirm === "Revert") {
           await this._gitService.revertFile(msg.path);
-          await this._loadStatus();
+          await this._refreshState();
         }
         break;
       }
@@ -106,7 +107,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
           }
           const hash = await this._gitService.commit(msg.message, msg.amend);
           this._postMessage({ type: "commit-success", hash });
-          await this._loadStatus();
+          await this._refreshState();
           vscode.window.showInformationMessage(`Committed: ${hash}`);
         } catch (e: any) {
           this._postMessage({ type: "commit-error", error: e.message });
@@ -126,7 +127,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
             true,
           );
           this._postMessage({ type: "commit-success", hash });
-          await this._loadStatus();
+          await this._refreshState();
           vscode.window.showInformationMessage(
             `Committed (no-verify): ${hash}`,
           );
@@ -145,7 +146,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
           const hash = await this._gitService.commit(msg.message, msg.amend);
           await this._gitService.push();
           this._postMessage({ type: "commit-success", hash });
-          await this._loadStatus();
+          await this._refreshState();
           vscode.window.showInformationMessage(`Committed and pushed: ${hash}`);
         } catch (e: any) {
           this._postMessage({ type: "commit-error", error: e.message });
@@ -166,7 +167,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
           );
           await this._gitService.push();
           this._postMessage({ type: "commit-success", hash });
-          await this._loadStatus();
+          await this._refreshState();
           vscode.window.showInformationMessage(
             `Committed and pushed (no-verify): ${hash}`,
           );
@@ -202,11 +203,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       case "shelve-files":
         try {
           await this._shelfManager.shelveFiles(msg.filePaths, msg.name);
-          await this._loadStatus();
-          this._postMessage({
-            type: "shelves-loaded",
-            shelves: this._shelfManager.getEntries(),
-          });
+          await this._refreshState(true);
           vscode.window.showInformationMessage(
             `Shelved ${msg.filePaths.length} file(s)`,
           );
@@ -218,11 +215,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       case "unshelve":
         try {
           await this._shelfManager.unshelve(msg.id, true);
-          await this._loadStatus();
-          this._postMessage({
-            type: "shelves-loaded",
-            shelves: this._shelfManager.getEntries(),
-          });
+          await this._refreshState(true);
           vscode.window.showInformationMessage("Unshelved successfully");
         } catch (e: any) {
           vscode.window.showErrorMessage(`Unshelve failed: ${e.message}`);
@@ -232,7 +225,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       case "apply-shelf":
         try {
           await this._shelfManager.unshelve(msg.id, false);
-          await this._loadStatus();
+          await this._refreshState(true);
           vscode.window.showInformationMessage("Shelf applied (kept)");
         } catch (e: any) {
           vscode.window.showErrorMessage(`Apply shelf failed: ${e.message}`);
@@ -242,10 +235,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       case "delete-shelf":
         try {
           this._shelfManager.deleteEntry(msg.id);
-          this._postMessage({
-            type: "shelves-loaded",
-            shelves: this._shelfManager.getEntries(),
-          });
+          await this._refreshState(true);
         } catch (e: any) {
           vscode.window.showErrorMessage(`Delete shelf failed: ${e.message}`);
         }
@@ -254,10 +244,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       case "rename-shelf":
         try {
           this._shelfManager.renameEntry(msg.id, msg.name);
-          this._postMessage({
-            type: "shelves-loaded",
-            shelves: this._shelfManager.getEntries(),
-          });
+          await this._refreshState(true);
         } catch (e: any) {
           vscode.window.showErrorMessage(`Rename shelf failed: ${e.message}`);
         }
@@ -266,7 +253,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       case "ignore-file":
         try {
           await this._gitService.ignoreFile(msg.path);
-          await this._loadStatus();
+          await this._refreshState();
           vscode.window.showInformationMessage(
             `Added '${msg.path}' to .gitignore`,
           );
@@ -291,9 +278,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         try {
           await this._gitService.stashPush(msg.message, msg.filePaths);
           vscode.window.showInformationMessage("Changes stashed");
-          await this._loadStatus();
-          const entries = await this._gitService.stashList();
-          this._postMessage({ type: "stash-list-loaded", entries });
+          await this._refreshState(false, true);
         } catch (e: any) {
           vscode.window.showErrorMessage(`Stash failed: ${e.message}`);
         }
@@ -304,9 +289,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         try {
           await this._gitService.stashPop(msg.index);
           vscode.window.showInformationMessage("Stash popped");
-          await this._loadStatus();
-          const entries = await this._gitService.stashList();
-          this._postMessage({ type: "stash-list-loaded", entries });
+          await this._refreshState(false, true);
         } catch (e: any) {
           vscode.window.showErrorMessage(`Stash pop failed: ${e.message}`);
         }
@@ -317,7 +300,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         try {
           await this._gitService.stashApply(msg.index);
           vscode.window.showInformationMessage("Stash applied");
-          await this._loadStatus();
+          await this._refreshState(false, true);
         } catch (e: any) {
           vscode.window.showErrorMessage(`Stash apply failed: ${e.message}`);
         }
@@ -328,8 +311,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         try {
           await this._gitService.stashDrop(msg.index);
           vscode.window.showInformationMessage("Stash dropped");
-          const entries = await this._gitService.stashList();
-          this._postMessage({ type: "stash-list-loaded", entries });
+          await this._refreshState(false, true);
         } catch (e: any) {
           vscode.window.showErrorMessage(`Stash drop failed: ${e.message}`);
         }
@@ -346,7 +328,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
           try {
             await this._gitService.stashClear();
             vscode.window.showInformationMessage("All stashes cleared");
-            this._postMessage({ type: "stash-list-loaded", entries: [] });
+            await this._refreshState(false, true);
           } catch (e: any) {
             vscode.window.showErrorMessage(`Stash clear failed: ${e.message}`);
           }
@@ -357,8 +339,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       // ── Operation state ──
 
       case "fetch-operation-state": {
-        const opState = this._gitService.getOperationState();
-        this._postMessage({ type: "operation-state", state: opState });
+        await this._postOperationState();
         break;
       }
 
@@ -370,7 +351,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
           vscode.window.showInformationMessage(
             `Accepted theirs for '${msg.path}'`,
           );
-          await this._loadStatus();
+          await this._refreshState();
         } catch (e: any) {
           vscode.window.showErrorMessage(`Accept theirs failed: ${e.message}`);
         }
@@ -383,7 +364,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
           vscode.window.showInformationMessage(
             `Accepted yours for '${msg.path}'`,
           );
-          await this._loadStatus();
+          await this._refreshState();
         } catch (e: any) {
           vscode.window.showErrorMessage(`Accept yours failed: ${e.message}`);
         }
@@ -396,7 +377,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         try {
           await this._gitService.cherryPickContinue();
           vscode.window.showInformationMessage("Cherry-pick continued");
-          await this._loadStatus();
+          await this._refreshState();
         } catch (e: any) {
           vscode.window.showErrorMessage(
             `Cherry-pick continue failed: ${e.message}`,
@@ -409,7 +390,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         try {
           await this._gitService.cherryPickAbort();
           vscode.window.showInformationMessage("Cherry-pick aborted");
-          await this._loadStatus();
+          await this._refreshState();
         } catch (e: any) {
           vscode.window.showErrorMessage(
             `Cherry-pick abort failed: ${e.message}`,
@@ -422,7 +403,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         try {
           await this._gitService.rebaseContinue();
           vscode.window.showInformationMessage("Rebase continued");
-          await this._loadStatus();
+          await this._refreshState();
         } catch (e: any) {
           vscode.window.showErrorMessage(
             `Rebase continue failed: ${e.message}`,
@@ -435,7 +416,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         try {
           await this._gitService.rebaseAbort();
           vscode.window.showInformationMessage("Rebase aborted");
-          await this._loadStatus();
+          await this._refreshState();
         } catch (e: any) {
           vscode.window.showErrorMessage(`Rebase abort failed: ${e.message}`);
         }
@@ -446,7 +427,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         try {
           await this._gitService.rebaseSkip();
           vscode.window.showInformationMessage("Rebase step skipped");
-          await this._loadStatus();
+          await this._refreshState();
         } catch (e: any) {
           vscode.window.showErrorMessage(`Rebase skip failed: ${e.message}`);
         }
@@ -457,7 +438,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         try {
           await this._gitService.mergeAbort();
           vscode.window.showInformationMessage("Merge aborted");
-          await this._loadStatus();
+          await this._refreshState();
         } catch (e: any) {
           vscode.window.showErrorMessage(`Merge abort failed: ${e.message}`);
         }
@@ -468,7 +449,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         try {
           await this._gitService.revertAbort();
           vscode.window.showInformationMessage("Revert aborted");
-          await this._loadStatus();
+          await this._refreshState();
         } catch (e: any) {
           vscode.window.showErrorMessage(`Revert abort failed: ${e.message}`);
         }
@@ -511,6 +492,14 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         }
         break;
       }
+
+      case "webview-focus":
+        await vscode.commands.executeCommand(
+          "setContext",
+          "intellijGitFocus",
+          msg.focused,
+        );
+        break;
     }
   }
 
@@ -525,6 +514,29 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
 
   private _postMessage(msg: ExtensionToWebviewMessage): void {
     this._view?.webview.postMessage(msg);
+  }
+
+  private async _postOperationState(): Promise<void> {
+    const opState = this._gitService.getOperationState();
+    this._postMessage({ type: "operation-state", state: opState });
+  }
+
+  private async _refreshState(
+    includeShelves: boolean = false,
+    includeStashes: boolean = false,
+  ): Promise<void> {
+    await this._loadStatus();
+    await this._postOperationState();
+    if (includeShelves) {
+      this._postMessage({
+        type: "shelves-loaded",
+        shelves: this._shelfManager.getEntries(),
+      });
+    }
+    if (includeStashes) {
+      const entries = await this._gitService.stashList();
+      this._postMessage({ type: "stash-list-loaded", entries });
+    }
   }
 
   private _getHtml(webview: vscode.Webview): string {

@@ -52,6 +52,16 @@ export class BlameDecorationProvider {
           this._applyBlame(e);
         }
       }),
+      vscode.workspace.onDidChangeTextDocument((event) => {
+        if (!this._enabled || event.document.uri.scheme !== "file") {
+          return;
+        }
+        this._cachedBlames.delete(event.document.uri.fsPath);
+        const editor = vscode.window.activeTextEditor;
+        if (editor && editor.document === event.document) {
+          void this._applyBlame(editor);
+        }
+      }),
       vscode.workspace.onDidSaveTextDocument((doc) => {
         if (this._enabled) {
           this._cachedBlames.delete(doc.uri.fsPath);
@@ -95,8 +105,8 @@ export class BlameDecorationProvider {
       const timestamps = blames
         .filter((b) => !b.isUncommitted)
         .map((b) => b.authorTimestamp);
-      const minTime = Math.min(...timestamps);
-      const maxTime = Math.max(...timestamps);
+      const minTime = timestamps.length > 0 ? Math.min(...timestamps) : now;
+      const maxTime = timestamps.length > 0 ? Math.max(...timestamps) : now;
       const timeRange = maxTime - minTime || 1;
 
       const decorations: vscode.DecorationOptions[] = [];

@@ -107,8 +107,12 @@ export interface ShelfEntry {
   name: string;
   createdAt: number;
   files: FileChange[];
-  patches: Record<string, string>;
+  patches: Record<string, ShelfPatchEntry>;
 }
+
+export type ShelfPatchEntry =
+  | { kind: "patch"; content: string }
+  | { kind: "untracked"; content: string };
 
 // ── Log Filter ──
 
@@ -122,13 +126,19 @@ export interface LogFilter {
   dateTo?: string;
   paths?: string[];
   maxCount?: number;
+  skip?: number;
   sortOrder?: "topo" | "date";
 }
 
 // ── Webview Messages ──
 
 export type ExtensionToWebviewMessage =
-  | { type: "git-log-loaded"; commits: CommitInfo[]; hasMore: boolean }
+  | {
+      type: "git-log-loaded";
+      commits: CommitInfo[];
+      hasMore: boolean;
+      append?: boolean;
+    }
   | {
       type: "branches-loaded";
       branches: BranchInfo[];
@@ -187,7 +197,14 @@ export type WebviewToExtensionMessage =
   | { type: "checkout-branch"; name: string }
   | { type: "create-branch"; name: string; from: string }
   | { type: "delete-branch"; name: string; force: boolean }
-  | { type: "open-diff"; hash: string; filePath: string }
+  | {
+      type: "open-diff";
+      hash?: string;
+      filePath: string;
+      leftRef?: string;
+      rightRef?: string;
+      title?: string;
+    }
   | { type: "open-file-at-revision"; hash: string; filePath: string }
   | { type: "copy-to-clipboard"; text: string }
   | { type: "cherry-pick"; hash: string }
@@ -282,4 +299,5 @@ export type WebviewToExtensionMessage =
       startLine: number;
       endLine: number;
     }
-  | { type: "delete-remote-branch"; name: string; remote: string };
+  | { type: "delete-remote-branch"; name: string; remote: string }
+  | { type: "webview-focus"; focused: boolean };

@@ -1,6 +1,6 @@
 import * as path from "path";
 import * as fs from "fs";
-import { ShelfEntry, FileChange } from "../types";
+import { ShelfEntry, FileChange, ShelfPatchEntry } from "../types";
 import { GitService } from "./GitService";
 
 /**
@@ -26,13 +26,31 @@ export class ShelfManager {
 
   async shelveFiles(filePaths: string[], name: string): Promise<ShelfEntry> {
     const id = `shelf_${Date.now()}`;
-    const patches: Record<string, string> = {};
+    const patches: Record<string, ShelfPatchEntry> = {};
+    const status = await this._gitService.getStatus();
+    const statusByPath = new Map(
+      [...status.staged, ...status.unstaged].map((file) => [file.path, file]),
+    );
 
     for (const filePath of filePaths) {
       try {
-        const diff = await this._gitService.getWorkingDiff(filePath, false);
-        if (diff) {
-          patches[filePath] = diff;
+        const fileStatus = statusByPath.get(filePath);
+        if (fileStatus?.status === "untracked") {
+          const absPath = path.join(this._gitService.workspaceRoot, filePath);
+          if (fs.existsSync(absPath)) {
+            patches[filePath] = {
+              kind: "untracked",
+              content: fs.readFileSync(absPath, "utf-8"),
+            };
+          }
+        } else {
+          const diff = await this._gitService.getShelfPatch(filePath);
+          if (diff) {
+            patches[filePath] = {
+              kind: "patch",
+              content: diff,
+            };
+          }
         }
       } catch {
         // skip files that fail
@@ -60,9 +78,20 @@ export class ShelfManager {
     // Revert the shelved files in the working tree
     for (const filePath of filePaths) {
       try {
-        await this._gitService.revertFile(filePath);
+        const patchEntry = patches[filePath];
+        if (!patchEntry) {
+          continue;
+        }
+        if (patchEntry.kind === "untracked") {
+          const absPath = path.join(this._gitService.workspaceRoot, filePath);
+          if (fs.existsSync(absPath)) {
+            fs.unlinkSync(absPath);
+          }
+        } else {
+          await this._gitService.resetFileToHead(filePath);
+        }
       } catch {
-        // file might be untracked
+        // best-effort cleanup only
       }
     }
 
@@ -76,23 +105,32 @@ export class ShelfManager {
     }
 
     // Apply patches
+    const failures: string[] = [];
     for (const [filePath, patch] of Object.entries(entry.patches)) {
       try {
-        // Write patch to temp file and apply
-        const tmpPath = path.join(this._shelfDir, `tmp_${Date.now()}.patch`);
-        fs.writeFileSync(tmpPath, patch, "utf-8");
-        try {
-          await this._gitService.git(["apply", tmpPath]);
-        } finally {
-          fs.unlinkSync(tmpPath);
+        if (patch.kind === "untracked") {
+          const absPath = path.join(this._gitService.workspaceRoot, filePath);
+          fs.mkdirSync(path.dirname(absPath), { recursive: true });
+          fs.writeFileSync(absPath, patch.content, "utf-8");
+        } else {
+          const tmpPath = path.join(this._shelfDir, `tmp_${Date.now()}.patch`);
+          fs.writeFileSync(tmpPath, patch.content, "utf-8");
+          try {
+            await this._gitService.git(["apply", tmpPath]);
+          } finally {
+            fs.unlinkSync(tmpPath);
+          }
         }
       } catch (e) {
-        // If apply fails, try to continue with other files
-        console.error(`Failed to apply patch for ${filePath}:`, e);
+        failures.push(filePath);
       }
     }
 
-    if (deleteAfter) {
+    if (failures.length > 0) {
+      throw new Error(`Failed to apply shelved changes for: ${failures.join(", ")}`);
+    }
+
+    if (deleteAfter && failures.length === 0) {
       this.deleteEntry(id);
     }
   }

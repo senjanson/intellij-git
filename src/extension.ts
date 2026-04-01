@@ -6,9 +6,11 @@ import { GitLogPanelProvider } from "./providers/GitLogPanelProvider";
 import { CommitPanelProvider } from "./providers/CommitPanelProvider";
 import { BlameDecorationProvider } from "./providers/BlameDecorationProvider";
 import { GitFileContentProvider } from "./providers/GitFileContentProvider";
+import { ShelfManager } from "./git/ShelfManager";
 
 let gitService: GitService;
 let blameProvider: BlameDecorationProvider;
+let shelfManager: ShelfManager;
 
 export function activate(context: vscode.ExtensionContext): void {
   const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
@@ -18,6 +20,8 @@ export function activate(context: vscode.ExtensionContext): void {
 
   gitService = new GitService(workspaceRoot);
   blameProvider = new BlameDecorationProvider(gitService);
+  shelfManager = new ShelfManager(gitService, workspaceRoot);
+  void vscode.commands.executeCommand("setContext", "intellijGitFocus", false);
 
   // Register content provider for viewing files at revisions
   const contentProvider = new GitFileContentProvider(gitService);
@@ -125,7 +129,39 @@ export function activate(context: vscode.ExtensionContext): void {
       vscode.commands.executeCommand("intellijGit.commitPanel.focus");
     }),
     vscode.commands.registerCommand("intellijGit.commitAndPush", () => {
-      vscode.commands.executeCommand("intellijGit.commitPanel.focus");
+      void (async () => {
+        const initialValue = await gitService.getCommitMessageTemplate();
+        const message = await vscode.window.showInputBox({
+          title: "Commit and Push",
+          prompt: "Enter commit message",
+          value: initialValue,
+          ignoreFocusOut: true,
+          validateInput: (value) =>
+            value.trim() ? undefined : "Commit message cannot be empty",
+        });
+        if (!message) {
+          return;
+        }
+        try {
+          await vscode.window.withProgress(
+            {
+              location: vscode.ProgressLocation.Notification,
+              title: "Committing and pushing...",
+            },
+            async () => {
+              await gitService.commit(message);
+              await gitService.push();
+            },
+          );
+          vscode.window.showInformationMessage("Commit and push complete");
+          gitLogProvider.refresh();
+          commitPanelProvider.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(
+            `Commit & Push failed: ${e.message}`,
+          );
+        }
+      })();
     }),
     vscode.commands.registerCommand("intellijGit.toggleBlame", () => {
       blameProvider.toggle();
@@ -222,10 +258,80 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }),
     vscode.commands.registerCommand("intellijGit.shelveChanges", () => {
-      vscode.commands.executeCommand("intellijGit.commitPanel.focus");
+      void (async () => {
+        try {
+          const { staged, unstaged } = await gitService.getStatus();
+          const changes = [...staged, ...unstaged];
+          if (changes.length === 0) {
+            vscode.window.showInformationMessage("No changes to shelve");
+            return;
+          }
+          const selected = await vscode.window.showQuickPick(
+            changes.map((change) => ({
+              label: change.path,
+              description: change.staged ? "staged" : "unstaged",
+            })),
+            {
+              canPickMany: true,
+              title: "Shelve Changes",
+              placeHolder: "Select files to shelve",
+            },
+          );
+          if (!selected || selected.length === 0) {
+            return;
+          }
+          const name = await vscode.window.showInputBox({
+            title: "Shelf Name",
+            prompt: "Enter shelf name",
+            ignoreFocusOut: true,
+          });
+          if (name === undefined) {
+            return;
+          }
+          await shelfManager.shelveFiles(
+            selected.map((item) => item.label),
+            name,
+          );
+          vscode.window.showInformationMessage(
+            `Shelved ${selected.length} file(s)`,
+          );
+          gitLogProvider.refresh();
+          commitPanelProvider.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Shelve failed: ${e.message}`);
+        }
+      })();
     }),
     vscode.commands.registerCommand("intellijGit.unshelveChanges", () => {
-      vscode.commands.executeCommand("intellijGit.commitPanel.focus");
+      void (async () => {
+        try {
+          const entries = shelfManager.getEntries();
+          if (entries.length === 0) {
+            vscode.window.showInformationMessage("No shelf entries found");
+            return;
+          }
+          const picked = await vscode.window.showQuickPick(
+            entries.map((entry) => ({
+              label: entry.name,
+              description: new Date(entry.createdAt).toLocaleString(),
+              id: entry.id,
+            })),
+            {
+              title: "Unshelve Changes",
+              placeHolder: "Select a shelf entry to restore",
+            },
+          );
+          if (!picked) {
+            return;
+          }
+          await shelfManager.unshelve(picked.id, true);
+          vscode.window.showInformationMessage("Unshelved successfully");
+          gitLogProvider.refresh();
+          commitPanelProvider.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Unshelve failed: ${e.message}`);
+        }
+      })();
     }),
     vscode.commands.registerCommand(
       "intellijGit.openCommitInLog",

@@ -31,6 +31,7 @@ if (saved) {
 
 document.addEventListener("DOMContentLoaded", () => {
   render();
+  setupFocusTracking();
   vscode.postMessage({ type: "webview-ready" });
   vscode.postMessage({ type: "fetch-shelves" });
   vscode.postMessage({ type: "fetch-commit-message-template" });
@@ -282,6 +283,7 @@ function setupEventHandlers(): void {
 
   document.getElementById("no-verify")?.addEventListener("change", (e) => {
     state.noVerify = (e.target as HTMLInputElement).checked;
+    saveState();
   });
 
   document.getElementById("btn-commit")?.addEventListener("click", doCommit);
@@ -367,8 +369,11 @@ function saveState(): void {
   vscode.setState({
     commitMessage: state.commitMessage,
     amend: state.amend,
+    noVerify: state.noVerify,
     messageHistory: state.messageHistory,
     historyIndex: state.historyIndex,
+    shelfExpanded: state.shelfExpanded,
+    stashExpanded: state.stashExpanded,
   });
 }
 
@@ -421,6 +426,7 @@ function renderShelf(): void {
 
   document.getElementById("btn-toggle-shelf")?.addEventListener("click", () => {
     state.shelfExpanded = !state.shelfExpanded;
+    saveState();
     renderShelf();
   });
 
@@ -447,6 +453,14 @@ function renderShelf(): void {
       if (confirm("Delete this shelf entry?")) {
         vscode.postMessage({ type: "delete-shelf", id });
       }
+    });
+  });
+
+  container.querySelectorAll(".shelf-entry").forEach((el) => {
+    el.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      const id = (el as HTMLElement).dataset.id!;
+      showShelfContextMenu(e as MouseEvent, id);
     });
   });
 }
@@ -531,6 +545,15 @@ function showFileContextMenu(
           });
         }
       },
+    },
+    {
+      label: "Create Patch",
+      action: () =>
+        vscode.postMessage({
+          type: "create-patch",
+          filePaths: [filePath],
+          staged: isStaged,
+        }),
     },
     { label: "─", action: () => {} },
     {
@@ -629,6 +652,7 @@ function renderStashArea(): void {
 
   document.getElementById("btn-toggle-stash")?.addEventListener("click", () => {
     state.stashExpanded = !state.stashExpanded;
+    saveState();
     renderStashArea();
   });
 
@@ -730,4 +754,46 @@ function renderOperationBanner(): void {
   document.getElementById("cp-op-abort")?.addEventListener("click", () => {
     vscode.postMessage({ type: `${opType}-abort` as any });
   });
+}
+
+function showShelfContextMenu(e: MouseEvent, id: string): void {
+  removeContextMenu();
+  const items = [
+    {
+      label: "Apply Shelf",
+      action: () => vscode.postMessage({ type: "apply-shelf", id }),
+    },
+    {
+      label: "Unshelve",
+      action: () => vscode.postMessage({ type: "unshelve", id }),
+    },
+    { label: "─", action: () => {} },
+    {
+      label: "Rename Shelf...",
+      action: () => {
+        const name = prompt("New shelf name:");
+        if (name && name.trim()) {
+          vscode.postMessage({ type: "rename-shelf", id, name: name.trim() });
+        }
+      },
+    },
+    {
+      label: "Delete Shelf",
+      action: () => {
+        if (confirm("Delete this shelf entry?")) {
+          vscode.postMessage({ type: "delete-shelf", id });
+        }
+      },
+    },
+  ];
+  showContextMenu(e.clientX, e.clientY, items);
+}
+
+function setupFocusTracking(): void {
+  const postFocus = (focused: boolean) => {
+    vscode.postMessage({ type: "webview-focus", focused });
+  };
+  window.addEventListener("focus", () => postFocus(true));
+  window.addEventListener("blur", () => postFocus(false));
+  document.addEventListener("pointerdown", () => postFocus(true));
 }

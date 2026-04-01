@@ -3,6 +3,7 @@ import * as path from "path";
 import * as fs from "fs";
 import { GitService } from "../git/GitService";
 import { GraphBuilder } from "../git/GraphBuilder";
+import { GitFileContentProvider } from "./GitFileContentProvider";
 import { getNonce } from "../utils/nonce";
 import {
   WebviewToExtensionMessage,
@@ -32,6 +33,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       localResourceRoots: [
         vscode.Uri.joinPath(this._extensionUri, "dist"),
         vscode.Uri.joinPath(this._extensionUri, "resources"),
+        vscode.Uri.joinPath(this._extensionUri, "node_modules"),
       ],
     };
 
@@ -47,6 +49,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
     await Promise.all([
       this._loadLog(this._currentFilter),
       this._loadBranches(),
+      this._postStashList(),
     ]);
     // Also send operation state
     const opState = this._gitService.getOperationState();
@@ -108,7 +111,10 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
         break;
 
       case "fetch-more-log":
-        await this._loadLog({ ...msg.filter, maxCount: msg.offset + 1000 });
+        await this._loadLog(
+          { ...msg.filter, skip: msg.offset, maxCount: 1000 },
+          true,
+        );
         break;
 
       case "fetch-branches":
@@ -129,13 +135,30 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       }
 
       case "open-diff": {
-        const leftUri = vscode.Uri.parse(
-          `intellij-git:${msg.filePath}?ref=${msg.hash}~1`,
-        );
-        const rightUri = vscode.Uri.parse(
-          `intellij-git:${msg.filePath}?ref=${msg.hash}`,
-        );
-        const title = `${msg.filePath} (${msg.hash.substring(0, 8)})`;
+        let leftRef = msg.leftRef;
+        let rightRef = msg.rightRef;
+        if (!leftRef || !rightRef) {
+          if (!msg.hash) {
+            break;
+          }
+          const { commits } = await this._gitService.getCommitDetail(msg.hash);
+          const commit = commits[0];
+          rightRef = msg.hash;
+          leftRef = commit?.parents[0] || "__empty__";
+        }
+        const leftUri = vscode.Uri.from({
+          scheme: GitFileContentProvider.scheme,
+          path: msg.filePath.startsWith("/") ? msg.filePath : `/${msg.filePath}`,
+          query: `ref=${encodeURIComponent(leftRef)}`,
+        });
+        const rightUri = vscode.Uri.from({
+          scheme: GitFileContentProvider.scheme,
+          path: msg.filePath.startsWith("/") ? msg.filePath : `/${msg.filePath}`,
+          query: `ref=${encodeURIComponent(rightRef)}`,
+        });
+        const title =
+          msg.title ||
+          `${msg.filePath} (${leftRef === "__empty__" ? "Initial" : leftRef.substring(0, 8)} ↔ ${rightRef.substring(0, 8)})`;
         await vscode.commands.executeCommand(
           "vscode.diff",
           leftUri,
@@ -388,6 +411,14 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
         }
         break;
       }
+
+      case "webview-focus":
+        await vscode.commands.executeCommand(
+          "setContext",
+          "intellijGitFocus",
+          msg.focused,
+        );
+        break;
 
       case "fetch-commit-message-template": {
         try {
@@ -1242,12 +1273,12 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private async _loadLog(filter: LogFilter): Promise<void> {
+  private async _loadLog(filter: LogFilter, append = false): Promise<void> {
     this._postMessage({ type: "loading", loading: true });
     try {
       const { commits, hasMore } = await this._gitService.getLog(filter);
       GraphBuilder.buildGraph(commits);
-      this._postMessage({ type: "git-log-loaded", commits, hasMore });
+      this._postMessage({ type: "git-log-loaded", commits, hasMore, append });
     } catch (e: any) {
       this._postMessage({ type: "error", message: e.message });
     }
@@ -1265,6 +1296,15 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
 
   private _postMessage(msg: ExtensionToWebviewMessage): void {
     this._view?.webview.postMessage(msg);
+  }
+
+  private async _postStashList(): Promise<void> {
+    try {
+      const entries = await this._gitService.stashList();
+      this._postMessage({ type: "stash-list-loaded", entries });
+    } catch {
+      this._postMessage({ type: "stash-list-loaded", entries: [] });
+    }
   }
 
   private _getHtml(webview: vscode.Webview): string {

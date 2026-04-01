@@ -81,6 +81,7 @@ export interface LogFilter {
   dateTo?: string;
   paths?: string[];
   maxCount?: number;
+  skip?: number;
   sortOrder?: "topo" | "date";
 }
 
@@ -99,8 +100,12 @@ export interface ShelfEntry {
   name: string;
   createdAt: number;
   files: FileChange[];
-  patches: Record<string, string>;
+  patches: Record<string, ShelfPatchEntry>;
 }
+
+export type ShelfPatchEntry =
+  | { kind: "patch"; content: string }
+  | { kind: "untracked"; content: string };
 
 export interface StashEntry {
   index: number;

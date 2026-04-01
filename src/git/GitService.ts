@@ -32,13 +32,32 @@ export class GitService {
 
   // ── Low-level ──
 
-  async git(args: string[], cwd?: string): Promise<string> {
+  async git(
+    args: string[],
+    cwd?: string,
+    extraEnv?: Record<string, string | undefined>,
+  ): Promise<string> {
     const { stdout } = await execFileAsync("git", args, {
       cwd: cwd || this._workspaceRoot,
       maxBuffer: MAX_BUFFER,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", ...extraEnv },
     });
     return stdout;
+  }
+
+  async gitAllowNonZero(
+    args: string[],
+    cwd?: string,
+    extraEnv?: Record<string, string | undefined>,
+  ): Promise<string> {
+    try {
+      return await this.git(args, cwd, extraEnv);
+    } catch (error: any) {
+      if (typeof error?.stdout === "string") {
+        return error.stdout;
+      }
+      throw error;
+    }
   }
 
   // ── Log ──
@@ -56,6 +75,10 @@ export class GitService {
       filter.sortOrder === "date" ? "--date-order" : "--topo-order",
       `--max-count=${maxCount + 1}`,
     ];
+
+    if (filter.skip && filter.skip > 0) {
+      args.push(`--skip=${filter.skip}`);
+    }
 
     if (filter.branch) {
       args.push(filter.branch);
@@ -552,6 +575,11 @@ export class GitService {
     await this.git(["checkout", "--", filePath]);
   }
 
+  async resetFileToHead(filePath: string): Promise<void> {
+    await this.gitAllowNonZero(["reset", "HEAD", "--", filePath]);
+    await this.gitAllowNonZero(["checkout", "--", filePath]);
+  }
+
   // ── Commit ──
 
   async commit(
@@ -667,6 +695,10 @@ export class GitService {
     }
     args.push("--", filePath);
     return this.git(args);
+  }
+
+  async getShelfPatch(filePath: string): Promise<string> {
+    return this.gitAllowNonZero(["diff", "HEAD", "--", filePath]);
   }
 
   // ── Cherry-pick / Revert / Reset ──
@@ -842,25 +874,60 @@ export class GitService {
     if (hash === headHash) {
       await this.git(["commit", "--amend", "-m", newMessage]);
     } else {
-      // Use interactive rebase with env var to set editor
-      const script = `#!/bin/sh\necho "${newMessage.replace(/"/g, '\\"').replace(/\n/g, "\\n")}" > "$1"\n`;
-      const scriptPath = path.join(
+      const sequenceEditorPath = path.join(
         this._workspaceRoot,
         ".git",
-        "intellij-git-reword.sh",
+        "intellij-git-sequence-editor.cjs",
       );
-      fs.writeFileSync(scriptPath, script, { mode: 0o755 });
+      const messageEditorPath = path.join(
+        this._workspaceRoot,
+        ".git",
+        "intellij-git-message-editor.cjs",
+      );
+      const sequenceEditorScript = [
+        "const fs = require('fs');",
+        "const todoPath = process.argv[2];",
+        "const targetHash = process.argv[3];",
+        "const shortHash = targetHash.slice(0, 7);",
+        "const original = fs.readFileSync(todoPath, 'utf8');",
+        "const updated = original",
+        "  .split(/\\r?\\n/)",
+        "  .map((line) => {",
+        "    if (line.startsWith(`pick ${targetHash}`) || line.startsWith(`pick ${shortHash}`)) {",
+        "      return line.replace(/^pick\\b/, 'reword');",
+        "    }",
+        "    return line;",
+        "  })",
+        "  .join('\\n');",
+        "fs.writeFileSync(todoPath, updated, 'utf8');",
+      ].join("\n");
+      const messageEditorScript = [
+        "const fs = require('fs');",
+        "const filePath = process.argv[2];",
+        "fs.writeFileSync(filePath, process.env.INTELLIJ_GIT_REWORD_MESSAGE || '', 'utf8');",
+      ].join("\n");
+      fs.writeFileSync(sequenceEditorPath, sequenceEditorScript, "utf-8");
+      fs.writeFileSync(messageEditorPath, messageEditorScript, "utf-8");
       try {
-        await this.git([
-          "-c",
-          `sequence.editor=sed -i '' 's/^pick ${hash.substring(0, 7)}/reword ${hash.substring(0, 7)}/'`,
-          "rebase",
-          "-i",
-          `${hash}~1`,
-        ]);
+        const sequenceEditorCommand = `${this._quoteShellArg(process.execPath)} ${this._quoteShellArg(sequenceEditorPath)} ${this._quoteShellArg(hash)}`;
+        const messageEditorCommand = `${this._quoteShellArg(process.execPath)} ${this._quoteShellArg(messageEditorPath)}`;
+        await this.git(
+          ["rebase", "-i", `${hash}~1`],
+          undefined,
+          {
+            GIT_SEQUENCE_EDITOR: sequenceEditorCommand,
+            GIT_EDITOR: messageEditorCommand,
+            INTELLIJ_GIT_REWORD_MESSAGE: newMessage,
+          },
+        );
       } finally {
         try {
-          fs.unlinkSync(scriptPath);
+          fs.unlinkSync(sequenceEditorPath);
+        } catch {
+          /* ignore */
+        }
+        try {
+          fs.unlinkSync(messageEditorPath);
         } catch {
           /* ignore */
         }
@@ -1305,6 +1372,10 @@ export class GitService {
 
   async unshallow(): Promise<void> {
     await this.git(["fetch", "--unshallow"]);
+  }
+
+  private _quoteShellArg(arg: string): string {
+    return JSON.stringify(arg);
   }
 }
 
