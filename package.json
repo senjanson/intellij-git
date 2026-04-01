@@ -218,6 +218,53 @@
         "key": "ctrl+t",
         "mac": "cmd+t",
         "when": "intellijGitFocus"
+      },
+      {
+        "command": "intellijGit.pull",
+        "key": "ctrl+shift+a",
+        "mac": "cmd+shift+a",
+        "when": "intellijGitFocus"
+      },
+      {
+        "command": "intellijGit.openLog",
+        "key": "alt+9",
+        "mac": "cmd+9"
+      },
+      {
+        "command": "intellijGit.toggleBlame",
+        "key": "alt+shift+b",
+        "mac": "alt+shift+b",
+        "when": "editorTextFocus"
+      },
+      {
+        "command": "intellijGit.showFileHistory",
+        "key": "alt+shift+h",
+        "mac": "alt+shift+h",
+        "when": "editorTextFocus"
+      },
+      {
+        "command": "intellijGit.shelveChanges",
+        "key": "ctrl+shift+h",
+        "mac": "cmd+shift+h",
+        "when": "intellijGitFocus"
+      },
+      {
+        "command": "intellijGit.stashChanges",
+        "key": "ctrl+alt+s",
+        "mac": "cmd+alt+s",
+        "when": "intellijGitFocus"
+      },
+      {
+        "command": "intellijGit.refreshLog",
+        "key": "ctrl+shift+r",
+        "mac": "cmd+shift+r",
+        "when": "intellijGitFocus"
+      },
+      {
+        "command": "intellijGit.showBlockHistory",
+        "key": "alt+shift+e",
+        "mac": "alt+shift+e",
+        "when": "editorTextFocus && editorHasSelection"
       }
     ],
     "configuration": {

@@ -2,6 +2,7 @@ import * as vscode from "vscode";
 import * as path from "path";
 import { GitService } from "../git/GitService";
 import { ShelfManager } from "../git/ShelfManager";
+import { ChangelistManager } from "../git/ChangelistManager";
 import { GitFileContentProvider } from "./GitFileContentProvider";
 import { getNonce } from "../utils/nonce";
 import { WebviewToExtensionMessage, ExtensionToWebviewMessage } from "../types";
@@ -10,6 +11,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = "intellijGit.commitPanel";
   private _view?: vscode.WebviewView;
   private _shelfManager: ShelfManager;
+  private _changelistManager: ChangelistManager;
 
   constructor(
     private readonly _extensionUri: vscode.Uri,
@@ -19,6 +21,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       _gitService,
       _gitService.workspaceRoot,
     );
+    this._changelistManager = new ChangelistManager(_gitService.workspaceRoot);
   }
 
   resolveWebviewView(
@@ -183,7 +186,9 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         const rightRef = msg.rightRef || "__working__";
         const leftUri = vscode.Uri.from({
           scheme: GitFileContentProvider.scheme,
-          path: msg.filePath.startsWith("/") ? msg.filePath : `/${msg.filePath}`,
+          path: msg.filePath.startsWith("/")
+            ? msg.filePath
+            : `/${msg.filePath}`,
           query: `ref=${encodeURIComponent(leftRef)}`,
         });
         const rightUri =
@@ -505,6 +510,65 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
 
       // ── Open exclude file ──
 
+      case "get-file-diff": {
+        try {
+          const diff = await this._gitService.getWorkingDiff(
+            msg.path,
+            msg.staged,
+          );
+          this._postMessage({
+            type: "file-diff-loaded",
+            filePath: msg.path,
+            diff,
+            staged: msg.staged,
+          });
+        } catch (e: any) {
+          this._postMessage({
+            type: "file-diff-loaded",
+            filePath: msg.path,
+            diff: "",
+            staged: msg.staged,
+          });
+        }
+        break;
+      }
+
+      case "stage-hunk": {
+        try {
+          await this._gitService.stageHunk(msg.patch);
+          await this._refreshState();
+          // Reload diff for the same file so hunk panel refreshes
+          const diff = await this._gitService.getWorkingDiff(msg.path, false);
+          this._postMessage({
+            type: "file-diff-loaded",
+            filePath: msg.path,
+            diff,
+            staged: false,
+          });
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Stage hunk failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "unstage-hunk": {
+        try {
+          await this._gitService.unstageHunk(msg.patch);
+          await this._refreshState();
+          // Reload diff for the same file
+          const diff = await this._gitService.getWorkingDiff(msg.path, true);
+          this._postMessage({
+            type: "file-diff-loaded",
+            filePath: msg.path,
+            diff,
+            staged: true,
+          });
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Unstage hunk failed: ${e.message}`);
+        }
+        break;
+      }
+
       case "open-exclude-file": {
         try {
           const excludePath = await this._gitService.openExcludeFile();
@@ -525,6 +589,111 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
           msg.focused,
         );
         break;
+
+      // ── Line-level staging ──
+
+      case "stage-lines": {
+        try {
+          await this._gitService.stageLines(
+            msg.filePath,
+            msg.lineNumbers,
+            false,
+          );
+          await this._refreshState();
+          const diff = await this._gitService.getWorkingDiff(
+            msg.filePath,
+            false,
+          );
+          this._postMessage({
+            type: "file-diff-loaded",
+            filePath: msg.filePath,
+            diff,
+            staged: false,
+          });
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Stage lines failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "unstage-lines": {
+        try {
+          await this._gitService.stageLines(
+            msg.filePath,
+            msg.lineNumbers,
+            true,
+          );
+          await this._refreshState();
+          const diff = await this._gitService.getWorkingDiff(
+            msg.filePath,
+            true,
+          );
+          this._postMessage({
+            type: "file-diff-loaded",
+            filePath: msg.filePath,
+            diff,
+            staged: true,
+          });
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Unstage lines failed: ${e.message}`);
+        }
+        break;
+      }
+
+      // ── Changelist management ──
+
+      case "fetch-changelists": {
+        this._postMessage({
+          type: "changelists-loaded",
+          changelists: this._changelistManager.getAll(),
+        });
+        break;
+      }
+
+      case "create-changelist": {
+        const cl = this._changelistManager.create(msg.name);
+        this._postMessage({
+          type: "changelists-loaded",
+          changelists: this._changelistManager.getAll(),
+        });
+        break;
+      }
+
+      case "remove-changelist": {
+        this._changelistManager.remove(msg.id);
+        this._postMessage({
+          type: "changelists-loaded",
+          changelists: this._changelistManager.getAll(),
+        });
+        break;
+      }
+
+      case "rename-changelist": {
+        this._changelistManager.rename(msg.id, msg.name);
+        this._postMessage({
+          type: "changelists-loaded",
+          changelists: this._changelistManager.getAll(),
+        });
+        break;
+      }
+
+      case "move-to-changelist": {
+        this._changelistManager.moveFile(msg.filePath, msg.changelistId);
+        this._postMessage({
+          type: "changelists-loaded",
+          changelists: this._changelistManager.getAll(),
+        });
+        break;
+      }
+
+      case "set-default-changelist": {
+        this._changelistManager.setDefault(msg.id);
+        this._postMessage({
+          type: "changelists-loaded",
+          changelists: this._changelistManager.getAll(),
+        });
+        break;
+      }
     }
   }
 
@@ -532,6 +701,17 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
     try {
       const { staged, unstaged } = await this._gitService.getStatus();
       this._postMessage({ type: "staged-files-updated", staged, unstaged });
+      // Sync changelists with current files
+      const allFiles = [
+        ...staged.map((f) => f.path),
+        ...unstaged.map((f) => f.path),
+      ];
+      this._changelistManager.pruneFiles(allFiles);
+      this._changelistManager.assignUntracked(allFiles);
+      this._postMessage({
+        type: "changelists-loaded",
+        changelists: this._changelistManager.getAll(),
+      });
     } catch (e: any) {
       this._postMessage({ type: "error", message: e.message });
     }

@@ -35,7 +35,10 @@ body {
   background: color-mix(
     in srgb,
     var(--vscode-sideBar-background, var(--vscode-editor-background)) 92%,
-    var(--vscode-editorGroupHeader-tabsBackground, var(--vscode-editor-background))
+    var(
+        --vscode-editorGroupHeader-tabsBackground,
+        var(--vscode-editor-background)
+      )
       8%
   );
 }
@@ -601,4 +604,296 @@ body {
 
 .stash-entry:hover .stash-actions {
   display: flex;
+}
+
+/* ── Hunk Diff Panel (inline, IntelliJ-style) ── */
+.hunk-diff-panel {
+  flex-shrink: 0;
+  border-top: 1px solid var(--vscode-panel-border, var(--vscode-sideBar-border));
+  display: flex;
+  flex-direction: column;
+  max-height: 320px;
+  min-height: 80px;
+  background: var(--vscode-editor-background);
+  overflow: hidden;
+}
+
+.hunk-diff-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 3px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--vscode-descriptionForeground);
+  background: color-mix(
+    in srgb,
+    var(--vscode-sideBar-background, var(--vscode-editor-background)) 92%,
+    var(
+        --vscode-editorGroupHeader-tabsBackground,
+        var(--vscode-editor-background)
+      )
+      8%
+  );
+  border-bottom: 1px solid
+    var(--vscode-panel-border, var(--vscode-sideBar-border));
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.hunk-diff-filename {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--vscode-editor-font-family);
+  color: var(--vscode-foreground);
+  font-weight: normal;
+  font-size: 11px;
+}
+
+.hunk-diff-close {
+  padding: 0 3px;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  color: var(--vscode-foreground);
+  opacity: 0.6;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.hunk-diff-close:hover {
+  opacity: 1;
+}
+
+.hunk-diff-body {
+  flex: 1;
+  overflow-y: auto;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: var(--vscode-editor-font-size, 12px);
+  line-height: 1.4;
+}
+
+.hunk-diff-loading {
+  padding: 16px;
+  color: var(--vscode-foreground);
+  opacity: 0.5;
+  font-size: 12px;
+  text-align: center;
+}
+
+/* Each hunk block */
+.diff-hunk {
+  border-bottom: 1px solid rgba(128, 128, 128, 0.12);
+}
+
+.diff-hunk:last-child {
+  border-bottom: none;
+}
+
+.diff-hunk-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 8px 2px 10px;
+  background: color-mix(
+    in srgb,
+    var(--vscode-editor-background) 82%,
+    var(--vscode-editorWidget-background, #888) 18%
+  );
+  border-top: 1px solid rgba(128, 128, 128, 0.15);
+  border-bottom: 1px solid rgba(128, 128, 128, 0.1);
+  user-select: none;
+}
+
+.diff-hunk-label {
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 11px;
+  color: var(--vscode-foreground);
+  opacity: 0.6;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.diff-hunk-actions {
+  display: flex;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.hunk-stage-btn {
+  padding: 1px 8px;
+  border: 1px solid var(--vscode-button-background);
+  border-radius: 3px;
+  background: transparent;
+  color: var(--vscode-button-background);
+  font-size: 10px;
+  cursor: pointer;
+  white-space: nowrap;
+  line-height: 1.4;
+}
+
+.hunk-stage-btn:hover {
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+}
+
+/* Diff lines */
+.diff-line {
+  display: flex;
+  align-items: stretch;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: var(--vscode-editor-font-size, 12px);
+  white-space: pre;
+  min-height: 18px;
+}
+
+.diff-line-gutter {
+  width: 28px;
+  flex-shrink: 0;
+  text-align: right;
+  padding: 0 4px 0 2px;
+  font-size: 10px;
+  color: var(--vscode-editorLineNumber-foreground, rgba(120, 120, 120, 0.5));
+  user-select: none;
+  border-right: 1px solid rgba(128, 128, 128, 0.15);
+}
+
+.diff-line-sign {
+  width: 14px;
+  flex-shrink: 0;
+  text-align: center;
+  font-size: 11px;
+  padding: 0 2px;
+}
+
+.diff-line-content {
+  flex: 1;
+  padding: 0 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.diff-line.diff-add {
+  background: rgba(79, 168, 79, 0.12);
+  color: var(--vscode-foreground);
+}
+
+.diff-line.diff-add .diff-line-sign {
+  color: #7fb069;
+}
+
+.diff-line.diff-del {
+  background: rgba(224, 108, 117, 0.12);
+  color: var(--vscode-foreground);
+}
+
+.diff-line.diff-del .diff-line-sign {
+  color: #e06c75;
+}
+
+.diff-line.diff-ctx {
+  color: var(--vscode-foreground);
+  opacity: 0.8;
+}
+
+/* Hunk diff panel resize handle */
+.hunk-resize-handle {
+  height: 4px;
+  cursor: row-resize;
+  background: transparent;
+  flex-shrink: 0;
+  border-top: 1px solid var(--vscode-panel-border, var(--vscode-sideBar-border));
+}
+
+.hunk-resize-handle:hover {
+  background: var(--vscode-focusBorder);
+  opacity: 0.5;
+}
+
+/* selected file highlight in file-list */
+.file-item.hunk-selected {
+  background: var(--vscode-list-activeSelectionBackground);
+  color: var(--vscode-list-activeSelectionForeground);
+}
+
+/* ── Line-Level Staging ── */
+.line-checkbox {
+  width: 13px;
+  height: 13px;
+  margin: 0 2px 0 0;
+  cursor: pointer;
+  flex-shrink: 0;
+  accent-color: var(--vscode-focusBorder);
+}
+
+.btn-stage-lines {
+  padding: 1px 8px;
+  border: 1px solid var(--vscode-button-background);
+  border-radius: 3px;
+  background: transparent;
+  color: var(--vscode-button-background);
+  font-size: 10px;
+  cursor: pointer;
+  white-space: nowrap;
+  line-height: 1.4;
+}
+
+.btn-stage-lines:hover {
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+}
+
+/* ── Changelist Groups ── */
+.changelist-group {
+  border-bottom: 1px solid rgba(128, 128, 128, 0.1);
+}
+
+.changelist-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 12px;
+  font-size: 11px;
+  color: var(--vscode-descriptionForeground);
+  background: color-mix(
+    in srgb,
+    var(--vscode-sideBar-background, var(--vscode-editor-background)) 94%,
+    var(--vscode-editorWidget-background, var(--vscode-editor-background)) 6%
+  );
+  cursor: default;
+}
+
+.changelist-header.changelist-default {
+  font-weight: 600;
+}
+
+.changelist-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+
+.changelist-file-list {
+  max-height: none;
+}
+
+/* ── Drag-to-Shelf ── */
+.file-item.dragging {
+  opacity: 0.5;
+}
+
+.shelf-section.shelf-drop-active {
+  background: color-mix(
+    in srgb,
+    var(--vscode-focusBorder) 15%,
+    var(--vscode-sideBar-background, var(--vscode-editor-background)) 85%
+  );
+  outline: 2px dashed var(--vscode-focusBorder);
+  outline-offset: -2px;
 }

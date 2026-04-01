@@ -17,6 +17,8 @@ export interface CommitInfo {
   graphColumns?: GraphColumn[];
   graphLane?: number;
   graphColor?: number;
+  signatureStatus?: "good" | "bad" | "unknown" | "none";
+  signatureKey?: string;
 }
 
 export interface RefTag {
@@ -124,6 +126,33 @@ export interface RemoteInfo {
 export interface OperationState {
   type: "none" | "merge" | "rebase" | "cherry-pick" | "revert";
   detail?: string;
+}
+
+// ── Changelist ──
+
+export interface Changelist {
+  id: string;
+  name: string;
+  isDefault: boolean;
+  files: string[];
+}
+
+// ── Interactive Rebase ──
+
+export interface RebaseEntry {
+  hash: string;
+  shortHash: string;
+  subject: string;
+  action: "pick" | "reword" | "edit" | "squash" | "fixup" | "drop";
+}
+
+// ── Console ──
+
+export interface ConsoleEntry {
+  command: string;
+  output: string;
+  isError: boolean;
+  timestamp: number;
 }
 
 // VS Code API type for the webview

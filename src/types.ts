@@ -19,6 +19,9 @@ export interface CommitInfo {
   graphColumns?: GraphColumn[];
   graphLane?: number;
   graphColor?: number;
+  // GPG signature status
+  signatureStatus?: "good" | "bad" | "unknown" | "none";
+  signatureKey?: string;
 }
 
 export interface RefTag {
@@ -181,7 +184,55 @@ export type ExtensionToWebviewMessage =
       files: FileChange[];
     }
   | { type: "merged-branches-loaded"; branches: string[] }
-  | { type: "conflict-files-loaded"; files: FileChange[] };
+  | { type: "conflict-files-loaded"; files: FileChange[] }
+  | {
+      type: "file-diff-loaded";
+      filePath: string;
+      diff: string;
+      staged: boolean;
+    }
+  // ── Console ──
+  | {
+      type: "console-output";
+      entries: Array<{
+        command: string;
+        output: string;
+        isError: boolean;
+        timestamp: number;
+      }>;
+    }
+  // ── Changelist ──
+  | { type: "changelists-loaded"; changelists: Changelist[] }
+  // ── Interactive Rebase ──
+  | { type: "interactive-rebase-loaded"; entries: RebaseEntry[]; onto: string }
+  | { type: "interactive-rebase-done"; success: boolean; error?: string }
+  // ── Push Dialog ──
+  | {
+      type: "push-preview-loaded";
+      remote: string;
+      branch: string;
+      commits: CommitInfo[];
+    }
+  // ── Commit Diff (detail panel) ──
+  | { type: "commit-diff-loaded"; hash: string; files: FileChange[] };
+
+// ── Changelist ──
+
+export interface Changelist {
+  id: string;
+  name: string;
+  isDefault: boolean;
+  files: string[]; // file paths
+}
+
+// ── Interactive Rebase ──
+
+export interface RebaseEntry {
+  hash: string;
+  shortHash: string;
+  subject: string;
+  action: "pick" | "reword" | "edit" | "squash" | "fixup" | "drop";
+}
 
 export type WebviewToExtensionMessage =
   | { type: "fetch-log"; filter: LogFilter }
@@ -301,4 +352,40 @@ export type WebviewToExtensionMessage =
       endLine: number;
     }
   | { type: "delete-remote-branch"; name: string; remote: string }
-  | { type: "webview-focus"; focused: boolean };
+  | { type: "webview-focus"; focused: boolean }
+  // ── Hunk-level staging ──
+  | { type: "get-file-diff"; path: string; staged: boolean }
+  | { type: "stage-hunk"; path: string; patch: string }
+  | { type: "unstage-hunk"; path: string; patch: string }
+  // ── Line-level staging ──
+  | { type: "stage-lines"; filePath: string; lineNumbers: number[] }
+  | { type: "unstage-lines"; filePath: string; lineNumbers: number[] }
+  // ── Changelist ──
+  | { type: "fetch-changelists" }
+  | { type: "create-changelist"; name: string }
+  | { type: "remove-changelist"; id: string }
+  | { type: "rename-changelist"; id: string; name: string }
+  | { type: "move-to-changelist"; filePath: string; changelistId: string }
+  | { type: "set-default-changelist"; id: string }
+  // ── Console ──
+  | { type: "fetch-console-log" }
+  // ── Interactive Rebase ──
+  | { type: "fetch-interactive-rebase"; onto: string }
+  | {
+      type: "execute-interactive-rebase";
+      onto: string;
+      entries: Array<{ action: string; hash: string }>;
+    }
+  // ── Push Dialog ──
+  | { type: "fetch-push-preview"; remote: string; branch: string }
+  | {
+      type: "execute-push";
+      remote: string;
+      branch: string;
+      force: boolean;
+      setUpstream: boolean;
+    }
+  // ── Compare branches ──
+  | { type: "compare-branches"; from: string; to: string }
+  // ── Commit Diff (detail panel) ──
+  | { type: "fetch-commit-diff"; hash: string };

@@ -148,12 +148,16 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
         }
         const leftUri = vscode.Uri.from({
           scheme: GitFileContentProvider.scheme,
-          path: msg.filePath.startsWith("/") ? msg.filePath : `/${msg.filePath}`,
+          path: msg.filePath.startsWith("/")
+            ? msg.filePath
+            : `/${msg.filePath}`,
           query: `ref=${encodeURIComponent(leftRef)}`,
         });
         const rightUri = vscode.Uri.from({
           scheme: GitFileContentProvider.scheme,
-          path: msg.filePath.startsWith("/") ? msg.filePath : `/${msg.filePath}`,
+          path: msg.filePath.startsWith("/")
+            ? msg.filePath
+            : `/${msg.filePath}`,
           query: `ref=${encodeURIComponent(rightRef)}`,
         });
         const title =
@@ -1263,6 +1267,135 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
         }
         break;
       }
+
+      // ── Console log ──
+
+      case "fetch-console-log": {
+        const entries = this._gitService.getConsoleLog();
+        this._postMessage({ type: "console-output", entries });
+        break;
+      }
+
+      // ── Interactive Rebase ──
+
+      case "fetch-interactive-rebase": {
+        try {
+          const entries = await this._gitService.getRebaseEntries(msg.onto);
+          this._postMessage({
+            type: "interactive-rebase-loaded",
+            entries: entries.map((e) => ({
+              action: "pick" as const,
+              hash: e.hash,
+              shortHash: e.hash.substring(0, 8),
+              subject: e.subject,
+            })),
+            onto: msg.onto,
+          });
+        } catch (e: any) {
+          vscode.window.showErrorMessage(
+            `Load rebase entries failed: ${e.message}`,
+          );
+        }
+        break;
+      }
+
+      case "execute-interactive-rebase": {
+        try {
+          await this._gitService.executeInteractiveRebase(
+            msg.onto,
+            msg.entries,
+          );
+          this._postMessage({ type: "interactive-rebase-done", success: true });
+          vscode.window.showInformationMessage("Interactive rebase completed");
+          await this.refresh();
+        } catch (e: any) {
+          this._postMessage({
+            type: "interactive-rebase-done",
+            success: false,
+            error: e.message,
+          });
+          vscode.window.showErrorMessage(
+            `Interactive rebase failed: ${e.message}`,
+          );
+        }
+        break;
+      }
+
+      // ── Push preview / dialog ──
+
+      case "fetch-push-preview": {
+        try {
+          const commits = await this._gitService.getAheadCommits(
+            msg.remote,
+            msg.branch,
+          );
+          this._postMessage({
+            type: "push-preview-loaded",
+            remote: msg.remote,
+            branch: msg.branch,
+            commits,
+          });
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Push preview failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "execute-push": {
+        try {
+          await this._gitService.pushBranch(
+            msg.remote,
+            msg.branch,
+            msg.force,
+            msg.setUpstream,
+          );
+          vscode.window.showInformationMessage(
+            `Pushed '${msg.branch}' to '${msg.remote}'`,
+          );
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Push failed: ${e.message}`);
+        }
+        break;
+      }
+
+      // ── Commit diff detail ──
+
+      case "fetch-commit-diff": {
+        try {
+          const files = await this._gitService.getCommitFiles(msg.hash);
+          this._postMessage({
+            type: "commit-diff-loaded",
+            hash: msg.hash,
+            files,
+          });
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Commit diff failed: ${e.message}`);
+        }
+        break;
+      }
+
+      // ── Compare branches (file tree) ──
+
+      case "compare-branches": {
+        try {
+          const files = await this._gitService.compareBranches(
+            msg.from,
+            msg.to,
+          );
+          this._postMessage({
+            type: "compare-commits-loaded",
+            hash1: msg.from,
+            hash2: msg.to,
+            files,
+          });
+        } catch (e: any) {
+          vscode.window.showErrorMessage(
+            `Compare branches failed: ${e.message}`,
+          );
+        }
+        break;
+      }
     }
   }
 
@@ -1336,6 +1469,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
   <meta charset="UTF-8">
   <meta http-equiv="Content-Security-Policy"
     content="default-src 'none';
+    img-src ${webview.cspSource} https://www.gravatar.com https://gravatar.com;
     style-src ${webview.cspSource} 'unsafe-inline';
     font-src ${webview.cspSource};
     script-src 'nonce-${nonce}';">

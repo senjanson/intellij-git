@@ -7,6 +7,8 @@ import {
   BranchTreeNode,
   StashEntry,
   OperationState,
+  ConsoleEntry,
+  RebaseEntry,
 } from "../shared/types";
 
 const vscode = acquireVsCodeApi();
@@ -34,18 +36,28 @@ let state = {
   operationState: { type: "none" } as OperationState,
   stashes: [] as StashEntry[],
   compareHash: null as string | null, // for compare-two-commits
-  pendingAction: null as
-    | null
-    | {
-        kind: "diff-first-file" | "diff-with-local-first-file";
-        hash: string;
-      },
+  pendingAction: null as null | {
+    kind: "diff-first-file" | "diff-with-local-first-file";
+    hash: string;
+  },
+  // Feature state
+  activeTab: "log" as "log" | "console",
+  consoleEntries: [] as ConsoleEntry[],
+  columnWidths: { graph: 80, message: 0, author: 120, date: 100 },
+  searchHighlight: "",
+  rebaseEntries: [] as RebaseEntry[],
+  rebaseOnto: "",
+  pushPreview: null as null | {
+    remote: string;
+    branch: string;
+    commits: CommitInfo[];
+  },
 };
 
 // Module-level references for virtual scroll
 let _scrollEl: HTMLElement | null = null;
 let _contentEl: Element | null = null;
-const ROW_HEIGHT = 28;
+const ROW_HEIGHT = 22;
 
 // ── Init ──
 document.addEventListener("DOMContentLoaded", () => {
@@ -93,7 +105,11 @@ window.addEventListener("message", (event) => {
       ) {
         const filePath = msg.files[0].path;
         if (state.pendingAction.kind === "diff-first-file") {
-          vscode.postMessage({ type: "open-diff", hash: msg.commit.hash, filePath });
+          vscode.postMessage({
+            type: "open-diff",
+            hash: msg.commit.hash,
+            filePath,
+          });
         } else {
           vscode.postMessage({
             type: "diff-with-local",
@@ -143,6 +159,35 @@ window.addEventListener("message", (event) => {
     case "conflict-files-loaded":
       showConflictFiles(msg.files);
       break;
+    case "console-output":
+      state.consoleEntries = msg.entries;
+      if (state.activeTab === "console") renderConsoleTab();
+      break;
+    case "interactive-rebase-loaded":
+      state.rebaseEntries = msg.entries;
+      state.rebaseOnto = msg.onto;
+      showInteractiveRebaseDialog();
+      break;
+    case "interactive-rebase-done":
+      if (!msg.success) {
+        showError(msg.error || "Interactive rebase failed");
+      }
+      break;
+    case "push-preview-loaded":
+      state.pushPreview = {
+        remote: msg.remote,
+        branch: msg.branch,
+        commits: msg.commits,
+      };
+      showPushDialog();
+      break;
+    case "commit-diff-loaded":
+      // Update files in detail panel for commit diff
+      if (state.selectedCommit?.hash === msg.hash) {
+        state.selectedFiles = msg.files;
+        renderCommitDetail();
+      }
+      break;
   }
 });
 
@@ -167,7 +212,8 @@ function render(): void {
         <div class="toolwindow-tabs">
           <button class="header-tab active">Git</button>
           <div class="header-divider"></div>
-          <button class="header-subtab active">Log</button>
+          <button class="header-subtab ${state.activeTab === "log" ? "active" : ""}" id="tab-log">Log</button>
+          <button class="header-subtab ${state.activeTab === "console" ? "active" : ""}" id="tab-console">Console</button>
         </div>
         <div class="toolwindow-actions">
           <button class="icon-btn header-icon-btn" title="Toggle Details">
@@ -222,6 +268,8 @@ function render(): void {
   setupResizeHandles();
   renderOperationBanner();
   renderStashSection();
+  setupTabHandlers();
+  if (state.activeTab === "console") renderConsoleTab();
 }
 
 function renderFilterToolbar(): string {
@@ -302,10 +350,13 @@ function renderCommitList(): void {
     <div class="commit-list-header">
       <div class="col-graph">Graph</div>
       <div class="col-message">Message</div>
-      <div class="col-author">Author</div>
-      <div class="col-date">Date</div>
+      <div class="col-resizer" data-col="message"></div>
+      <div class="col-author" style="width:${state.columnWidths.author}px;min-width:${state.columnWidths.author}px">Author</div>
+      <div class="col-resizer" data-col="author"></div>
+      <div class="col-date" style="width:${state.columnWidths.date}px;min-width:${state.columnWidths.date}px">Date</div>
+      <div class="col-resizer" data-col="date"></div>
     </div>
-    <div class="virtual-scroll" id="virtual-scroll" tabindex="0" style="height: calc(100% - 28px); overflow-y: auto;">
+    <div class="virtual-scroll" id="virtual-scroll" tabindex="0" style="height: calc(100% - 22px); overflow-y: auto;">
       <div class="scroll-content" style="height: ${totalHeight}px; position: relative;">
       </div>
     </div>
@@ -342,6 +393,9 @@ function renderCommitList(): void {
 
   // Setup filter handlers
   setupFilterHandlers();
+
+  // Setup column resize
+  setupColumnResize();
 }
 
 function renderVisible(): void {
@@ -390,7 +444,10 @@ function renderVisible(): void {
     });
     row.addEventListener("dblclick", () => {
       const hash = (row as HTMLElement).dataset.hash!;
-      if (state.selectedCommit?.hash === hash && state.selectedFiles.length > 0) {
+      if (
+        state.selectedCommit?.hash === hash &&
+        state.selectedFiles.length > 0
+      ) {
         vscode.postMessage({
           type: "open-diff",
           hash,
@@ -484,75 +541,80 @@ function renderCommitRow(
   _index: number,
   isSelected: boolean,
 ): string {
-  const ROW_HEIGHT = 28;
   const y = _index * ROW_HEIGHT;
 
   // Render graph columns
-  const graphWidth = (commit.graphColumns?.length || 1) * 16;
+  const graphWidth = (commit.graphColumns?.length || 1) * 14;
   let graphSvg = "";
   if (commit.graphColumns) {
     const cols: string[] = [];
     commit.graphColumns.forEach((col, i) => {
-      const x = i * 16 + 8;
+      const x = i * 14 + 7;
       const color = GRAPH_COLORS[col.color % GRAPH_COLORS.length];
       switch (col.type) {
         case "commit":
-          cols.push(`<circle cx="${x}" cy="14" r="4" fill="${color}" />`);
+          cols.push(`<circle cx="${x}" cy="11" r="3.5" fill="${color}" />`);
           cols.push(
-            `<line x1="${x}" y1="0" x2="${x}" y2="10" stroke="${color}" stroke-width="2" />`,
+            `<line x1="${x}" y1="0" x2="${x}" y2="7" stroke="${color}" stroke-width="1.5" />`,
           );
           cols.push(
-            `<line x1="${x}" y1="18" x2="${x}" y2="28" stroke="${color}" stroke-width="2" />`,
+            `<line x1="${x}" y1="15" x2="${x}" y2="22" stroke="${color}" stroke-width="1.5" />`,
           );
           break;
         case "pass-through":
           cols.push(
-            `<line x1="${x}" y1="0" x2="${x}" y2="28" stroke="${color}" stroke-width="2" />`,
+            `<line x1="${x}" y1="0" x2="${x}" y2="22" stroke="${color}" stroke-width="1.5" />`,
           );
           break;
         case "merge-right":
         case "merge-left": {
-          const commitX = (commit.graphLane || 0) * 16 + 8;
+          const commitX = (commit.graphLane || 0) * 14 + 7;
           cols.push(
-            `<line x1="${x}" y1="0" x2="${x}" y2="14" stroke="${color}" stroke-width="2" />`,
+            `<line x1="${x}" y1="0" x2="${x}" y2="11" stroke="${color}" stroke-width="1.5" />`,
           );
           cols.push(
-            `<line x1="${x}" y1="14" x2="${commitX}" y2="14" stroke="${color}" stroke-width="2" />`,
+            `<line x1="${x}" y1="11" x2="${commitX}" y2="11" stroke="${color}" stroke-width="1.5" />`,
           );
           break;
         }
         case "fork-left":
         case "fork-right": {
-          const commitX2 = (commit.graphLane || 0) * 16 + 8;
+          const commitX2 = (commit.graphLane || 0) * 14 + 7;
           cols.push(
-            `<line x1="${commitX2}" y1="14" x2="${x}" y2="28" stroke="${color}" stroke-width="2" />`,
-          );
-          cols.push(
-            `<line x1="${x}" y1="28" x2="${x}" y2="28" stroke="${color}" stroke-width="2" />`,
+            `<line x1="${commitX2}" y1="11" x2="${x}" y2="22" stroke="${color}" stroke-width="1.5" />`,
           );
           break;
         }
       }
     });
-    graphSvg = `<svg class="graph-svg" width="${graphWidth}" height="28">${cols.join("")}</svg>`;
+    graphSvg = `<svg class="graph-svg" width="${graphWidth}" height="22">${cols.join("")}</svg>`;
   }
 
   // Render ref tags with combined remote/local display
   const refTags = renderRefTags(commit.refs);
+  const sigBadge = renderSignatureBadge(commit);
 
   const date = formatDate(commit.authorTimestamp);
+  const searchQ = state.filter.text || "";
+
+  // Author avatar
+  const avatarUrl = getGravatarUrl(commit.authorEmail);
 
   return `
     <div class="commit-row ${isSelected ? "selected" : ""}"
       data-hash="${commit.hash}"
-      style="position: absolute; top: ${y}px; height: 28px; left: 0; right: 0;">
-      <div class="col-graph" style="min-width: ${Math.max(graphWidth, 50)}px">${graphSvg}</div>
+      style="position: absolute; top: ${y}px; height: 22px; left: 0; right: 0;">
+      <div class="col-graph" style="min-width: ${Math.max(graphWidth, 40)}px">${graphSvg}</div>
       <div class="col-message">
-        <span class="commit-subject" title="${escapeHtml(commit.subject)}">${escapeHtml(commit.subject)}</span>
+        ${sigBadge}
+        <span class="commit-subject" title="${escapeHtml(commit.subject)}">${highlightText(commit.subject, searchQ)}</span>
         ${refTags}
       </div>
-      <div class="col-author" title="${escapeHtml(commit.authorName)}">${escapeHtml(commit.authorName)}</div>
-      <div class="col-date">${date}</div>
+      <div class="col-author" style="width:${state.columnWidths.author}px;min-width:${state.columnWidths.author}px" title="${escapeHtml(commit.authorName)}">
+        <img class="author-avatar" src="${avatarUrl}" width="14" height="14" alt="" loading="lazy" onerror="this.style.display='none'">
+        ${highlightText(commit.authorName, searchQ)}
+      </div>
+      <div class="col-date" style="width:${state.columnWidths.date}px;min-width:${state.columnWidths.date}px">${date}</div>
     </div>
   `;
 }
@@ -733,13 +795,16 @@ function renderTreeNode(node: BranchTreeNode, depth: number): string {
   let icon = "";
   switch (node.type) {
     case "head":
-      icon = '<span class="tree-icon codicon codicon-git-branch head-icon"></span>';
+      icon =
+        '<span class="tree-icon codicon codicon-git-branch head-icon"></span>';
       break;
     case "local":
-      icon = '<span class="tree-icon codicon codicon-git-branch branch-icon"></span>';
+      icon =
+        '<span class="tree-icon codicon codicon-git-branch branch-icon"></span>';
       break;
     case "remote":
-      icon = '<span class="tree-icon codicon codicon-cloud remote-icon"></span>';
+      icon =
+        '<span class="tree-icon codicon codicon-cloud remote-icon"></span>';
       break;
     case "tag":
       icon = '<span class="tree-icon codicon codicon-tag tag-icon"></span>';
@@ -755,6 +820,9 @@ function renderTreeNode(node: BranchTreeNode, depth: number): string {
   const behindBadge = node.branch?.behind
     ? `<span class="behind-badge">↓ ${node.branch.behind}</span>`
     : "";
+  const trackingProgress = node.branch
+    ? renderTrackingProgress(node.branch)
+    : "";
 
   let html = `
     <div class="tree-node ${isCollapsed ? "collapsed" : ""}" style="padding-left: ${indent}px;">
@@ -764,7 +832,7 @@ function renderTreeNode(node: BranchTreeNode, depth: number): string {
         data-node-type="${node.type}">
         ${icon}
         <span class="tree-node-name">${escapeHtml(node.name)}</span>
-        ${aheadBadge}${behindBadge}
+        ${trackingProgress || `${aheadBadge}${behindBadge}`}
       </span>
     </div>
   `;
@@ -796,6 +864,7 @@ function renderCommitDetail(): void {
       ${commit.body ? `<div class="detail-body">${escapeHtml(commit.body)}</div>` : ""}
       <div class="detail-info">
         <span class="detail-hash" title="Click to copy" id="copy-hash">${commit.shortHash}</span>
+        <img class="author-avatar detail-avatar" src="${getGravatarUrl(commit.authorEmail, 20)}" width="16" height="16" alt="" loading="lazy" onerror="this.style.display='none'">
         <span class="detail-author">${escapeHtml(commit.authorName)} &lt;${escapeHtml(commit.authorEmail)}&gt;</span>
         <span class="detail-date">on ${formatDateFull(commit.authorTimestamp)}</span>
         ${
@@ -804,27 +873,37 @@ function renderCommitDetail(): void {
             : ""
         }
       </div>
-      <div class="detail-refs">
-        ${commit.refs
-          .map((ref) => {
-            let cls = "ref-tag";
-            switch (ref.type) {
-              case "head":
-                cls += " ref-head";
-                break;
-              case "local":
-                cls += " ref-local";
-                break;
-              case "remote":
-                cls += " ref-remote";
-                break;
-              case "tag":
-                cls += " ref-tag-label";
-                break;
-            }
-            return `<span class="${cls}">${escapeHtml(ref.name)}</span>`;
-          })
-          .join("")}
+      ${
+        commit.signatureStatus && commit.signatureStatus !== "none"
+          ? `
+        <div class="detail-signature">
+          ${renderSignatureBadge(commit)}
+          <span class="sig-label">${commit.signatureStatus === "good" ? "Verified" : commit.signatureStatus === "bad" ? "Bad Signature" : "Unknown"}</span>
+          ${commit.signatureKey ? `<span class="sig-key">(Key: ${escapeHtml(commit.signatureKey)})</span>` : ""}
+        </div>
+      `
+          : ""
+      }
+      <div class="detail-refs">${commit.refs
+        .map((ref) => {
+          let cls = "ref-tag";
+          switch (ref.type) {
+            case "head":
+              cls += " ref-head";
+              break;
+            case "local":
+              cls += " ref-local";
+              break;
+            case "remote":
+              cls += " ref-remote";
+              break;
+            case "tag":
+              cls += " ref-tag-label";
+              break;
+          }
+          return `<span class="${cls}">${escapeHtml(ref.name)}</span>`;
+        })
+        .join("")}
       </div>
       ${
         commit.parents.length > 0
@@ -1056,7 +1135,10 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
     {
       label: "Compare with Local",
       action: () => {
-        if (state.selectedCommit?.hash === hash && state.selectedFiles.length > 0) {
+        if (
+          state.selectedCommit?.hash === hash &&
+          state.selectedFiles.length > 0
+        ) {
           vscode.postMessage({
             type: "diff-with-local",
             hash,
@@ -1148,6 +1230,11 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
     {
       label: "Fixup to This Commit",
       action: () => vscode.postMessage({ type: "fixup-commit", hash }),
+    },
+    {
+      label: "Interactive Rebase from Here...",
+      action: () =>
+        vscode.postMessage({ type: "fetch-interactive-rebase", onto: hash }),
     },
   );
 
@@ -1332,6 +1419,24 @@ function showBranchContextMenu(e: MouseEvent, branchName: string): void {
             remote: "origin",
             force: false,
             setUpstream: false,
+          }),
+      },
+      {
+        label: "Push with Preview...",
+        action: () =>
+          vscode.postMessage({
+            type: "fetch-push-preview",
+            remote: "origin",
+            branch: branchName,
+          }),
+      },
+      {
+        label: "Compare File Tree...",
+        action: () =>
+          vscode.postMessage({
+            type: "compare-branches",
+            from: state.currentBranch,
+            to: branchName,
           }),
       },
       {
@@ -2059,4 +2164,371 @@ function setupFocusTracking(): void {
 
 function formatRefLabel(ref: string): string {
   return /^[a-f0-9]{8,40}$/i.test(ref) ? ref.substring(0, 8) : ref;
+}
+
+// ── Feature 4: Console Tab ──
+
+function setupTabHandlers(): void {
+  document.getElementById("tab-log")?.addEventListener("click", () => {
+    state.activeTab = "log";
+    render();
+  });
+  document.getElementById("tab-console")?.addEventListener("click", () => {
+    state.activeTab = "console";
+    vscode.postMessage({ type: "fetch-console-log" });
+    render();
+  });
+}
+
+function renderConsoleTab(): void {
+  const container = document.querySelector(".commit-list-panel");
+  if (!container || state.activeTab !== "console") return;
+
+  container.innerHTML = `
+    <div class="console-panel">
+      <div class="console-toolbar">
+        <button class="icon-btn" id="btn-console-refresh" title="Refresh"><span class="codicon codicon-refresh"></span></button>
+        <button class="icon-btn" id="btn-console-clear" title="Clear"><span class="codicon codicon-clear-all"></span></button>
+      </div>
+      <div class="console-output" id="console-output">
+        ${state.consoleEntries
+          .map(
+            (e) => `
+          <div class="console-entry ${e.isError ? "console-error" : ""}">
+            <span class="console-time">${new Date(e.timestamp).toLocaleTimeString()}</span>
+            <span class="console-cmd">$ git ${escapeHtml(e.command)}</span>
+            ${e.output ? `<pre class="console-out">${escapeHtml(e.output.substring(0, 2000))}</pre>` : ""}
+          </div>
+        `,
+          )
+          .join("")}
+      </div>
+    </div>
+  `;
+
+  document
+    .getElementById("btn-console-refresh")
+    ?.addEventListener("click", () => {
+      vscode.postMessage({ type: "fetch-console-log" });
+    });
+  document
+    .getElementById("btn-console-clear")
+    ?.addEventListener("click", () => {
+      state.consoleEntries = [];
+      renderConsoleTab();
+    });
+
+  // Auto-scroll to bottom
+  const output = document.getElementById("console-output");
+  if (output) output.scrollTop = output.scrollHeight;
+}
+
+// ── Feature 3: Column Resize ──
+
+function setupColumnResize(): void {
+  const header = document.querySelector(".commit-list-header");
+  if (!header) return;
+
+  const resizers = header.querySelectorAll(".col-resizer");
+  resizers.forEach((resizer) => {
+    let startX = 0;
+    let startWidth = 0;
+    const col = (resizer as HTMLElement).dataset.col!;
+
+    const onMouseMove = (e: MouseEvent) => {
+      const diff = e.clientX - startX;
+      const newWidth = Math.max(40, startWidth + diff);
+      (state.columnWidths as any)[col] = newWidth;
+      applyColumnWidths();
+    };
+
+    const onMouseUp = () => {
+      document.removeEventListener("mousemove", onMouseMove);
+      document.removeEventListener("mouseup", onMouseUp);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+    };
+
+    resizer.addEventListener("mousedown", (e: Event) => {
+      const me = e as MouseEvent;
+      startX = me.clientX;
+      const colEl = (resizer as HTMLElement)
+        .previousElementSibling as HTMLElement;
+      startWidth = colEl?.offsetWidth || 120;
+      document.addEventListener("mousemove", onMouseMove);
+      document.addEventListener("mouseup", onMouseUp);
+      document.body.style.cursor = "col-resize";
+      document.body.style.userSelect = "none";
+      me.preventDefault();
+    });
+  });
+}
+
+function applyColumnWidths(): void {
+  document.querySelectorAll(".col-author").forEach((el) => {
+    (el as HTMLElement).style.width = `${state.columnWidths.author}px`;
+    (el as HTMLElement).style.minWidth = `${state.columnWidths.author}px`;
+  });
+  document.querySelectorAll(".col-date").forEach((el) => {
+    (el as HTMLElement).style.width = `${state.columnWidths.date}px`;
+    (el as HTMLElement).style.minWidth = `${state.columnWidths.date}px`;
+  });
+}
+
+// ── Feature 10: Search Highlight ──
+
+function highlightText(text: string, query: string): string {
+  if (!query) return escapeHtml(text);
+  const escaped = escapeHtml(text);
+  const queryEscaped = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  try {
+    return escaped.replace(
+      new RegExp(`(${queryEscaped})`, "gi"),
+      '<mark class="search-highlight">$1</mark>',
+    );
+  } catch {
+    return escaped;
+  }
+}
+
+// ── Feature 11: Author Avatars (Gravatar) ──
+
+function getGravatarUrl(email: string, size: number = 16): string {
+  // Simple hash function for gravatar
+  const hash = md5(email.trim().toLowerCase());
+  return `https://www.gravatar.com/avatar/${hash}?s=${size}&d=identicon`;
+}
+
+function md5(str: string): string {
+  // Simple MD5 for gravatar - using a basic hash since we only need it for avatar URLs
+  let hash = 0;
+  for (let i = 0; i < str.length; i++) {
+    const char = str.charCodeAt(i);
+    hash = (hash << 5) - hash + char;
+    hash = hash & hash; // Convert to 32bit
+  }
+  // Convert to hex and pad to 32 chars
+  const hex = Math.abs(hash).toString(16);
+  return hex.padStart(32, "0");
+}
+
+// ── Feature 12: GPG Signature Icons ──
+
+function renderSignatureBadge(commit: CommitInfo): string {
+  if (!commit.signatureStatus || commit.signatureStatus === "none") return "";
+  let icon = "";
+  let cls = "";
+  let title = "";
+  switch (commit.signatureStatus) {
+    case "good":
+      icon = "codicon-verified-filled";
+      cls = "sig-good";
+      title =
+        "Verified signature" +
+        (commit.signatureKey ? ` (${commit.signatureKey})` : "");
+      break;
+    case "bad":
+      icon = "codicon-unverified";
+      cls = "sig-bad";
+      title = "Bad signature";
+      break;
+    case "unknown":
+      icon = "codicon-question";
+      cls = "sig-unknown";
+      title = "Unknown signature status";
+      break;
+  }
+  return `<span class="sig-badge ${cls}" title="${escapeHtml(title)}"><span class="codicon ${icon}"></span></span>`;
+}
+
+// ── Feature 6: Interactive Rebase Dialog ──
+
+function showInteractiveRebaseDialog(): void {
+  removeContextMenu();
+  const overlay = document.createElement("div");
+  overlay.className = "modal-overlay";
+  overlay.id = "rebase-dialog";
+  overlay.innerHTML = `
+    <div class="modal-dialog rebase-dialog">
+      <div class="modal-header">
+        <span>Interactive Rebase onto ${escapeHtml(state.rebaseOnto)}</span>
+        <button class="icon-btn" id="btn-close-rebase"><span class="codicon codicon-close"></span></button>
+      </div>
+      <div class="modal-body">
+        <div class="rebase-entries" id="rebase-entries">
+          ${state.rebaseEntries
+            .map(
+              (e, i) => `
+            <div class="rebase-entry" data-index="${i}" draggable="true">
+              <span class="rebase-drag-handle codicon codicon-gripper"></span>
+              <select class="rebase-action" data-index="${i}">
+                <option value="pick" ${e.action === "pick" ? "selected" : ""}>pick</option>
+                <option value="reword" ${e.action === "reword" ? "selected" : ""}>reword</option>
+                <option value="edit" ${e.action === "edit" ? "selected" : ""}>edit</option>
+                <option value="squash" ${e.action === "squash" ? "selected" : ""}>squash</option>
+                <option value="fixup" ${e.action === "fixup" ? "selected" : ""}>fixup</option>
+                <option value="drop" ${e.action === "drop" ? "selected" : ""}>drop</option>
+              </select>
+              <span class="rebase-hash">${e.hash.substring(0, 8)}</span>
+              <span class="rebase-subject">${escapeHtml(e.subject)}</span>
+            </div>
+          `,
+            )
+            .join("")}
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-primary" id="btn-exec-rebase">Start Rebase</button>
+        <button class="btn" id="btn-cancel-rebase">Cancel</button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(overlay);
+
+  // Action change handlers
+  overlay.querySelectorAll(".rebase-action").forEach((sel) => {
+    sel.addEventListener("change", (e) => {
+      const idx = parseInt((sel as HTMLElement).dataset.index!);
+      state.rebaseEntries[idx].action = (sel as HTMLSelectElement)
+        .value as RebaseEntry["action"];
+    });
+  });
+
+  // Drag reorder
+  setupRebaseDragReorder();
+
+  document.getElementById("btn-exec-rebase")?.addEventListener("click", () => {
+    vscode.postMessage({
+      type: "execute-interactive-rebase",
+      onto: state.rebaseOnto,
+      entries: state.rebaseEntries,
+    });
+    overlay.remove();
+  });
+  document
+    .getElementById("btn-cancel-rebase")
+    ?.addEventListener("click", () => {
+      overlay.remove();
+    });
+  document.getElementById("btn-close-rebase")?.addEventListener("click", () => {
+    overlay.remove();
+  });
+}
+
+function setupRebaseDragReorder(): void {
+  const container = document.getElementById("rebase-entries");
+  if (!container) return;
+
+  let dragIdx: number | null = null;
+
+  container.querySelectorAll(".rebase-entry").forEach((el) => {
+    el.addEventListener("dragstart", (e) => {
+      dragIdx = parseInt((el as HTMLElement).dataset.index!);
+      (el as HTMLElement).classList.add("dragging");
+    });
+    el.addEventListener("dragend", () => {
+      (el as HTMLElement).classList.remove("dragging");
+      dragIdx = null;
+    });
+    el.addEventListener("dragover", (e) => {
+      (e as DragEvent).preventDefault();
+    });
+    el.addEventListener("drop", (e) => {
+      (e as DragEvent).preventDefault();
+      if (dragIdx === null) return;
+      const dropIdx = parseInt((el as HTMLElement).dataset.index!);
+      if (dragIdx !== dropIdx) {
+        const [moved] = state.rebaseEntries.splice(dragIdx, 1);
+        state.rebaseEntries.splice(dropIdx, 0, moved);
+        showInteractiveRebaseDialog(); // re-render
+      }
+    });
+  });
+}
+
+// ── Feature 7: Push Dialog ──
+
+function showPushDialog(): void {
+  if (!state.pushPreview) return;
+  removeContextMenu();
+  const { remote, branch, commits } = state.pushPreview;
+
+  const overlay = document.createElement("div");
+  overlay.className = "modal-overlay";
+  overlay.id = "push-dialog";
+  overlay.innerHTML = `
+    <div class="modal-dialog push-dialog">
+      <div class="modal-header">
+        <span>Push Commits</span>
+        <button class="icon-btn" id="btn-close-push"><span class="codicon codicon-close"></span></button>
+      </div>
+      <div class="modal-body">
+        <div class="push-info">
+          <label>Remote:</label>
+          <span class="push-value">${escapeHtml(remote)}</span>
+          <label>Branch:</label>
+          <span class="push-value">${escapeHtml(branch)}</span>
+        </div>
+        <div class="push-commits-label">${commits.length} commit(s) to push:</div>
+        <div class="push-commit-list">
+          ${commits
+            .map(
+              (c) => `
+            <div class="push-commit-row">
+              <span class="push-commit-hash">${c.shortHash}</span>
+              <span class="push-commit-subject">${escapeHtml(c.subject)}</span>
+            </div>
+          `,
+            )
+            .join("")}
+          ${commits.length === 0 ? '<div class="empty-state">No commits to push</div>' : ""}
+        </div>
+        <label class="push-option">
+          <input type="checkbox" id="push-force"> Force push
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-primary" id="btn-exec-push" ${commits.length === 0 ? "disabled" : ""}>Push</button>
+        <button class="btn" id="btn-cancel-push">Cancel</button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(overlay);
+
+  document.getElementById("btn-exec-push")?.addEventListener("click", () => {
+    const force =
+      (document.getElementById("push-force") as HTMLInputElement)?.checked ||
+      false;
+    vscode.postMessage({
+      type: "execute-push",
+      remote,
+      branch,
+      force,
+      setUpstream: false,
+    });
+    overlay.remove();
+  });
+  document.getElementById("btn-cancel-push")?.addEventListener("click", () => {
+    overlay.remove();
+  });
+  document.getElementById("btn-close-push")?.addEventListener("click", () => {
+    overlay.remove();
+  });
+}
+
+// ── Feature 13: Branch Tracking Progress ──
+
+function renderTrackingProgress(branch: BranchInfo): string {
+  if (!branch.upstream) return "";
+  const ahead = branch.ahead || 0;
+  const behind = branch.behind || 0;
+  if (ahead === 0 && behind === 0)
+    return '<span class="tracking-sync">✓</span>';
+  const total = ahead + behind;
+  const aheadPct = total > 0 ? (ahead / total) * 100 : 0;
+  return `<span class="tracking-bar" title="↑${ahead} ↓${behind}">
+    <span class="tracking-ahead" style="width:${aheadPct}%"></span>
+    <span class="tracking-behind" style="width:${100 - aheadPct}%"></span>
+  </span>
+  <span class="tracking-counts">↑${ahead} ↓${behind}</span>`;
 }

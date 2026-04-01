@@ -101,17 +101,35 @@ export class GraphBuilder {
               laneColors.set(parentHash, nextColor % MAX_COLORS);
               nextColor++;
             }
-            // Add merge line
-            if (targetLane < columns.length) {
-              columns[targetLane] = {
-                type: targetLane < commitLane ? "fork-left" : "fork-right",
-                color: laneColors.get(parentHash)!,
-              };
-            } else {
-              columns.push({
-                type: targetLane < commitLane ? "fork-left" : "fork-right",
-                color: laneColors.get(parentHash)!,
-              });
+            const parentColor = laneColors.get(parentHash)!;
+            const forkType =
+              targetLane < commitLane ? "fork-left" : "fork-right";
+            // Extend columns if needed
+            while (columns.length <= targetLane) {
+              columns.push({ type: "empty", color: 0 });
+            }
+            columns[targetLane] = { type: forkType, color: parentColor };
+            // Fill intermediate columns (octopus merge connector lines)
+            const minCol = Math.min(commitLane, targetLane) + 1;
+            const maxCol = Math.max(commitLane, targetLane);
+            for (let c = minCol; c < maxCol; c++) {
+              if (
+                columns[c].type === "empty" ||
+                columns[c].type === "pass-through"
+              ) {
+                // Don't overwrite existing meaningful columns
+                if (columns[c].type === "empty") {
+                  columns[c] = { type: forkType, color: parentColor };
+                }
+              }
+            }
+          } else {
+            // Parent already has a lane - mark as merge
+            const parentColor = laneColors.get(parentHash) ?? commitColor;
+            const mergeType =
+              existingLane < commitLane ? "merge-right" : "merge-left";
+            if (existingLane < columns.length) {
+              columns[existingLane] = { type: mergeType, color: parentColor };
             }
           }
         }

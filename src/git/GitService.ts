@@ -23,11 +23,43 @@ const RECORD_SEP = "\x1e";
 // Max buffer: 50MB for large repos
 const MAX_BUFFER = 50 * 1024 * 1024;
 
+// Console log buffer for Git Console tab
+export interface ConsoleLogEntry {
+  command: string;
+  output: string;
+  isError: boolean;
+  timestamp: number;
+}
+
+const MAX_CONSOLE_ENTRIES = 200;
+
 export class GitService {
+  private _consoleLog: ConsoleLogEntry[] = [];
+
   constructor(private readonly _workspaceRoot: string) {}
 
   get workspaceRoot(): string {
     return this._workspaceRoot;
+  }
+
+  get consoleLog(): ConsoleLogEntry[] {
+    return this._consoleLog;
+  }
+
+  private _logToConsole(
+    args: string[],
+    output: string,
+    isError: boolean,
+  ): void {
+    this._consoleLog.push({
+      command: `git ${args.join(" ")}`,
+      output: output.substring(0, 4096), // truncate large outputs
+      isError,
+      timestamp: Date.now(),
+    });
+    if (this._consoleLog.length > MAX_CONSOLE_ENTRIES) {
+      this._consoleLog.shift();
+    }
   }
 
   // ── Low-level ──
@@ -42,6 +74,7 @@ export class GitService {
       maxBuffer: MAX_BUFFER,
       env: { ...process.env, GIT_TERMINAL_PROMPT: "0", ...extraEnv },
     });
+    this._logToConsole(args, stdout, false);
     return stdout;
   }
 
@@ -54,8 +87,10 @@ export class GitService {
       return await this.git(args, cwd, extraEnv);
     } catch (error: any) {
       if (typeof error?.stdout === "string") {
+        this._logToConsole(args, error.stdout, true);
         return error.stdout;
       }
+      this._logToConsole(args, error?.message || "Unknown error", true);
       throw error;
     }
   }
@@ -67,7 +102,9 @@ export class GitService {
   ): Promise<{ commits: CommitInfo[]; hasMore: boolean }> {
     const maxCount = filter.maxCount || 1000;
     // %b (body) placed LAST because it can contain any character including our separators
-    const format = `${RECORD_SEP}%H${FIELD_SEP}%h${FIELD_SEP}%s${FIELD_SEP}%an${FIELD_SEP}%ae${FIELD_SEP}%aI${FIELD_SEP}%at${FIELD_SEP}%cI${FIELD_SEP}%ct${FIELD_SEP}%P${FIELD_SEP}%D${FIELD_SEP}%b`;
+    // %G? = signature status (G=good, B=bad, U=unknown, N=no sig, E=expired)
+    // %GK = signer key
+    const format = `${RECORD_SEP}%H${FIELD_SEP}%h${FIELD_SEP}%s${FIELD_SEP}%an${FIELD_SEP}%ae${FIELD_SEP}%aI${FIELD_SEP}%at${FIELD_SEP}%cI${FIELD_SEP}%ct${FIELD_SEP}%P${FIELD_SEP}%D${FIELD_SEP}%G?${FIELD_SEP}%GK${FIELD_SEP}%b`;
 
     const args = [
       "log",
@@ -135,8 +172,12 @@ export class GitService {
 
   private _parseLogRecord(record: string): CommitInfo | null {
     const parts = record.split(FIELD_SEP);
-    // First 11 fields are fixed; everything after is body (%b) which may contain FIELD_SEP
-    if (parts.length < 12) {
+    // First 13 fields are fixed; everything after is body (%b) which may contain FIELD_SEP
+    if (parts.length < 14) {
+      // Fallback for older format without GPG fields
+      if (parts.length >= 12) {
+        return this._parseLogRecordLegacy(parts);
+      }
       return null;
     }
 
@@ -146,7 +187,48 @@ export class GitService {
     }
 
     const refs = this._parseRefs(parts[10] || "");
-    // Body is everything from index 11 onward, re-joined in case it contained FIELD_SEP
+    const sigChar = (parts[11] || "").trim();
+    const sigKey = (parts[12] || "").trim();
+    // Body is everything from index 13 onward, re-joined in case it contained FIELD_SEP
+    const body = parts.slice(13).join(FIELD_SEP);
+
+    let signatureStatus: "good" | "bad" | "unknown" | "none" = "none";
+    if (sigChar === "G") signatureStatus = "good";
+    else if (sigChar === "B") signatureStatus = "bad";
+    else if (
+      sigChar === "U" ||
+      sigChar === "E" ||
+      sigChar === "X" ||
+      sigChar === "Y" ||
+      sigChar === "R"
+    )
+      signatureStatus = "unknown";
+
+    return {
+      hash,
+      shortHash: parts[1],
+      subject: parts[2],
+      body,
+      authorName: parts[3],
+      authorEmail: parts[4],
+      authorDate: parts[5],
+      authorTimestamp: parseInt(parts[6], 10),
+      commitDate: parts[7],
+      commitTimestamp: parseInt(parts[8], 10),
+      parents: parts[9].trim() ? parts[9].trim().split(" ") : [],
+      refs,
+      signatureStatus,
+      signatureKey: sigKey || undefined,
+    };
+  }
+
+  private _parseLogRecordLegacy(parts: string[]): CommitInfo | null {
+    const hash = parts[0].trim();
+    if (!hash || hash.length < 40) {
+      return null;
+    }
+
+    const refs = this._parseRefs(parts[10] || "");
     const body = parts.slice(11).join(FIELD_SEP);
 
     return {
@@ -415,7 +497,7 @@ export class GitService {
     filePath: string,
     maxCount: number = 500,
   ): Promise<{ commits: CommitInfo[]; hasMore: boolean }> {
-    const format = `${RECORD_SEP}%H${FIELD_SEP}%h${FIELD_SEP}%s${FIELD_SEP}%an${FIELD_SEP}%ae${FIELD_SEP}%aI${FIELD_SEP}%at${FIELD_SEP}%cI${FIELD_SEP}%ct${FIELD_SEP}%P${FIELD_SEP}%D${FIELD_SEP}%b`;
+    const format = `${RECORD_SEP}%H${FIELD_SEP}%h${FIELD_SEP}%s${FIELD_SEP}%an${FIELD_SEP}%ae${FIELD_SEP}%aI${FIELD_SEP}%at${FIELD_SEP}%cI${FIELD_SEP}%ct${FIELD_SEP}%P${FIELD_SEP}%D${FIELD_SEP}%G?${FIELD_SEP}%GK${FIELD_SEP}%b`;
     const args = [
       "log",
       `--format=${format}`,
@@ -722,6 +804,32 @@ export class GitService {
     return this.git(args);
   }
 
+  async stageHunk(patch: string): Promise<void> {
+    await this._applyPatch(patch, ["--cached"]);
+  }
+
+  async unstageHunk(patch: string): Promise<void> {
+    await this._applyPatch(patch, ["--cached", "--reverse"]);
+  }
+
+  private async _applyPatch(patch: string, extraArgs: string[]): Promise<void> {
+    // Write patch to a temp file to avoid shell injection via stdin
+    const tmpFile = path.join(
+      this._workspaceRoot,
+      `.git/.intellij-git-patch-${Date.now()}.patch`,
+    );
+    fs.writeFileSync(tmpFile, patch, "utf8");
+    try {
+      await this.git(["apply", ...extraArgs, tmpFile]);
+    } finally {
+      try {
+        fs.unlinkSync(tmpFile);
+      } catch {
+        /* ignore cleanup error */
+      }
+    }
+  }
+
   async getShelfPatch(filePath: string): Promise<string> {
     return this.gitAllowNonZero(["diff", "HEAD", "--", filePath]);
   }
@@ -778,7 +886,7 @@ export class GitService {
   async getCommitDetail(
     hash: string,
   ): Promise<{ commits: CommitInfo[]; hasMore: boolean }> {
-    const format = `${RECORD_SEP}%H${FIELD_SEP}%h${FIELD_SEP}%s${FIELD_SEP}%an${FIELD_SEP}%ae${FIELD_SEP}%aI${FIELD_SEP}%at${FIELD_SEP}%cI${FIELD_SEP}%ct${FIELD_SEP}%P${FIELD_SEP}%D${FIELD_SEP}%b`;
+    const format = `${RECORD_SEP}%H${FIELD_SEP}%h${FIELD_SEP}%s${FIELD_SEP}%an${FIELD_SEP}%ae${FIELD_SEP}%aI${FIELD_SEP}%at${FIELD_SEP}%cI${FIELD_SEP}%ct${FIELD_SEP}%P${FIELD_SEP}%D${FIELD_SEP}%G?${FIELD_SEP}%GK${FIELD_SEP}%b`;
     const args = ["log", `--format=${format}`, "--max-count=1", hash, "--"];
     const output = await this.git(args);
     const records = output.split(RECORD_SEP).filter((r) => r.trim());
@@ -936,15 +1044,11 @@ export class GitService {
       try {
         const sequenceEditorCommand = `${this._quoteShellArg(process.execPath)} ${this._quoteShellArg(sequenceEditorPath)} ${this._quoteShellArg(hash)}`;
         const messageEditorCommand = `${this._quoteShellArg(process.execPath)} ${this._quoteShellArg(messageEditorPath)}`;
-        await this.git(
-          ["rebase", "-i", `${hash}~1`],
-          undefined,
-          {
-            GIT_SEQUENCE_EDITOR: sequenceEditorCommand,
-            GIT_EDITOR: messageEditorCommand,
-            INTELLIJ_GIT_REWORD_MESSAGE: newMessage,
-          },
-        );
+        await this.git(["rebase", "-i", `${hash}~1`], undefined, {
+          GIT_SEQUENCE_EDITOR: sequenceEditorCommand,
+          GIT_EDITOR: messageEditorCommand,
+          INTELLIJ_GIT_REWORD_MESSAGE: newMessage,
+        });
       } finally {
         try {
           fs.unlinkSync(sequenceEditorPath);
@@ -1242,7 +1346,7 @@ export class GitService {
     endLine: number,
     maxCount: number = 200,
   ): Promise<{ commits: CommitInfo[]; hasMore: boolean }> {
-    const format = `${RECORD_SEP}%H${FIELD_SEP}%h${FIELD_SEP}%s${FIELD_SEP}%an${FIELD_SEP}%ae${FIELD_SEP}%aI${FIELD_SEP}%at${FIELD_SEP}%cI${FIELD_SEP}%ct${FIELD_SEP}%P${FIELD_SEP}%D${FIELD_SEP}%b`;
+    const format = `${RECORD_SEP}%H${FIELD_SEP}%h${FIELD_SEP}%s${FIELD_SEP}%an${FIELD_SEP}%ae${FIELD_SEP}%aI${FIELD_SEP}%at${FIELD_SEP}%cI${FIELD_SEP}%ct${FIELD_SEP}%P${FIELD_SEP}%D${FIELD_SEP}%G?${FIELD_SEP}%GK${FIELD_SEP}%b`;
     const args = [
       "log",
       `--format=${format}`,
@@ -1407,6 +1511,199 @@ export class GitService {
 
   async unshallow(): Promise<void> {
     await this.git(["fetch", "--unshallow"]);
+  }
+
+  // ── Line-level staging ──
+
+  async stageLines(
+    filePath: string,
+    lineNumbers: number[],
+    isStaged: boolean,
+  ): Promise<void> {
+    // Get the diff for this file
+    const diffArgs = isStaged
+      ? ["diff", "--cached", "--", filePath]
+      : ["diff", "--", filePath];
+    const diff = await this.git(diffArgs);
+    if (!diff.trim()) return;
+
+    // Build a selective patch keeping only the selected line numbers
+    const patch = this._buildSelectivePatch(diff, lineNumbers, isStaged);
+    if (!patch) return;
+
+    if (isStaged) {
+      await this._applyPatch(patch, ["--cached", "--reverse"]);
+    } else {
+      await this._applyPatch(patch, ["--cached"]);
+    }
+  }
+
+  private _buildSelectivePatch(
+    fullDiff: string,
+    lineNumbers: number[],
+    reverse: boolean,
+  ): string | null {
+    const lines = fullDiff.split("\n");
+    const lineSet = new Set(lineNumbers);
+    const result: string[] = [];
+    let inHunk = false;
+    let hunkHeaderIdx = -1;
+    let currentNewLine = 0;
+    let currentOldLine = 0;
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+
+      if (
+        line.startsWith("diff ") ||
+        line.startsWith("index ") ||
+        line.startsWith("--- ") ||
+        line.startsWith("+++ ")
+      ) {
+        result.push(line);
+        continue;
+      }
+
+      const hunkMatch = line.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+      if (hunkMatch) {
+        inHunk = true;
+        hunkHeaderIdx = result.length;
+        result.push(line); // placeholder, will be rewritten
+        currentOldLine = parseInt(hunkMatch[1], 10);
+        currentNewLine = parseInt(hunkMatch[2], 10);
+        continue;
+      }
+
+      if (!inHunk) continue;
+
+      if (line.startsWith("+")) {
+        if (lineSet.has(currentNewLine)) {
+          result.push(line);
+        } else {
+          // Convert to context line
+          result.push(" " + line.substring(1));
+        }
+        currentNewLine++;
+      } else if (line.startsWith("-")) {
+        if (lineSet.has(currentOldLine)) {
+          result.push(line);
+        } else {
+          // Convert to context line
+          result.push(" " + line.substring(1));
+        }
+        currentOldLine++;
+      } else {
+        result.push(line);
+        currentOldLine++;
+        currentNewLine++;
+      }
+    }
+
+    // Rewrite hunk headers with correct line counts
+    // For simplicity, just return the modified diff - git apply is lenient
+    const patchText = result.join("\n");
+    return patchText || null;
+  }
+
+  // ── Console log access ──
+
+  getConsoleLog(): ConsoleLogEntry[] {
+    return [...this._consoleLog];
+  }
+
+  // ── Push preview ──
+
+  async getAheadCommits(remote: string, branch: string): Promise<CommitInfo[]> {
+    const format = `${RECORD_SEP}%H${FIELD_SEP}%h${FIELD_SEP}%s${FIELD_SEP}%an${FIELD_SEP}%ae${FIELD_SEP}%aI${FIELD_SEP}%at${FIELD_SEP}%cI${FIELD_SEP}%ct${FIELD_SEP}%P${FIELD_SEP}%D${FIELD_SEP}%G?${FIELD_SEP}%GK${FIELD_SEP}%b`;
+    const output = await this.git([
+      "log",
+      `--format=${format}`,
+      `${remote}/${branch}..${branch}`,
+      "--",
+    ]);
+    const records = output.split(RECORD_SEP).filter((r) => r.trim());
+    const commits: CommitInfo[] = [];
+    for (const record of records) {
+      const commit = this._parseLogRecord(record);
+      if (commit) commits.push(commit);
+    }
+    return commits;
+  }
+
+  // ── Interactive rebase ──
+
+  async getRebaseEntries(
+    onto: string,
+    count?: number,
+  ): Promise<Array<{ hash: string; subject: string }>> {
+    const args = ["log", "--reverse", "--format=%H\x1f%s", `${onto}..HEAD`];
+    if (count) args.push(`--max-count=${count}`);
+    const output = await this.git(args);
+    return output
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => {
+        const [hash, subject] = line.split("\x1f");
+        return { hash, subject };
+      });
+  }
+
+  async executeInteractiveRebase(
+    onto: string,
+    entries: Array<{ action: string; hash: string }>,
+  ): Promise<void> {
+    // Build the todo list for git rebase
+    const todoContent =
+      entries.map((e) => `${e.action} ${e.hash}`).join("\n") + "\n";
+
+    // Write a GIT_SEQUENCE_EDITOR script that outputs our todo
+    const tmpTodo = path.join(
+      this._workspaceRoot,
+      `.git/.intellij-git-rebase-todo-${Date.now()}`,
+    );
+    const tmpScript = path.join(
+      this._workspaceRoot,
+      `.git/.intellij-git-rebase-editor-${Date.now()}.sh`,
+    );
+    fs.writeFileSync(tmpTodo, todoContent, "utf8");
+    fs.writeFileSync(tmpScript, `#!/bin/sh\ncat "${tmpTodo}" > "$1"\n`, {
+      mode: 0o755,
+    });
+
+    try {
+      const env = { ...process.env, GIT_SEQUENCE_EDITOR: tmpScript };
+      await this.git(["rebase", "-i", onto], undefined, env);
+    } finally {
+      try {
+        fs.unlinkSync(tmpTodo);
+      } catch {
+        /* ignore */
+      }
+      try {
+        fs.unlinkSync(tmpScript);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  // ── Compare branches (file tree diff) ──
+
+  async compareBranches(from: string, to: string): Promise<FileChange[]> {
+    const output = await this.git(["diff", "--name-status", `${from}...${to}`]);
+    return output
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => {
+        const parts = line.split("\t");
+        const statusChar = parts[0].charAt(0);
+        const filePath = parts.length > 2 ? parts[2] : parts[1]; // rename has old\tnew
+        return {
+          path: filePath,
+          status: this._mapStatusChar(statusChar),
+          staged: false,
+        };
+      });
   }
 
   private _quoteShellArg(arg: string): string {

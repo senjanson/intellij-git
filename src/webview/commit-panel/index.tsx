@@ -3,9 +3,23 @@ import {
   ShelfEntry,
   StashEntry,
   OperationState,
+  Changelist,
 } from "../shared/types";
 
 const vscode = acquireVsCodeApi();
+
+// ── Hunk types ──
+interface HunkLine {
+  type: "add" | "del" | "ctx";
+  content: string;
+  newNum?: number;
+  oldNum?: number;
+}
+interface HunkBlock {
+  header: string;
+  lines: HunkLine[];
+  patch: string; // minimal patch to apply this hunk
+}
 
 let state = {
   staged: [] as FileChange[],
@@ -21,6 +35,14 @@ let state = {
   stashes: [] as StashEntry[],
   stashExpanded: true,
   operationState: { type: "none" } as OperationState,
+  // Hunk diff state
+  hunkFile: null as string | null,
+  hunkStaged: false,
+  hunkDiff: null as HunkBlock[] | null,
+  hunkLoading: false,
+  // Feature state
+  changelists: [] as Changelist[],
+  selectedLines: new Set<number>(), // for line-level staging
 };
 
 // Restore state
@@ -88,6 +110,18 @@ window.addEventListener("message", (event) => {
       state.operationState = msg.state;
       renderOperationBanner();
       break;
+    case "file-diff-loaded":
+      state.hunkLoading = false;
+      if (msg.filePath === state.hunkFile) {
+        state.hunkDiff = parseHunks(msg.filePath, msg.diff, msg.staged);
+        state.selectedLines = new Set<number>();
+        renderHunkDiffPanel();
+      }
+      break;
+    case "changelists-loaded":
+      state.changelists = msg.changelists;
+      renderFileLists();
+      break;
   }
 });
 
@@ -109,6 +143,7 @@ function render(): void {
       <div class="commit-panel">
         <div id="operation-banner"></div>
         <div class="file-lists" id="file-lists"></div>
+        <div id="hunk-diff-panel"></div>
         <div class="commit-area">
           <div class="commit-editor-header">
             <span class="commit-editor-title">Commit Message</span>
@@ -145,6 +180,7 @@ function render(): void {
   `;
 
   renderFileLists();
+  renderHunkDiffPanel();
   renderShelf();
   renderStashArea();
   renderOperationBanner();
@@ -154,6 +190,50 @@ function render(): void {
 function renderFileLists(): void {
   const container = document.getElementById("file-lists");
   if (!container) return;
+
+  // Build unstaged section – optionally grouped by changelist
+  let unstagedHtml = "";
+  const changelists = state.changelists;
+  const hasMultipleChangelists = changelists.length > 1;
+
+  if (hasMultipleChangelists) {
+    // Group unstaged files by changelist
+    for (const cl of changelists) {
+      const clFiles = state.unstaged.filter((f) => cl.files.includes(f.path));
+      const isDefault = cl.isDefault;
+      unstagedHtml += `
+        <div class="changelist-group" data-changelist-id="${cl.id}">
+          <div class="changelist-header${isDefault ? " changelist-default" : ""}">
+            <span class="changelist-name">${escapeHtml(cl.name)} (${clFiles.length})</span>
+            <div class="section-actions">
+              <button class="icon-btn btn-stage-changelist" data-changelist-id="${cl.id}" title="Stage All in Changelist"><span class="codicon codicon-add"></span></button>
+            </div>
+          </div>
+          <div class="file-list changelist-file-list">
+            ${clFiles.length === 0 ? '<div class="empty-hint">No files</div>' : clFiles.map((f) => renderFileItem(f, false)).join("")}
+          </div>
+        </div>`;
+    }
+    // Files not in any changelist
+    const assignedFiles = new Set(changelists.flatMap((cl) => cl.files));
+    const unassigned = state.unstaged.filter((f) => !assignedFiles.has(f.path));
+    if (unassigned.length > 0) {
+      unstagedHtml += `
+        <div class="changelist-group">
+          <div class="changelist-header">
+            <span class="changelist-name">Unassigned (${unassigned.length})</span>
+          </div>
+          <div class="file-list changelist-file-list">
+            ${unassigned.map((f) => renderFileItem(f, false)).join("")}
+          </div>
+        </div>`;
+    }
+  } else {
+    unstagedHtml =
+      state.unstaged.length === 0
+        ? '<div class="empty-hint">No unstaged changes</div>'
+        : state.unstaged.map((f) => renderFileItem(f, false)).join("");
+  }
 
   container.innerHTML = `
     <div class="file-section">
@@ -179,11 +259,7 @@ function renderFileLists(): void {
         </div>
       </div>
       <div class="file-list" id="unstaged-list">
-        ${
-          state.unstaged.length === 0
-            ? '<div class="empty-hint">No unstaged changes</div>'
-            : state.unstaged.map((f) => renderFileItem(f, false)).join("")
-        }
+        ${unstagedHtml}
       </div>
     </div>
   `;
@@ -208,12 +284,50 @@ function renderFileLists(): void {
     });
 
     el.addEventListener("click", () => {
-      vscode.postMessage(buildCommitPanelDiffMessage(filePath, isStaged));
+      // Toggle hunk diff panel (IntelliJ-style inline hunk view)
+      if (state.hunkFile === filePath && state.hunkStaged === isStaged) {
+        // Deselect
+        state.hunkFile = null;
+        state.hunkDiff = null;
+        state.hunkLoading = false;
+        renderHunkDiffPanel();
+        // Remove hunk-selected class
+        container
+          .querySelectorAll(".file-item.hunk-selected")
+          .forEach((e) => e.classList.remove("hunk-selected"));
+      } else {
+        // Select and request diff
+        container
+          .querySelectorAll(".file-item.hunk-selected")
+          .forEach((e) => e.classList.remove("hunk-selected"));
+        (el as HTMLElement).classList.add("hunk-selected");
+        state.hunkFile = filePath;
+        state.hunkStaged = isStaged;
+        state.hunkDiff = null;
+        state.hunkLoading = true;
+        renderHunkDiffPanel();
+        vscode.postMessage({
+          type: "get-file-diff",
+          path: filePath,
+          staged: isStaged,
+        });
+      }
     });
 
     el.addEventListener("contextmenu", (e) => {
       e.preventDefault();
       showFileContextMenu(e as MouseEvent, filePath, isStaged);
+    });
+
+    // Drag start for drag-to-shelf
+    el.addEventListener("dragstart", (e) => {
+      const de = e as DragEvent;
+      de.dataTransfer?.setData("text/plain", filePath);
+      de.dataTransfer?.setData("application/x-staged", String(isStaged));
+      (el as HTMLElement).classList.add("dragging");
+    });
+    el.addEventListener("dragend", () => {
+      (el as HTMLElement).classList.remove("dragging");
     });
   });
 
@@ -224,7 +338,281 @@ function renderFileLists(): void {
   document.getElementById("btn-unstage-all")?.addEventListener("click", () => {
     vscode.postMessage({ type: "unstage-all" });
   });
+
+  // Changelist stage-all buttons
+  container.querySelectorAll(".btn-stage-changelist").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const clId = (btn as HTMLElement).dataset.changelistId;
+      const cl = state.changelists.find((c) => c.id === clId);
+      if (cl) {
+        for (const f of cl.files) {
+          vscode.postMessage({ type: "stage-file", path: f });
+        }
+      }
+    });
+  });
 }
+
+// ── Hunk Diff Parser ──
+
+function parseHunks(
+  filePath: string,
+  diffText: string,
+  isStaged: boolean,
+): HunkBlock[] {
+  const hunks: HunkBlock[] = [];
+  if (!diffText.trim()) return hunks;
+
+  const lines = diffText.split("\n");
+
+  // Collect file header lines (before first @@)
+  const fileHeaderLines: string[] = [];
+  let i = 0;
+  while (i < lines.length && !lines[i].startsWith("@@")) {
+    fileHeaderLines.push(lines[i]);
+    i++;
+  }
+  const fileHeader = fileHeaderLines.join("\n");
+
+  while (i < lines.length) {
+    const headerLine = lines[i];
+    if (!headerLine.startsWith("@@")) {
+      i++;
+      continue;
+    }
+
+    const hunkLines: HunkLine[] = [];
+    const rawLines: string[] = [headerLine];
+    i++;
+
+    // Parse @@ -old,count +new,count @@ context
+    const headerMatch = headerLine.match(
+      /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/,
+    );
+    let oldNum = headerMatch ? parseInt(headerMatch[1], 10) : 1;
+    let newNum = headerMatch ? parseInt(headerMatch[3], 10) : 1;
+
+    while (i < lines.length && !lines[i].startsWith("@@")) {
+      const line = lines[i];
+      // Stop at next file diff header
+      if (
+        line.startsWith("diff --git") ||
+        line.startsWith("--- ") ||
+        line.startsWith("+++ ")
+      ) {
+        break;
+      }
+      rawLines.push(line);
+      if (line.startsWith("+")) {
+        hunkLines.push({
+          type: "add",
+          content: line.substring(1),
+          newNum: newNum++,
+        });
+      } else if (line.startsWith("-")) {
+        hunkLines.push({
+          type: "del",
+          content: line.substring(1),
+          oldNum: oldNum++,
+        });
+      } else if (line.startsWith("\\")) {
+        // "\ No newline at end of file" — skip
+      } else {
+        hunkLines.push({
+          type: "ctx",
+          content: line.substring(1),
+          oldNum: oldNum++,
+          newNum: newNum++,
+        });
+      }
+      i++;
+    }
+
+    // Build minimal patch for this single hunk
+    const patch = fileHeader + "\n" + rawLines.join("\n") + "\n";
+
+    hunks.push({
+      header: headerLine,
+      lines: hunkLines,
+      patch,
+    });
+  }
+
+  return hunks;
+}
+
+// ── Hunk Diff Panel ──
+
+function renderHunkDiffPanel(): void {
+  const container = document.getElementById("hunk-diff-panel");
+  if (!container) return;
+
+  if (!state.hunkFile) {
+    container.innerHTML = "";
+    return;
+  }
+
+  const isStaged = state.hunkStaged;
+  const action = isStaged ? "Unstage Hunk" : "Stage Hunk";
+
+  let body = "";
+  if (state.hunkLoading) {
+    body = '<div class="hunk-diff-loading">Loading diff...</div>';
+  } else if (!state.hunkDiff || state.hunkDiff.length === 0) {
+    body = '<div class="hunk-diff-loading">No diff available</div>';
+  } else {
+    body = state.hunkDiff
+      .map((hunk, hunkIdx) => {
+        const linesHtml = hunk.lines
+          .map((ln, lineIdx) => {
+            const cls =
+              ln.type === "add"
+                ? "diff-add"
+                : ln.type === "del"
+                  ? "diff-del"
+                  : "diff-ctx";
+            const sign =
+              ln.type === "add" ? "+" : ln.type === "del" ? "-" : " ";
+            const lineNum =
+              ln.type === "add" ? (ln.newNum ?? "") : (ln.oldNum ?? "");
+            const isChangeLine = ln.type === "add" || ln.type === "del";
+            const lineKey = ln.newNum ?? ln.oldNum ?? lineIdx;
+            const checked = state.selectedLines.has(lineKey);
+            const checkbox = isChangeLine
+              ? `<input type="checkbox" class="line-checkbox" data-hunk="${hunkIdx}" data-line-key="${lineKey}" ${checked ? "checked" : ""}>`
+              : '<span class="line-checkbox-spacer"></span>';
+            return `<div class="diff-line ${cls}">
+              ${checkbox}
+              <span class="diff-line-gutter">${lineNum}</span>
+              <span class="diff-line-sign">${sign}</span>
+              <span class="diff-line-content">${escapeHtml(ln.content)}</span>
+            </div>`;
+          })
+          .join("");
+        return `
+          <div class="diff-hunk">
+            <div class="diff-hunk-header">
+              <span class="diff-hunk-label">${escapeHtml(hunk.header)}</span>
+              <div class="diff-hunk-actions">
+                <button class="hunk-stage-btn" data-hunk-idx="${hunkIdx}">${action}</button>
+              </div>
+            </div>
+            <div class="diff-hunk-lines">${linesHtml}</div>
+          </div>`;
+      })
+      .join("");
+  }
+
+  container.innerHTML = `
+    <div class="hunk-resize-handle" id="hunk-resize-handle"></div>
+    <div class="hunk-diff-panel">
+      <div class="hunk-diff-header">
+        <span class="hunk-diff-filename">${escapeHtml(state.hunkFile)}</span>
+        <div class="hunk-diff-header-actions">
+          <button class="hunk-lines-btn" id="btn-stage-lines" title="${isStaged ? "Unstage Selected Lines" : "Stage Selected Lines"}"
+            style="display:${state.selectedLines.size > 0 ? "inline-flex" : "none"}">
+            <span class="codicon ${isStaged ? "codicon-remove" : "codicon-add"}"></span>
+            ${isStaged ? "Unstage" : "Stage"} Lines (${state.selectedLines.size})
+          </button>
+          <button class="hunk-diff-close" id="btn-hunk-close" title="Close diff">\u00d7</button>
+        </div>
+      </div>
+      <div class="hunk-diff-body">${body}</div>
+    </div>
+  `;
+
+  // Close button
+  document.getElementById("btn-hunk-close")?.addEventListener("click", () => {
+    state.hunkFile = null;
+    state.hunkDiff = null;
+    state.hunkLoading = false;
+    const fileListsEl = document.getElementById("file-lists");
+    fileListsEl
+      ?.querySelectorAll(".file-item.hunk-selected")
+      .forEach((e) => e.classList.remove("hunk-selected"));
+    renderHunkDiffPanel();
+  });
+
+  // Stage/unstage hunk buttons
+  container.querySelectorAll(".hunk-stage-btn").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const idx = parseInt((btn as HTMLElement).dataset.hunkIdx!, 10);
+      const hunk = state.hunkDiff?.[idx];
+      if (!hunk || !state.hunkFile) return;
+      vscode.postMessage({
+        type: isStaged ? "unstage-hunk" : "stage-hunk",
+        path: state.hunkFile,
+        patch: hunk.patch,
+      });
+    });
+  });
+
+  // Line checkboxes for line-level staging
+  container.querySelectorAll(".line-checkbox").forEach((cb) => {
+    cb.addEventListener("change", () => {
+      const key = parseInt((cb as HTMLElement).dataset.lineKey!);
+      if ((cb as HTMLInputElement).checked) {
+        state.selectedLines.add(key);
+      } else {
+        state.selectedLines.delete(key);
+      }
+      // Update the button visibility
+      const btn = document.getElementById("btn-stage-lines");
+      if (btn) {
+        btn.style.display =
+          state.selectedLines.size > 0 ? "inline-flex" : "none";
+        btn.innerHTML = `<span class="codicon ${isStaged ? "codicon-remove" : "codicon-add"}"></span> ${isStaged ? "Unstage" : "Stage"} Lines (${state.selectedLines.size})`;
+      }
+    });
+  });
+
+  // Stage/Unstage selected lines button
+  document.getElementById("btn-stage-lines")?.addEventListener("click", () => {
+    if (!state.hunkFile || state.selectedLines.size === 0) return;
+    const lineNumbers = Array.from(state.selectedLines);
+    vscode.postMessage({
+      type: isStaged ? "unstage-lines" : "stage-lines",
+      filePath: state.hunkFile,
+      lineNumbers,
+    });
+    state.selectedLines = new Set<number>();
+  });
+
+  // Vertical resize for hunk panel
+  setupHunkResize();
+}
+
+function setupHunkResize(): void {
+  const handle = document.getElementById("hunk-resize-handle");
+  if (!handle) return;
+  let startY = 0;
+  let startHeight = 0;
+  const panel = handle.nextElementSibling as HTMLElement | null;
+  if (!panel) return;
+
+  handle.addEventListener("mousedown", (e: Event) => {
+    const me = e as MouseEvent;
+    me.preventDefault();
+    startY = me.clientY;
+    startHeight = panel.offsetHeight;
+    const onMove = (ev: MouseEvent) => {
+      const delta = startY - ev.clientY;
+      const newH = Math.max(80, Math.min(500, startHeight + delta));
+      panel.style.maxHeight = `${newH}px`;
+      panel.style.minHeight = `${newH}px`;
+    };
+    const onUp = () => {
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+    };
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+  });
+}
+
+// ── File Lists ──
 
 function renderFileItem(file: FileChange, isStaged: boolean): string {
   const statusChar = getStatusChar(file.status);
@@ -233,7 +621,7 @@ function renderFileItem(file: FileChange, isStaged: boolean): string {
   const dirPath = file.path.substring(0, file.path.length - fileName.length);
 
   return `
-    <div class="file-item ${statusClass}" data-path="${escapeHtml(file.path)}" data-staged="${isStaged}">
+    <div class="file-item ${statusClass}" data-path="${escapeHtml(file.path)}" data-staged="${isStaged}" draggable="true">
       <span class="file-status-icon">${statusChar}</span>
       <span class="file-type-icon">${getCommitFileIcon(fileName)}</span>
       <span class="file-path" title="${escapeHtml(file.path)}">
@@ -304,10 +692,12 @@ function setupEventHandlers(): void {
   document
     .getElementById("btn-commit-push")
     ?.addEventListener("click", doCommitAndPush);
-  document.getElementById("btn-refresh-status")?.addEventListener("click", () => {
-    vscode.postMessage({ type: "fetch-status" });
-    vscode.postMessage({ type: "fetch-operation-state" });
-  });
+  document
+    .getElementById("btn-refresh-status")
+    ?.addEventListener("click", () => {
+      vscode.postMessage({ type: "fetch-status" });
+      vscode.postMessage({ type: "fetch-operation-state" });
+    });
 }
 
 function doCommit(): void {
@@ -505,6 +895,37 @@ function renderShelf(): void {
       showShelfContextMenu(e as MouseEvent, id);
     });
   });
+
+  // Drag-to-shelf: drop zone on the shelf section
+  const shelfSection = container.querySelector(".shelf-section");
+  if (shelfSection) {
+    shelfSection.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      (shelfSection as HTMLElement).classList.add("shelf-drop-active");
+    });
+    shelfSection.addEventListener("dragleave", () => {
+      (shelfSection as HTMLElement).classList.remove("shelf-drop-active");
+    });
+    shelfSection.addEventListener("drop", (e) => {
+      e.preventDefault();
+      (shelfSection as HTMLElement).classList.remove("shelf-drop-active");
+      const de = e as DragEvent;
+      const filePath = de.dataTransfer?.getData("text/plain");
+      if (filePath) {
+        const name = prompt(
+          "Shelf name:",
+          `Shelf for ${filePath.split("/").pop()}`,
+        );
+        if (name) {
+          vscode.postMessage({
+            type: "shelve-files",
+            filePaths: [filePath],
+            name,
+          });
+        }
+      }
+    });
+  }
 }
 
 // ── File Context Menu ──
@@ -531,7 +952,8 @@ function showFileContextMenu(
     },
     {
       label: "Show Diff",
-      action: () => vscode.postMessage(buildCommitPanelDiffMessage(filePath, isStaged)),
+      action: () =>
+        vscode.postMessage(buildCommitPanelDiffMessage(filePath, isStaged)),
     },
     {
       label: "Revert Changes",
@@ -596,6 +1018,25 @@ function showFileContextMenu(
           staged: isStaged,
         }),
     },
+  );
+
+  // Changelist submenu
+  if (state.changelists.length > 1) {
+    items.push({ label: "─", action: () => {} });
+    for (const cl of state.changelists) {
+      items.push({
+        label: `Move to "${cl.name}"`,
+        action: () =>
+          vscode.postMessage({
+            type: "move-to-changelist",
+            filePath,
+            changelistId: cl.id,
+          }),
+      });
+    }
+  }
+
+  items.push(
     { label: "─", action: () => {} },
     {
       label: "Open Exclude File",
@@ -760,9 +1201,9 @@ function renderOperationBanner(): void {
     revert: "Reverting",
   };
   const label = labels[opType] || opType;
-  const hasConflicts = state.staged.concat(state.unstaged).some(
-    (file) => file.status === "conflicted",
-  );
+  const hasConflicts = state.staged
+    .concat(state.unstaged)
+    .some((file) => file.status === "conflicted");
 
   let buttons = "";
   if (opType === "rebase") {
