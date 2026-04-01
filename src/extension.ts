@@ -82,7 +82,13 @@ export function activate(context: vscode.ExtensionContext): void {
           normalized === "HEAD" ||
           normalized === "packed-refs" ||
           normalized === "COMMIT_EDITMSG" ||
-          normalized.startsWith("refs/")
+          normalized === "MERGE_HEAD" ||
+          normalized === "REBASE_HEAD" ||
+          normalized === "CHERRY_PICK_HEAD" ||
+          normalized === "REVERT_HEAD" ||
+          normalized.startsWith("refs/") ||
+          normalized.startsWith("rebase-merge/") ||
+          normalized.startsWith("rebase-apply/")
         ) {
           debouncedFullRefresh();
         }
@@ -229,6 +235,172 @@ export function activate(context: vscode.ExtensionContext): void {
         setTimeout(() => {
           gitLogProvider.selectCommit(args.hash);
         }, 300);
+      },
+    ),
+
+    // ── Stash commands ──
+    vscode.commands.registerCommand("intellijGit.stashChanges", async () => {
+      const msg = await vscode.window.showInputBox({
+        prompt: "Stash message (optional)",
+        placeHolder: "Enter stash message",
+      });
+      if (msg === undefined) return;
+      try {
+        await gitService.stashPush(msg || undefined);
+        vscode.window.showInformationMessage("Changes stashed");
+        commitPanelProvider.refresh();
+        gitLogProvider.refresh();
+      } catch (e: any) {
+        vscode.window.showErrorMessage(`Stash failed: ${e.message}`);
+      }
+    }),
+    vscode.commands.registerCommand("intellijGit.unstashChanges", async () => {
+      try {
+        const stashes = await gitService.stashList();
+        if (stashes.length === 0) {
+          vscode.window.showInformationMessage("No stashes found");
+          return;
+        }
+        const items = stashes.map((s) => ({
+          label: s.message || `stash@{${s.index}}`,
+          description: s.date,
+          index: s.index,
+        }));
+        const picked = await vscode.window.showQuickPick(items, {
+          placeHolder: "Select stash to pop",
+        });
+        if (!picked) return;
+        await gitService.stashPop(picked.index);
+        vscode.window.showInformationMessage("Stash popped");
+        commitPanelProvider.refresh();
+        gitLogProvider.refresh();
+      } catch (e: any) {
+        vscode.window.showErrorMessage(`Unstash failed: ${e.message}`);
+      }
+    }),
+
+    // ── Merge / Rebase / Cherry-pick abort ──
+    vscode.commands.registerCommand("intellijGit.mergeAbort", async () => {
+      try {
+        await gitService.mergeAbort();
+        vscode.window.showInformationMessage("Merge aborted");
+        gitLogProvider.refresh();
+        commitPanelProvider.refresh();
+      } catch (e: any) {
+        vscode.window.showErrorMessage(`Merge abort failed: ${e.message}`);
+      }
+    }),
+    vscode.commands.registerCommand("intellijGit.rebaseContinue", async () => {
+      try {
+        await gitService.rebaseContinue();
+        vscode.window.showInformationMessage("Rebase continued");
+        gitLogProvider.refresh();
+        commitPanelProvider.refresh();
+      } catch (e: any) {
+        vscode.window.showErrorMessage(
+          `Rebase continue failed: ${e.message}`,
+        );
+      }
+    }),
+    vscode.commands.registerCommand("intellijGit.rebaseAbort", async () => {
+      try {
+        await gitService.rebaseAbort();
+        vscode.window.showInformationMessage("Rebase aborted");
+        gitLogProvider.refresh();
+        commitPanelProvider.refresh();
+      } catch (e: any) {
+        vscode.window.showErrorMessage(`Rebase abort failed: ${e.message}`);
+      }
+    }),
+    vscode.commands.registerCommand("intellijGit.rebaseSkip", async () => {
+      try {
+        await gitService.rebaseSkip();
+        vscode.window.showInformationMessage("Rebase step skipped");
+        gitLogProvider.refresh();
+        commitPanelProvider.refresh();
+      } catch (e: any) {
+        vscode.window.showErrorMessage(`Rebase skip failed: ${e.message}`);
+      }
+    }),
+    vscode.commands.registerCommand(
+      "intellijGit.cherryPickContinue",
+      async () => {
+        try {
+          await gitService.cherryPickContinue();
+          vscode.window.showInformationMessage("Cherry-pick continued");
+          gitLogProvider.refresh();
+          commitPanelProvider.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(
+            `Cherry-pick continue failed: ${e.message}`,
+          );
+        }
+      },
+    ),
+    vscode.commands.registerCommand(
+      "intellijGit.cherryPickAbort",
+      async () => {
+        try {
+          await gitService.cherryPickAbort();
+          vscode.window.showInformationMessage("Cherry-pick aborted");
+          gitLogProvider.refresh();
+          commitPanelProvider.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(
+            `Cherry-pick abort failed: ${e.message}`,
+          );
+        }
+      },
+    ),
+
+    // ── Show block history (line history) ──
+    vscode.commands.registerCommand(
+      "intellijGit.showBlockHistory",
+      async () => {
+        const editor = vscode.window.activeTextEditor;
+        if (!editor) return;
+        const filePath = vscode.workspace.asRelativePath(editor.document.uri);
+        const selection = editor.selection;
+        const startLine = selection.start.line + 1;
+        const endLine = selection.end.line + 1;
+        await vscode.commands.executeCommand("intellijGit.gitLog.focus");
+        setTimeout(() => {
+          gitLogProvider.postToWebview({
+            type: "file-history-mode",
+            filePath: `${filePath} (L${startLine}-L${endLine})`,
+            commits: [],
+          } as any);
+          // Trigger actual block history fetch
+          gitLogProvider.handleBlockHistory(filePath, startLine, endLine);
+        }, 300);
+      },
+    ),
+
+    // ── Cleanup merged branches ──
+    vscode.commands.registerCommand(
+      "intellijGit.cleanupMergedBranches",
+      async () => {
+        try {
+          const merged = await gitService.getMergedBranches();
+          if (merged.length === 0) {
+            vscode.window.showInformationMessage("No merged branches found");
+            return;
+          }
+          const picked = await vscode.window.showQuickPick(
+            merged.map((b) => ({ label: b })),
+            { canPickMany: true, placeHolder: "Select branches to delete" },
+          );
+          if (!picked || picked.length === 0) return;
+          await gitService.deleteMultipleBranches(picked.map((p) => p.label));
+          vscode.window.showInformationMessage(
+            `Deleted ${picked.length} merged branch(es)`,
+          );
+          gitLogProvider.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(
+            `Cleanup failed: ${e.message}`,
+          );
+        }
       },
     ),
   );

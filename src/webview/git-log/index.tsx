@@ -5,6 +5,8 @@ import {
   FileChange,
   LogFilter,
   BranchTreeNode,
+  StashEntry,
+  OperationState,
 } from "../shared/types";
 
 const vscode = acquireVsCodeApi();
@@ -28,6 +30,10 @@ let state = {
   fileViewMode: "tree" as "tree" | "flat",
   fileHistoryMode: false,
   fileHistoryFilePath: "",
+  // Additional state for new features
+  operationState: { type: "none" } as OperationState,
+  stashes: [] as StashEntry[],
+  compareHash: null as string | null, // for compare-two-commits
 };
 
 // Module-level references for virtual scroll
@@ -40,6 +46,8 @@ document.addEventListener("DOMContentLoaded", () => {
   render();
   vscode.postMessage({ type: "webview-ready" });
   vscode.postMessage({ type: "fetch-authors" });
+  vscode.postMessage({ type: "fetch-operation-state" });
+  vscode.postMessage({ type: "fetch-stash-list" });
 });
 
 window.addEventListener("message", (event) => {
@@ -86,6 +94,20 @@ window.addEventListener("message", (event) => {
     case "select-commit":
       selectCommit(msg.hash);
       break;
+    case "operation-state":
+      state.operationState = msg.state;
+      renderOperationBanner();
+      break;
+    case "stash-list-loaded":
+      state.stashes = msg.entries;
+      renderStashSection();
+      break;
+    case "compare-commits-loaded":
+      showCompareResult(msg.hash1, msg.hash2, msg.files);
+      break;
+    case "conflict-files-loaded":
+      showConflictFiles(msg.files);
+      break;
   }
 });
 
@@ -112,9 +134,11 @@ function render(): void {
             placeholder="Search branches..." value="${escapeHtml(state.branchSearchText)}">
         </div>
         <div class="branch-tree" id="branch-tree"></div>
+        <div id="stash-section"></div>
       </div>
       <div class="resize-handle" id="resize-left"></div>
       <div class="commit-list-panel">
+        <div id="operation-banner"></div>
         ${renderFilterToolbar()}
         <div class="commit-list" id="commit-list"></div>
       </div>
@@ -131,6 +155,8 @@ function render(): void {
   renderBranchTree();
   renderCommitList();
   setupResizeHandles();
+  renderOperationBanner();
+  renderStashSection();
 }
 
 function renderFilterToolbar(): string {
@@ -482,7 +508,11 @@ function renderBranchTree(): void {
       const name = (el as HTMLElement).dataset.branch;
       const nodeType = (el as HTMLElement).dataset.nodeType;
       if (name && name !== "__all__" && nodeType !== "group") {
-        showBranchContextMenu(e as MouseEvent, name);
+        if (nodeType === "tag") {
+          showTagContextMenu(e as MouseEvent, name);
+        } else {
+          showBranchContextMenu(e as MouseEvent, name);
+        }
       }
     });
   });
@@ -925,7 +955,9 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
   const commit = state.commits.find((c) => c.hash === hash);
   if (!commit) return;
 
-  const items = [
+  const isHead = commit.refs.some((r) => r.type === "head");
+
+  const items: { label: string; action: () => void }[] = [
     {
       label: "Copy Commit Hash",
       action: () =>
@@ -959,7 +991,27 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
         }
       },
     },
-    { label: "─", action: () => {} },
+  ];
+
+  // Compare Two Commits
+  if (state.compareHash && state.compareHash !== hash) {
+    items.push({
+      label: `Compare with ${state.compareHash.substring(0, 8)}`,
+      action: () => {
+        vscode.postMessage({ type: "compare-two-commits", hash1: state.compareHash!, hash2: hash });
+        state.compareHash = null;
+      },
+    });
+  }
+  items.push({
+    label: "Select for Compare",
+    action: () => {
+      state.compareHash = hash;
+    },
+  });
+
+  items.push({ label: "─", action: () => {} });
+  items.push(
     {
       label: "Create Branch from Here...",
       action: () =>
@@ -969,7 +1021,10 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
       label: "Checkout This Commit",
       action: () => vscode.postMessage({ type: "checkout-branch", name: hash }),
     },
-    { label: "─", action: () => {} },
+  );
+
+  items.push({ label: "─", action: () => {} });
+  items.push(
     {
       label: "Cherry-Pick",
       action: () => vscode.postMessage({ type: "cherry-pick", hash }),
@@ -978,7 +1033,40 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
       label: "Revert Commit",
       action: () => vscode.postMessage({ type: "revert-commit", hash }),
     },
-    { label: "─", action: () => {} },
+  );
+
+  // HEAD-specific actions
+  if (isHead) {
+    items.push({ label: "─", action: () => {} });
+    items.push({
+      label: "Uncommit (Undo Last Commit)",
+      action: () => vscode.postMessage({ type: "uncommit" }),
+    });
+  }
+
+  // Rewrite actions
+  items.push({ label: "─", action: () => {} });
+  items.push(
+    {
+      label: "Reword Commit Message...",
+      action: () => vscode.postMessage({ type: "reword-commit", hash }),
+    },
+    {
+      label: "Drop Commit",
+      action: () => {
+        if (confirm(`Drop commit ${commit.shortHash}? This rewrites history.`)) {
+          vscode.postMessage({ type: "drop-commit", hash });
+        }
+      },
+    },
+    {
+      label: "Fixup to This Commit",
+      action: () => vscode.postMessage({ type: "fixup-commit", hash }),
+    },
+  );
+
+  items.push({ label: "─", action: () => {} });
+  items.push(
     {
       label: "Reset Current Branch → Soft",
       action: () =>
@@ -994,91 +1082,174 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
       action: () =>
         vscode.postMessage({ type: "reset-to-commit", hash, mode: "hard" }),
     },
-    { label: "─", action: () => {} },
+  );
+
+  items.push({ label: "─", action: () => {} });
+  items.push(
     {
       label: "Create Tag...",
       action: () => vscode.postMessage({ type: "new-tag-at-commit", hash }),
     },
-  ];
+    {
+      label: "Push Up To This Commit...",
+      action: () =>
+        vscode.postMessage({ type: "push-up-to-commit", hash, remote: "origin" }),
+    },
+    {
+      label: "Create Patch from Commit",
+      action: () =>
+        vscode.postMessage({ type: "create-patch-from-commit", hash }),
+    },
+  );
+
+  // Browser integration
+  items.push({ label: "─", action: () => {} });
+  items.push(
+    {
+      label: "Open in Browser",
+      action: () => vscode.postMessage({ type: "open-in-browser", hash }),
+    },
+    {
+      label: "Copy Web Link",
+      action: () => vscode.postMessage({ type: "copy-web-link", hash }),
+    },
+  );
 
   showContextMenu(e.clientX, e.clientY, items);
 }
 
 function showBranchContextMenu(e: MouseEvent, branchName: string): void {
   removeContextMenu();
-  const items = [
-    {
-      label: "Checkout",
-      action: () =>
-        vscode.postMessage({ type: "checkout-branch", name: branchName }),
-    },
-    {
-      label: `New Branch from '${branchName}'...`,
-      action: () =>
-        vscode.postMessage({
-          type: "new-branch-from-branch",
-          from: branchName,
-        }),
-    },
-    { label: "─", action: () => {} },
-    {
-      label: "Rename Branch...",
-      action: () =>
-        vscode.postMessage({ type: "rename-branch-dialog", name: branchName }),
-    },
-    {
-      label: "Merge into Current",
-      action: () => {
-        if (confirm(`Merge '${branchName}' into current branch?`)) {
-          vscode.postMessage({ type: "merge-branch", name: branchName });
-        }
+  const isRemote = state.branches.find((b) => b.name === branchName)?.remote;
+  const items: { label: string; action: () => void }[] = [];
+
+  if (isRemote) {
+    // Remote branch context menu
+    items.push(
+      {
+        label: "Checkout (create local branch)",
+        action: () =>
+          vscode.postMessage({ type: "checkout-branch", name: branchName }),
       },
-    },
-    {
-      label: "Rebase Current onto This",
-      action: () => {
-        if (confirm(`Rebase current branch onto '${branchName}'?`)) {
-          vscode.postMessage({ type: "rebase-onto", name: branchName });
-        }
+      {
+        label: `New Branch from '${branchName}'...`,
+        action: () =>
+          vscode.postMessage({
+            type: "new-branch-from-branch",
+            from: branchName,
+          }),
       },
-    },
-    { label: "─", action: () => {} },
-    {
-      label: "Compare with Current",
-      action: () =>
-        vscode.postMessage({ type: "compare-with-current", name: branchName }),
-    },
-    {
-      label: "Push Branch",
-      action: () =>
-        vscode.postMessage({
-          type: "push-branch",
-          name: branchName,
-          remote: "origin",
-          force: false,
-          setUpstream: false,
-        }),
-    },
-    {
-      label: "Set as Upstream",
-      action: () =>
-        vscode.postMessage({
-          type: "set-upstream",
-          branch: branchName,
-          upstream: "origin/" + branchName,
-        }),
-    },
-    { label: "─", action: () => {} },
-    {
-      label: "Delete Branch",
-      action: () =>
-        vscode.postMessage({
-          type: "delete-branch",
-          name: branchName,
-          force: false,
-        }),
-    },
-  ];
+      { label: "─", action: () => {} },
+      {
+        label: "Merge into Current",
+        action: () => {
+          if (confirm(`Merge '${branchName}' into current branch?`)) {
+            vscode.postMessage({ type: "merge-branch", name: branchName });
+          }
+        },
+      },
+      {
+        label: "Rebase Current onto This",
+        action: () => {
+          if (confirm(`Rebase current branch onto '${branchName}'?`)) {
+            vscode.postMessage({ type: "rebase-onto", name: branchName });
+          }
+        },
+      },
+      { label: "─", action: () => {} },
+      {
+        label: "Compare with Current",
+        action: () =>
+          vscode.postMessage({ type: "compare-with-current", name: branchName }),
+      },
+      { label: "─", action: () => {} },
+      {
+        label: "Delete Remote Branch",
+        action: () => {
+          const remote = isRemote || "origin";
+          const shortName = branchName.replace(/^[^/]+\//, "");
+          if (confirm(`Delete remote branch '${shortName}' from '${remote}'?`)) {
+            vscode.postMessage({ type: "delete-remote-branch", name: shortName, remote });
+          }
+        },
+      },
+    );
+  } else {
+    // Local branch context menu
+    items.push(
+      {
+        label: "Checkout",
+        action: () =>
+          vscode.postMessage({ type: "checkout-branch", name: branchName }),
+      },
+      {
+        label: `New Branch from '${branchName}'...`,
+        action: () =>
+          vscode.postMessage({
+            type: "new-branch-from-branch",
+            from: branchName,
+          }),
+      },
+      { label: "─", action: () => {} },
+      {
+        label: "Rename Branch...",
+        action: () =>
+          vscode.postMessage({ type: "rename-branch-dialog", name: branchName }),
+      },
+      {
+        label: "Merge into Current",
+        action: () => {
+          if (confirm(`Merge '${branchName}' into current branch?`)) {
+            vscode.postMessage({ type: "merge-branch", name: branchName });
+          }
+        },
+      },
+      {
+        label: "Rebase Current onto This",
+        action: () => {
+          if (confirm(`Rebase current branch onto '${branchName}'?`)) {
+            vscode.postMessage({ type: "rebase-onto", name: branchName });
+          }
+        },
+      },
+      { label: "─", action: () => {} },
+      {
+        label: "Compare with Current",
+        action: () =>
+          vscode.postMessage({ type: "compare-with-current", name: branchName }),
+      },
+      {
+        label: "Push Branch",
+        action: () =>
+          vscode.postMessage({
+            type: "push-branch",
+            name: branchName,
+            remote: "origin",
+            force: false,
+            setUpstream: false,
+          }),
+      },
+      {
+        label: "Set as Upstream",
+        action: () =>
+          vscode.postMessage({
+            type: "set-upstream",
+            branch: branchName,
+            upstream: "origin/" + branchName,
+          }),
+      },
+      { label: "─", action: () => {} },
+      {
+        label: "Delete Branch",
+        action: () =>
+          vscode.postMessage({
+            type: "delete-branch",
+            name: branchName,
+            force: false,
+          }),
+      },
+    );
+  }
   showContextMenu(e.clientX, e.clientY, items);
 }
 
@@ -1369,6 +1540,290 @@ function debounce<T extends (...args: any[]) => void>(fn: T, ms: number): T {
     clearTimeout(timer);
     timer = setTimeout(() => fn(...args), ms);
   }) as unknown as T;
+}
+
+// ── Operation State Banner ──
+
+function renderOperationBanner(): void {
+  const container = document.getElementById("operation-banner");
+  if (!container) return;
+
+  if (state.operationState.type === "none") {
+    container.innerHTML = "";
+    return;
+  }
+
+  const opType = state.operationState.type;
+  const detail = state.operationState.detail || "";
+  const labels: Record<string, string> = {
+    merge: "Merging",
+    rebase: "Rebasing",
+    "cherry-pick": "Cherry-Picking",
+    revert: "Reverting",
+  };
+  const label = labels[opType] || opType;
+
+  let buttons = "";
+  if (opType === "rebase") {
+    buttons = `
+      <button class="op-btn" id="op-continue">Continue</button>
+      <button class="op-btn" id="op-skip">Skip</button>
+      <button class="op-btn op-btn-danger" id="op-abort">Abort</button>
+    `;
+  } else if (opType === "cherry-pick") {
+    buttons = `
+      <button class="op-btn" id="op-continue">Continue</button>
+      <button class="op-btn op-btn-danger" id="op-abort">Abort</button>
+    `;
+  } else if (opType === "merge") {
+    buttons = `<button class="op-btn op-btn-danger" id="op-abort">Abort Merge</button>`;
+  } else if (opType === "revert") {
+    buttons = `<button class="op-btn op-btn-danger" id="op-abort">Abort Revert</button>`;
+  }
+
+  container.innerHTML = `
+    <div class="operation-banner op-${opType}">
+      <span class="op-label">⚠ ${label}${detail ? ": " + escapeHtml(detail) : ""} in progress</span>
+      <div class="op-actions">${buttons}</div>
+    </div>
+  `;
+
+  document.getElementById("op-continue")?.addEventListener("click", () => {
+    vscode.postMessage({ type: `${opType}-continue` as any });
+  });
+  document.getElementById("op-skip")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "rebase-skip" });
+  });
+  document.getElementById("op-abort")?.addEventListener("click", () => {
+    vscode.postMessage({ type: `${opType}-abort` as any });
+  });
+}
+
+// ── Stash Section (in branch panel) ──
+
+function renderStashSection(): void {
+  const container = document.getElementById("stash-section");
+  if (!container) return;
+
+  if (state.stashes.length === 0) {
+    container.innerHTML = `
+      <div class="stash-section">
+        <div class="section-header">
+          <span class="section-title">Stashes (0)</span>
+          <button class="icon-btn" id="btn-stash-push" title="Stash Changes">+</button>
+        </div>
+      </div>
+    `;
+  } else {
+    container.innerHTML = `
+      <div class="stash-section">
+        <div class="section-header">
+          <span class="section-title">Stashes (${state.stashes.length})</span>
+          <div class="section-actions">
+            <button class="icon-btn" id="btn-stash-push" title="Stash Changes">+</button>
+            <button class="icon-btn" id="btn-stash-clear" title="Clear All Stashes">×</button>
+          </div>
+        </div>
+        <div class="stash-list">
+          ${state.stashes.map((s) => `
+            <div class="stash-entry" data-index="${s.index}">
+              <span class="stash-name" title="${escapeHtml(s.message)}">${escapeHtml(s.message || `stash@{${s.index}}`)}</span>
+              <div class="stash-actions">
+                <button class="icon-btn stash-apply-btn" data-index="${s.index}" title="Apply">⤓</button>
+                <button class="icon-btn stash-pop-btn" data-index="${s.index}" title="Pop">↩</button>
+                <button class="icon-btn stash-drop-btn" data-index="${s.index}" title="Drop">×</button>
+              </div>
+            </div>
+          `).join("")}
+        </div>
+      </div>
+    `;
+  }
+
+  // Stash push
+  document.getElementById("btn-stash-push")?.addEventListener("click", () => {
+    const message = prompt("Stash message (optional):");
+    if (message !== null) {
+      vscode.postMessage({ type: "stash-push", message: message || undefined });
+    }
+  });
+
+  // Stash clear
+  document.getElementById("btn-stash-clear")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "stash-clear" });
+  });
+
+  // Individual stash actions
+  container.querySelectorAll(".stash-apply-btn").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const index = parseInt((el as HTMLElement).dataset.index!, 10);
+      vscode.postMessage({ type: "stash-apply", index });
+    });
+  });
+
+  container.querySelectorAll(".stash-pop-btn").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const index = parseInt((el as HTMLElement).dataset.index!, 10);
+      vscode.postMessage({ type: "stash-pop", index });
+    });
+  });
+
+  container.querySelectorAll(".stash-drop-btn").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const index = parseInt((el as HTMLElement).dataset.index!, 10);
+      vscode.postMessage({ type: "stash-drop", index });
+    });
+  });
+
+  // Stash entry context menu
+  container.querySelectorAll(".stash-entry").forEach((el) => {
+    el.addEventListener("contextmenu", (ev) => {
+      ev.preventDefault();
+      const index = parseInt((el as HTMLElement).dataset.index!, 10);
+      showStashContextMenu(ev as MouseEvent, index);
+    });
+  });
+}
+
+function showStashContextMenu(e: MouseEvent, index: number): void {
+  removeContextMenu();
+  const items = [
+    {
+      label: "Apply Stash",
+      action: () => vscode.postMessage({ type: "stash-apply", index }),
+    },
+    {
+      label: "Pop Stash",
+      action: () => vscode.postMessage({ type: "stash-pop", index }),
+    },
+    { label: "─", action: () => {} },
+    {
+      label: "Drop Stash",
+      action: () => {
+        if (confirm("Drop this stash entry?")) {
+          vscode.postMessage({ type: "stash-drop", index });
+        }
+      },
+    },
+  ];
+  showContextMenu(e.clientX, e.clientY, items);
+}
+
+// ── Tag Context Menu ──
+
+function showTagContextMenu(e: MouseEvent, tagName: string): void {
+  removeContextMenu();
+  const items = [
+    {
+      label: "Checkout Tag",
+      action: () =>
+        vscode.postMessage({ type: "checkout-branch", name: tagName }),
+    },
+    { label: "─", action: () => {} },
+    {
+      label: "Push Tag to Remote",
+      action: () =>
+        vscode.postMessage({ type: "push-tag", name: tagName, remote: "origin" }),
+    },
+    {
+      label: "Push All Tags",
+      action: () =>
+        vscode.postMessage({ type: "push-all-tags", remote: "origin" }),
+    },
+    { label: "─", action: () => {} },
+    {
+      label: "Delete Tag",
+      action: () => {
+        if (confirm(`Delete tag '${tagName}'?`)) {
+          vscode.postMessage({ type: "delete-tag", name: tagName });
+        }
+      },
+    },
+  ];
+  showContextMenu(e.clientX, e.clientY, items);
+}
+
+// ── Compare Result ──
+
+function showCompareResult(hash1: string, hash2: string, files: FileChange[]): void {
+  const container = document.getElementById("commit-detail");
+  if (!container) return;
+  container.innerHTML = `
+    <div class="detail-meta">
+      <div class="detail-subject">Comparing ${hash1.substring(0, 8)} ↔ ${hash2.substring(0, 8)}</div>
+      <div class="detail-info">
+        <span>${files.length} file(s) changed</span>
+      </div>
+    </div>
+    <div class="detail-files">
+      <div class="files-header">
+        <span class="files-title">Changed Files (${files.length})</span>
+      </div>
+      <div class="file-tree" id="file-tree">
+        ${renderFlatFileList(files)}
+      </div>
+    </div>
+  `;
+
+  container.querySelectorAll(".file-node").forEach((el) => {
+    el.addEventListener("click", () => {
+      const filePath = (el as HTMLElement).dataset.path!;
+      vscode.postMessage({
+        type: "open-diff",
+        hash: hash1 + ".." + hash2,
+        filePath,
+      });
+    });
+  });
+}
+
+// ── Conflict Files ──
+
+function showConflictFiles(files: FileChange[]): void {
+  if (files.length === 0) return;
+  const container = document.getElementById("commit-detail");
+  if (!container) return;
+  container.innerHTML = `
+    <div class="detail-meta">
+      <div class="detail-subject">⚠ Conflict Files</div>
+      <div class="detail-info">
+        <span>${files.length} conflicted file(s)</span>
+      </div>
+    </div>
+    <div class="detail-files">
+      <div class="file-tree" id="file-tree">
+        ${files.map((f) => `
+          <div class="file-node file-status-conflicted" data-path="${escapeHtml(f.path)}">
+            <span class="file-icon">⚠</span>
+            <span class="file-name">${escapeHtml(f.path)}</span>
+            <div class="conflict-actions">
+              <button class="btn-xs" data-action="theirs" data-path="${escapeHtml(f.path)}">Accept Theirs</button>
+              <button class="btn-xs" data-action="yours" data-path="${escapeHtml(f.path)}">Accept Yours</button>
+            </div>
+          </div>
+        `).join("")}
+      </div>
+    </div>
+  `;
+
+  container.querySelectorAll("[data-action='theirs']").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const path = (el as HTMLElement).dataset.path!;
+      vscode.postMessage({ type: "accept-theirs", path });
+    });
+  });
+
+  container.querySelectorAll("[data-action='yours']").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const path = (el as HTMLElement).dataset.path!;
+      vscode.postMessage({ type: "accept-yours", path });
+    });
+  });
 }
 
 // ── New Helper Functions ──

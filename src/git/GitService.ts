@@ -764,4 +764,569 @@ export class GitService {
     }
     return "";
   }
+
+  // ── Stash ──
+
+  async stashList(): Promise<StashEntry[]> {
+    try {
+      const output = await this.git([
+        "stash",
+        "list",
+        "--format=%gd\x1f%H\x1f%s\x1f%aI",
+      ]);
+      return output
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => {
+          const [ref, hash, message, date] = line.split("\x1f");
+          const indexMatch = ref.match(/stash@\{(\d+)\}/);
+          return {
+            index: indexMatch ? parseInt(indexMatch[1], 10) : 0,
+            ref,
+            hash,
+            message,
+            date,
+          };
+        });
+    } catch {
+      return [];
+    }
+  }
+
+  async stashPush(message?: string, filePaths?: string[]): Promise<void> {
+    const args = ["stash", "push"];
+    if (message) {
+      args.push("-m", message);
+    }
+    if (filePaths && filePaths.length > 0) {
+      args.push("--", ...filePaths);
+    }
+    await this.git(args);
+  }
+
+  async stashPop(index: number = 0): Promise<void> {
+    await this.git(["stash", "pop", `stash@{${index}}`]);
+  }
+
+  async stashApply(index: number = 0): Promise<void> {
+    await this.git(["stash", "apply", `stash@{${index}}`]);
+  }
+
+  async stashDrop(index: number): Promise<void> {
+    await this.git(["stash", "drop", `stash@{${index}}`]);
+  }
+
+  async stashClear(): Promise<void> {
+    await this.git(["stash", "clear"]);
+  }
+
+  async stashShow(index: number = 0): Promise<FileChange[]> {
+    const output = await this.git([
+      "stash",
+      "show",
+      "--name-status",
+      `stash@{${index}}`,
+    ]);
+    return this._parseNameStatus(output, false);
+  }
+
+  // ── Uncommit / Reword / Squash / Drop  ──
+
+  async uncommit(): Promise<void> {
+    await this.git(["reset", "--soft", "HEAD~1"]);
+  }
+
+  async rewordCommit(hash: string, newMessage: string): Promise<void> {
+    // For HEAD commit, use amend
+    const headHash = (await this.git(["rev-parse", "HEAD"])).trim();
+    if (hash === headHash) {
+      await this.git(["commit", "--amend", "-m", newMessage]);
+    } else {
+      // Use interactive rebase with env var to set editor
+      const script = `#!/bin/sh\necho "${newMessage.replace(/"/g, '\\"').replace(/\n/g, "\\n")}" > "$1"\n`;
+      const scriptPath = path.join(
+        this._workspaceRoot,
+        ".git",
+        "intellij-git-reword.sh",
+      );
+      fs.writeFileSync(scriptPath, script, { mode: 0o755 });
+      try {
+        await this.git([
+          "-c",
+          `sequence.editor=sed -i '' 's/^pick ${hash.substring(0, 7)}/reword ${hash.substring(0, 7)}/'`,
+          "rebase",
+          "-i",
+          `${hash}~1`,
+        ]);
+      } finally {
+        try {
+          fs.unlinkSync(scriptPath);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+
+  async squashCommits(
+    hashes: string[],
+    message?: string,
+  ): Promise<void> {
+    if (hashes.length < 2) {
+      throw new Error("Need at least 2 commits to squash");
+    }
+    // Sort by commit order (oldest first)
+    const oldest = hashes[hashes.length - 1];
+    await this.git(["reset", "--soft", `${oldest}`]);
+    if (message) {
+      await this.git(["commit", "-m", message]);
+    } else {
+      await this.git(["commit", "--reuse-message", `${hashes[0]}`]);
+    }
+  }
+
+  async dropCommit(hash: string): Promise<void> {
+    await this.git(["rebase", "--onto", `${hash}~1`, hash]);
+  }
+
+  async fixupCommit(hash: string): Promise<void> {
+    await this.git(["commit", "--fixup", hash]);
+  }
+
+  // ── Cherry-pick / Rebase / Merge continuations ──
+
+  async cherryPickContinue(): Promise<void> {
+    await this.git(["cherry-pick", "--continue"]);
+  }
+
+  async cherryPickAbort(): Promise<void> {
+    await this.git(["cherry-pick", "--abort"]);
+  }
+
+  async rebaseContinue(): Promise<void> {
+    await this.git(["rebase", "--continue"]);
+  }
+
+  async rebaseAbort(): Promise<void> {
+    await this.git(["rebase", "--abort"]);
+  }
+
+  async rebaseSkip(): Promise<void> {
+    await this.git(["rebase", "--skip"]);
+  }
+
+  async mergeAbort(): Promise<void> {
+    await this.git(["merge", "--abort"]);
+  }
+
+  async revertAbort(): Promise<void> {
+    await this.git(["revert", "--abort"]);
+  }
+
+  // ── Tags (extended) ──
+
+  async createAnnotatedTag(
+    name: string,
+    hash: string,
+    message: string,
+  ): Promise<void> {
+    await this.git(["tag", "-a", name, hash, "-m", message]);
+  }
+
+  async deleteTag(name: string): Promise<void> {
+    await this.git(["tag", "-d", name]);
+  }
+
+  async pushTag(tagName: string, remote: string = "origin"): Promise<void> {
+    await this.git(["push", remote, `refs/tags/${tagName}`]);
+  }
+
+  async pushAllTags(remote: string = "origin"): Promise<void> {
+    await this.git(["push", remote, "--tags"]);
+  }
+
+  async deleteRemoteTag(
+    tagName: string,
+    remote: string = "origin",
+  ): Promise<void> {
+    await this.git(["push", remote, "--delete", `refs/tags/${tagName}`]);
+  }
+
+  // ── Remotes ──
+
+  async getRemoteUrls(): Promise<
+    { name: string; fetchUrl: string; pushUrl: string }[]
+  > {
+    const output = await this.git(["remote", "-v"]);
+    const remotes = new Map<
+      string,
+      { fetchUrl: string; pushUrl: string }
+    >();
+    for (const line of output.split("\n").filter(Boolean)) {
+      const match = line.match(/^(\S+)\s+(\S+)\s+\((\w+)\)$/);
+      if (match) {
+        const [, name, url, type] = match;
+        if (!remotes.has(name)) {
+          remotes.set(name, { fetchUrl: "", pushUrl: "" });
+        }
+        const entry = remotes.get(name)!;
+        if (type === "fetch") {
+          entry.fetchUrl = url;
+        } else {
+          entry.pushUrl = url;
+        }
+      }
+    }
+    return Array.from(remotes.entries()).map(([name, urls]) => ({
+      name,
+      ...urls,
+    }));
+  }
+
+  async addRemote(name: string, url: string): Promise<void> {
+    await this.git(["remote", "add", name, url]);
+  }
+
+  async removeRemote(name: string): Promise<void> {
+    await this.git(["remote", "remove", name]);
+  }
+
+  async renameRemote(oldName: string, newName: string): Promise<void> {
+    await this.git(["remote", "rename", oldName, newName]);
+  }
+
+  async setRemoteUrl(name: string, url: string): Promise<void> {
+    await this.git(["remote", "set-url", name, url]);
+  }
+
+  // ── Operation State ──
+
+  getOperationState(): {
+    type: "none" | "merge" | "rebase" | "cherry-pick" | "revert";
+    detail?: string;
+  } {
+    const gitDir = path.join(this._workspaceRoot, ".git");
+    if (fs.existsSync(path.join(gitDir, "MERGE_HEAD"))) {
+      return { type: "merge" };
+    }
+    if (
+      fs.existsSync(path.join(gitDir, "rebase-merge")) ||
+      fs.existsSync(path.join(gitDir, "rebase-apply"))
+    ) {
+      let detail: string | undefined;
+      try {
+        const msgPath = path.join(
+          gitDir,
+          "rebase-merge",
+          "message",
+        );
+        if (fs.existsSync(msgPath)) {
+          detail = fs.readFileSync(msgPath, "utf-8").trim();
+        }
+      } catch {
+        /* ignore */
+      }
+      return { type: "rebase", detail };
+    }
+    if (fs.existsSync(path.join(gitDir, "CHERRY_PICK_HEAD"))) {
+      return { type: "cherry-pick" };
+    }
+    if (fs.existsSync(path.join(gitDir, "REVERT_HEAD"))) {
+      return { type: "revert" };
+    }
+    return { type: "none" };
+  }
+
+  // ── Conflict Files ──
+
+  async getConflictFiles(): Promise<FileChange[]> {
+    const output = await this.git(["diff", "--name-only", "--diff-filter=U"]);
+    return output
+      .split("\n")
+      .filter(Boolean)
+      .map((p) => ({
+        path: p.trim(),
+        status: "conflicted" as FileStatus,
+        staged: false,
+      }));
+  }
+
+  async acceptTheirs(filePath: string): Promise<void> {
+    await this.git(["checkout", "--theirs", "--", filePath]);
+    await this.git(["add", "--", filePath]);
+  }
+
+  async acceptYours(filePath: string): Promise<void> {
+    await this.git(["checkout", "--ours", "--", filePath]);
+    await this.git(["add", "--", filePath]);
+  }
+
+  // ── Compare two commits ──
+
+  async compareCommits(
+    hash1: string,
+    hash2: string,
+  ): Promise<FileChange[]> {
+    const output = await this.git([
+      "diff",
+      "--name-status",
+      "-M",
+      hash1,
+      hash2,
+    ]);
+    return this._parseNameStatus(output, false);
+  }
+
+  // ── Cleanup merged branches ──
+
+  async getMergedBranches(): Promise<string[]> {
+    const output = await this.git(["branch", "--merged"]);
+    return output
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => line.replace(/^\*?\s+/, "").trim())
+      .filter(
+        (name) =>
+          name !== "" && name !== "main" && name !== "master" && name !== "develop",
+      );
+  }
+
+  async deleteMultipleBranches(branches: string[]): Promise<void> {
+    if (branches.length === 0) return;
+    await this.git(["branch", "-d", ...branches]);
+  }
+
+  // ── Push up to commit ──
+
+  async pushUpToCommit(
+    hash: string,
+    remote: string = "origin",
+    branch?: string,
+  ): Promise<void> {
+    const currentBranch =
+      branch || (await this.getCurrentBranch());
+    await this.git(["push", remote, `${hash}:refs/heads/${currentBranch}`]);
+  }
+
+  // ── Patch ──
+
+  async createPatch(filePaths?: string[], staged?: boolean): Promise<string> {
+    const args = ["diff"];
+    if (staged) {
+      args.push("--cached");
+    }
+    if (filePaths && filePaths.length > 0) {
+      args.push("--", ...filePaths);
+    }
+    return this.git(args);
+  }
+
+  async createPatchFromCommit(hash: string): Promise<string> {
+    return this.git(["format-patch", "-1", hash, "--stdout"]);
+  }
+
+  async applyPatch(patchContent: string): Promise<void> {
+    const tmpPath = path.join(
+      this._workspaceRoot,
+      ".git",
+      `tmp_patch_${Date.now()}.patch`,
+    );
+    fs.writeFileSync(tmpPath, patchContent, "utf-8");
+    try {
+      await this.git(["apply", tmpPath]);
+    } finally {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  // ── Code Block History ──
+
+  async getBlockHistory(
+    filePath: string,
+    startLine: number,
+    endLine: number,
+    maxCount: number = 200,
+  ): Promise<{ commits: CommitInfo[]; hasMore: boolean }> {
+    const format = `${RECORD_SEP}%H${FIELD_SEP}%h${FIELD_SEP}%s${FIELD_SEP}%an${FIELD_SEP}%ae${FIELD_SEP}%aI${FIELD_SEP}%at${FIELD_SEP}%cI${FIELD_SEP}%ct${FIELD_SEP}%P${FIELD_SEP}%D${FIELD_SEP}%b`;
+    const args = [
+      "log",
+      `--format=${format}`,
+      `-L${startLine},${endLine}:${filePath}`,
+      `--max-count=${maxCount + 1}`,
+    ];
+
+    const output = await this.git(args);
+    const records = output.split(RECORD_SEP).filter((r) => r.trim());
+
+    const commits: CommitInfo[] = [];
+    for (const record of records) {
+      const commit = this._parseLogRecord(record);
+      if (commit) {
+        commits.push(commit);
+      }
+    }
+
+    const hasMore = commits.length > maxCount;
+    if (hasMore) {
+      commits.pop();
+    }
+
+    return { commits, hasMore };
+  }
+
+  // ── Open in Browser (GitHub/GitLab) ──
+
+  async getWebUrl(
+    filePath?: string,
+    hash?: string,
+    startLine?: number,
+    endLine?: number,
+  ): Promise<string | null> {
+    const remoteUrls = await this.getRemoteUrls();
+    const origin = remoteUrls.find((r) => r.name === "origin");
+    if (!origin) return null;
+
+    let baseUrl = origin.fetchUrl;
+    // Convert SSH URL to HTTPS
+    const sshMatch = baseUrl.match(
+      /^git@([^:]+):(.+?)(?:\.git)?$/,
+    );
+    if (sshMatch) {
+      baseUrl = `https://${sshMatch[1]}/${sshMatch[2]}`;
+    } else {
+      baseUrl = baseUrl.replace(/\.git$/, "");
+    }
+
+    if (!filePath && !hash) {
+      return baseUrl;
+    }
+
+    const isGitHub = baseUrl.includes("github.com");
+    const isGitLab = baseUrl.includes("gitlab");
+
+    if (hash && !filePath) {
+      // Link to commit
+      if (isGitHub) return `${baseUrl}/commit/${hash}`;
+      if (isGitLab) return `${baseUrl}/-/commit/${hash}`;
+      return `${baseUrl}/commit/${hash}`;
+    }
+
+    if (filePath) {
+      const ref = hash || "HEAD";
+      const branch =
+        ref === "HEAD" ? await this.getCurrentBranch() : ref;
+      if (isGitHub) {
+        let url = `${baseUrl}/blob/${branch}/${filePath}`;
+        if (startLine) {
+          url += `#L${startLine}`;
+          if (endLine && endLine !== startLine) url += `-L${endLine}`;
+        }
+        return url;
+      }
+      if (isGitLab) {
+        let url = `${baseUrl}/-/blob/${branch}/${filePath}`;
+        if (startLine) {
+          url += `#L${startLine}`;
+          if (endLine && endLine !== startLine) url += `-${endLine}`;
+        }
+        return url;
+      }
+      return `${baseUrl}/blob/${branch}/${filePath}`;
+    }
+
+    return baseUrl;
+  }
+
+  // ── Git exclude ──
+
+  async openExcludeFile(): Promise<string> {
+    const excludePath = path.join(
+      this._workspaceRoot,
+      ".git",
+      "info",
+      "exclude",
+    );
+    if (!fs.existsSync(excludePath)) {
+      const dir = path.dirname(excludePath);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      fs.writeFileSync(excludePath, "# git ls-files --others --exclude-from=.git/info/exclude\n", "utf-8");
+    }
+    return excludePath;
+  }
+
+  // ── Init ──
+
+  async initRepo(
+    directory?: string,
+  ): Promise<void> {
+    await this.git(["init"], directory || this._workspaceRoot);
+  }
+
+  // ── Worktree ──
+
+  async worktreeList(): Promise<{ path: string; head: string; branch: string }[]> {
+    const output = await this.git(["worktree", "list", "--porcelain"]);
+    const entries: { path: string; head: string; branch: string }[] = [];
+    let current: { path: string; head: string; branch: string } = {
+      path: "",
+      head: "",
+      branch: "",
+    };
+    for (const line of output.split("\n")) {
+      if (line.startsWith("worktree ")) {
+        if (current.path) entries.push(current);
+        current = { path: line.substring(9), head: "", branch: "" };
+      } else if (line.startsWith("HEAD ")) {
+        current.head = line.substring(5);
+      } else if (line.startsWith("branch ")) {
+        current.branch = line.substring(7).replace("refs/heads/", "");
+      }
+    }
+    if (current.path) entries.push(current);
+    return entries;
+  }
+
+  async worktreeAdd(
+    worktreePath: string,
+    branch: string,
+  ): Promise<void> {
+    await this.git(["worktree", "add", worktreePath, branch]);
+  }
+
+  async worktreeRemove(worktreePath: string): Promise<void> {
+    await this.git(["worktree", "remove", worktreePath]);
+  }
+
+  // ── Unshallow ──
+
+  async isShallow(): Promise<boolean> {
+    try {
+      const result = (
+        await this.git(["rev-parse", "--is-shallow-repository"])
+      ).trim();
+      return result === "true";
+    } catch {
+      return false;
+    }
+  }
+
+  async unshallow(): Promise<void> {
+    await this.git(["fetch", "--unshallow"]);
+  }
+}
+
+// ── Stash Entry Type ──
+
+export interface StashEntry {
+  index: number;
+  ref: string;
+  hash: string;
+  message: string;
+  date: string;
 }

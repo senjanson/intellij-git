@@ -1,5 +1,6 @@
 import * as vscode from "vscode";
 import * as path from "path";
+import * as fs from "fs";
 import { GitService } from "../git/GitService";
 import { GraphBuilder } from "../git/GraphBuilder";
 import { getNonce } from "../utils/nonce";
@@ -47,6 +48,9 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       this._loadLog(this._currentFilter),
       this._loadBranches(),
     ]);
+    // Also send operation state
+    const opState = this._gitService.getOperationState();
+    this._postMessage({ type: "operation-state", state: opState });
   }
 
   public postToWebview(msg: ExtensionToWebviewMessage): void {
@@ -61,6 +65,31 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
 
   public async selectCommit(hash: string): Promise<void> {
     this._postMessage({ type: "select-commit", hash });
+  }
+
+  public async handleBlockHistory(
+    filePath: string,
+    startLine: number,
+    endLine: number,
+  ): Promise<void> {
+    try {
+      const result = await this._gitService.getBlockHistory(
+        filePath,
+        startLine,
+        endLine,
+      );
+      GraphBuilder.buildGraph(result.commits);
+      this._postMessage({
+        type: "file-history-mode",
+        filePath: `${filePath} (L${startLine}-L${endLine})`,
+        commits: result.commits,
+      });
+    } catch (e: any) {
+      this._postMessage({
+        type: "error",
+        message: `Block history failed: ${e.message}`,
+      });
+    }
   }
 
   private async _handleMessage(msg: WebviewToExtensionMessage): Promise<void> {
@@ -519,14 +548,688 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
         if (!tagName) {
           break;
         }
+        const tagType = await vscode.window.showQuickPick(
+          ["Lightweight Tag", "Annotated Tag"],
+          { placeHolder: "Tag type" },
+        );
+        if (!tagType) break;
         try {
-          await this._gitService.createTag(tagName.trim(), msg.hash);
+          if (tagType === "Annotated Tag") {
+            const tagMessage = await vscode.window.showInputBox({
+              title: "Tag Message",
+              prompt: "Enter tag message",
+              placeHolder: "Tag message",
+            });
+            if (tagMessage !== undefined) {
+              await this._gitService.createAnnotatedTag(
+                tagName.trim(),
+                msg.hash,
+                tagMessage,
+              );
+            } else {
+              break;
+            }
+          } else {
+            await this._gitService.createTag(tagName.trim(), msg.hash);
+          }
           vscode.window.showInformationMessage(
             `Created tag '${tagName.trim()}'`,
           );
           await this.refresh();
         } catch (e: any) {
           vscode.window.showErrorMessage(`Create tag failed: ${e.message}`);
+        }
+        break;
+      }
+
+      // ── Stash operations ──
+
+      case "fetch-stash-list": {
+        try {
+          const entries = await this._gitService.stashList();
+          this._postMessage({ type: "stash-list-loaded", entries });
+        } catch {
+          this._postMessage({ type: "stash-list-loaded", entries: [] });
+        }
+        break;
+      }
+
+      case "stash-push": {
+        try {
+          await this._gitService.stashPush(msg.message, msg.filePaths);
+          vscode.window.showInformationMessage("Changes stashed");
+          await this.refresh();
+          const entries = await this._gitService.stashList();
+          this._postMessage({ type: "stash-list-loaded", entries });
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Stash failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "stash-pop": {
+        try {
+          await this._gitService.stashPop(msg.index);
+          vscode.window.showInformationMessage("Stash popped");
+          await this.refresh();
+          const entries = await this._gitService.stashList();
+          this._postMessage({ type: "stash-list-loaded", entries });
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Stash pop failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "stash-apply": {
+        try {
+          await this._gitService.stashApply(msg.index);
+          vscode.window.showInformationMessage("Stash applied");
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Stash apply failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "stash-drop": {
+        try {
+          await this._gitService.stashDrop(msg.index);
+          vscode.window.showInformationMessage("Stash dropped");
+          const entries = await this._gitService.stashList();
+          this._postMessage({ type: "stash-list-loaded", entries });
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Stash drop failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "stash-clear": {
+        const confirmClear = await vscode.window.showWarningMessage(
+          "Clear all stash entries? This cannot be undone.",
+          { modal: true },
+          "Clear All",
+        );
+        if (confirmClear === "Clear All") {
+          try {
+            await this._gitService.stashClear();
+            vscode.window.showInformationMessage("All stashes cleared");
+            this._postMessage({ type: "stash-list-loaded", entries: [] });
+          } catch (e: any) {
+            vscode.window.showErrorMessage(`Stash clear failed: ${e.message}`);
+          }
+        }
+        break;
+      }
+
+      // ── Uncommit / Drop / Fixup ──
+
+      case "uncommit": {
+        try {
+          await this._gitService.uncommit();
+          vscode.window.showInformationMessage(
+            "Last commit undone, changes preserved",
+          );
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Uncommit failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "reword-commit": {
+        const currentMsg = await this._gitService.getCommitDetail(msg.hash);
+        const currentSubject =
+          currentMsg.commits.length > 0 ? currentMsg.commits[0].subject : "";
+        const newMessage = await vscode.window.showInputBox({
+          title: "Reword Commit Message",
+          prompt: `Enter new message for ${msg.hash.substring(0, 8)}`,
+          value: currentSubject,
+        });
+        if (newMessage !== undefined && newMessage !== currentSubject) {
+          try {
+            await this._gitService.rewordCommit(msg.hash, newMessage);
+            vscode.window.showInformationMessage("Commit message updated");
+            await this.refresh();
+          } catch (e: any) {
+            vscode.window.showErrorMessage(`Reword failed: ${e.message}`);
+          }
+        }
+        break;
+      }
+
+      case "drop-commit": {
+        const confirmDrop = await vscode.window.showWarningMessage(
+          `Drop commit ${msg.hash.substring(0, 8)}? This rewrites history.`,
+          { modal: true },
+          "Drop",
+        );
+        if (confirmDrop === "Drop") {
+          try {
+            await this._gitService.dropCommit(msg.hash);
+            vscode.window.showInformationMessage("Commit dropped");
+            await this.refresh();
+          } catch (e: any) {
+            vscode.window.showErrorMessage(`Drop commit failed: ${e.message}`);
+          }
+        }
+        break;
+      }
+
+      case "fixup-commit": {
+        try {
+          await this._gitService.fixupCommit(msg.hash);
+          vscode.window.showInformationMessage(
+            `Created fixup commit for ${msg.hash.substring(0, 8)}`,
+          );
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Fixup failed: ${e.message}`);
+        }
+        break;
+      }
+
+      // ── Cherry-pick / Rebase / Merge continuations ──
+
+      case "cherry-pick-continue": {
+        try {
+          await this._gitService.cherryPickContinue();
+          vscode.window.showInformationMessage("Cherry-pick continued");
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(
+            `Cherry-pick continue failed: ${e.message}`,
+          );
+        }
+        break;
+      }
+
+      case "cherry-pick-abort": {
+        try {
+          await this._gitService.cherryPickAbort();
+          vscode.window.showInformationMessage("Cherry-pick aborted");
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(
+            `Cherry-pick abort failed: ${e.message}`,
+          );
+        }
+        break;
+      }
+
+      case "rebase-continue": {
+        try {
+          await this._gitService.rebaseContinue();
+          vscode.window.showInformationMessage("Rebase continued");
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(
+            `Rebase continue failed: ${e.message}`,
+          );
+        }
+        break;
+      }
+
+      case "rebase-abort": {
+        try {
+          await this._gitService.rebaseAbort();
+          vscode.window.showInformationMessage("Rebase aborted");
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Rebase abort failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "rebase-skip": {
+        try {
+          await this._gitService.rebaseSkip();
+          vscode.window.showInformationMessage("Rebase step skipped");
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Rebase skip failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "merge-abort": {
+        try {
+          await this._gitService.mergeAbort();
+          vscode.window.showInformationMessage("Merge aborted");
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Merge abort failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "revert-abort": {
+        try {
+          await this._gitService.revertAbort();
+          vscode.window.showInformationMessage("Revert aborted");
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Revert abort failed: ${e.message}`);
+        }
+        break;
+      }
+
+      // ── Tags (extended) ──
+
+      case "delete-tag": {
+        try {
+          await this._gitService.deleteTag(msg.name);
+          vscode.window.showInformationMessage(`Deleted tag '${msg.name}'`);
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Delete tag failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "push-tag": {
+        try {
+          await this._gitService.pushTag(msg.name, msg.remote);
+          vscode.window.showInformationMessage(
+            `Pushed tag '${msg.name}' to '${msg.remote}'`,
+          );
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Push tag failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "push-all-tags": {
+        try {
+          await this._gitService.pushAllTags(msg.remote);
+          vscode.window.showInformationMessage(
+            `Pushed all tags to '${msg.remote}'`,
+          );
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Push tags failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "create-annotated-tag": {
+        try {
+          await this._gitService.createAnnotatedTag(
+            msg.name,
+            msg.hash,
+            msg.message,
+          );
+          vscode.window.showInformationMessage(
+            `Created annotated tag '${msg.name}'`,
+          );
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Create tag failed: ${e.message}`);
+        }
+        break;
+      }
+
+      // ── Remotes ──
+
+      case "fetch-remotes": {
+        try {
+          const remotes = await this._gitService.getRemoteUrls();
+          this._postMessage({ type: "remotes-loaded", remotes });
+        } catch {
+          this._postMessage({ type: "remotes-loaded", remotes: [] });
+        }
+        break;
+      }
+
+      case "add-remote": {
+        try {
+          await this._gitService.addRemote(msg.name, msg.url);
+          vscode.window.showInformationMessage(`Added remote '${msg.name}'`);
+          const remotes = await this._gitService.getRemoteUrls();
+          this._postMessage({ type: "remotes-loaded", remotes });
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Add remote failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "remove-remote": {
+        try {
+          await this._gitService.removeRemote(msg.name);
+          vscode.window.showInformationMessage(`Removed remote '${msg.name}'`);
+          const remotes = await this._gitService.getRemoteUrls();
+          this._postMessage({ type: "remotes-loaded", remotes });
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Remove remote failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "rename-remote": {
+        try {
+          await this._gitService.renameRemote(msg.oldName, msg.newName);
+          vscode.window.showInformationMessage(
+            `Renamed remote '${msg.oldName}' to '${msg.newName}'`,
+          );
+          const remotes = await this._gitService.getRemoteUrls();
+          this._postMessage({ type: "remotes-loaded", remotes });
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Rename remote failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "set-remote-url": {
+        try {
+          await this._gitService.setRemoteUrl(msg.name, msg.url);
+          vscode.window.showInformationMessage(
+            `Updated URL for remote '${msg.name}'`,
+          );
+          const remotes = await this._gitService.getRemoteUrls();
+          this._postMessage({ type: "remotes-loaded", remotes });
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Set URL failed: ${e.message}`);
+        }
+        break;
+      }
+
+      // ── Operation State ──
+
+      case "fetch-operation-state": {
+        const opState = this._gitService.getOperationState();
+        this._postMessage({ type: "operation-state", state: opState });
+        break;
+      }
+
+      // ── Compare two commits ──
+
+      case "compare-two-commits": {
+        try {
+          const files = await this._gitService.compareCommits(
+            msg.hash1,
+            msg.hash2,
+          );
+          this._postMessage({
+            type: "compare-commits-loaded",
+            hash1: msg.hash1,
+            hash2: msg.hash2,
+            files,
+          });
+          // Also open the first file's diff
+          if (files.length > 0) {
+            const leftUri = vscode.Uri.parse(
+              `intellij-git:${files[0].path}?ref=${msg.hash1}`,
+            );
+            const rightUri = vscode.Uri.parse(
+              `intellij-git:${files[0].path}?ref=${msg.hash2}`,
+            );
+            await vscode.commands.executeCommand(
+              "vscode.diff",
+              leftUri,
+              rightUri,
+              `${files[0].path} (${msg.hash1.substring(0, 8)} ↔ ${msg.hash2.substring(0, 8)})`,
+            );
+          }
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Compare failed: ${e.message}`);
+        }
+        break;
+      }
+
+      // ── Conflict resolution ──
+
+      case "accept-theirs": {
+        try {
+          await this._gitService.acceptTheirs(msg.path);
+          vscode.window.showInformationMessage(
+            `Accepted theirs for '${msg.path}'`,
+          );
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Accept theirs failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "accept-yours": {
+        try {
+          await this._gitService.acceptYours(msg.path);
+          vscode.window.showInformationMessage(
+            `Accepted yours for '${msg.path}'`,
+          );
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Accept yours failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "fetch-conflict-files": {
+        try {
+          const files = await this._gitService.getConflictFiles();
+          this._postMessage({ type: "conflict-files-loaded", files });
+        } catch {
+          this._postMessage({ type: "conflict-files-loaded", files: [] });
+        }
+        break;
+      }
+
+      // ── Cleanup merged branches ──
+
+      case "cleanup-merged-branches": {
+        try {
+          const merged = await this._gitService.getMergedBranches();
+          if (merged.length === 0) {
+            vscode.window.showInformationMessage("No merged branches to clean up");
+            break;
+          }
+          const selected = await vscode.window.showQuickPick(
+            merged.map((b) => ({ label: b, picked: true })),
+            {
+              canPickMany: true,
+              placeHolder: "Select branches to delete",
+              title: "Cleanup Merged Branches",
+            },
+          );
+          if (selected && selected.length > 0) {
+            await this._gitService.deleteMultipleBranches(
+              selected.map((s) => s.label),
+            );
+            vscode.window.showInformationMessage(
+              `Deleted ${selected.length} merged branch(es)`,
+            );
+            await this.refresh();
+          }
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Cleanup failed: ${e.message}`);
+        }
+        break;
+      }
+
+      // ── Push up to commit ──
+
+      case "push-up-to-commit": {
+        try {
+          await this._gitService.pushUpToCommit(msg.hash, msg.remote);
+          vscode.window.showInformationMessage(
+            `Pushed up to ${msg.hash.substring(0, 8)}`,
+          );
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Push failed: ${e.message}`);
+        }
+        break;
+      }
+
+      // ── Patch ──
+
+      case "create-patch": {
+        try {
+          const patch = await this._gitService.createPatch(
+            msg.filePaths,
+            msg.staged,
+          );
+          if (!patch.trim()) {
+            vscode.window.showInformationMessage("No changes to create patch from");
+            break;
+          }
+          const action = await vscode.window.showQuickPick(
+            ["Save to File", "Copy to Clipboard"],
+            { placeHolder: "Patch output" },
+          );
+          if (action === "Copy to Clipboard") {
+            await vscode.env.clipboard.writeText(patch);
+            vscode.window.showInformationMessage("Patch copied to clipboard");
+          } else if (action === "Save to File") {
+            const uri = await vscode.window.showSaveDialog({
+              defaultUri: vscode.Uri.file(
+                path.join(this._gitService.workspaceRoot, "changes.patch"),
+              ),
+              filters: { Patches: ["patch", "diff"] },
+            });
+            if (uri) {
+              fs.writeFileSync(uri.fsPath, patch, "utf-8");
+              vscode.window.showInformationMessage(`Patch saved to ${uri.fsPath}`);
+            }
+          }
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Create patch failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "create-patch-from-commit": {
+        try {
+          const patch = await this._gitService.createPatchFromCommit(msg.hash);
+          const action = await vscode.window.showQuickPick(
+            ["Save to File", "Copy to Clipboard"],
+            { placeHolder: "Patch output" },
+          );
+          if (action === "Copy to Clipboard") {
+            await vscode.env.clipboard.writeText(patch);
+            vscode.window.showInformationMessage("Patch copied to clipboard");
+          } else if (action === "Save to File") {
+            const uri = await vscode.window.showSaveDialog({
+              defaultUri: vscode.Uri.file(
+                path.join(
+                  this._gitService.workspaceRoot,
+                  `${msg.hash.substring(0, 8)}.patch`,
+                ),
+              ),
+              filters: { Patches: ["patch", "diff"] },
+            });
+            if (uri) {
+              fs.writeFileSync(uri.fsPath, patch, "utf-8");
+              vscode.window.showInformationMessage(`Patch saved to ${uri.fsPath}`);
+            }
+          }
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Create patch failed: ${e.message}`);
+        }
+        break;
+      }
+
+      // ── Open in browser / Copy web link ──
+
+      case "open-in-browser": {
+        try {
+          const webUrl = await this._gitService.getWebUrl(
+            msg.filePath,
+            msg.hash,
+          );
+          if (webUrl) {
+            await vscode.env.openExternal(vscode.Uri.parse(webUrl));
+          } else {
+            vscode.window.showWarningMessage(
+              "Could not determine remote URL.",
+            );
+          }
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Open in browser failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "copy-web-link": {
+        try {
+          const webUrl = await this._gitService.getWebUrl(
+            msg.filePath,
+            msg.hash,
+          );
+          if (webUrl) {
+            await vscode.env.clipboard.writeText(webUrl);
+            vscode.window.showInformationMessage("Link copied to clipboard");
+          } else {
+            vscode.window.showWarningMessage(
+              "Could not determine remote URL.",
+            );
+          }
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Copy link failed: ${e.message}`);
+        }
+        break;
+      }
+
+      // ── Open exclude file ──
+
+      case "open-exclude-file": {
+        try {
+          const excludePath = await this._gitService.openExcludeFile();
+          const doc = await vscode.workspace.openTextDocument(excludePath);
+          await vscode.window.showTextDocument(doc);
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Open exclude file failed: ${e.message}`);
+        }
+        break;
+      }
+
+      // ── Block history ──
+
+      case "show-block-history": {
+        try {
+          const { commits } = await this._gitService.getBlockHistory(
+            msg.filePath,
+            msg.startLine,
+            msg.endLine,
+          );
+          GraphBuilder.buildGraph(commits);
+          this._postMessage({
+            type: "file-history-mode",
+            filePath: `${msg.filePath}:${msg.startLine}-${msg.endLine}`,
+            commits,
+          });
+        } catch (e: any) {
+          vscode.window.showErrorMessage(
+            `Block history failed: ${e.message}`,
+          );
+        }
+        break;
+      }
+
+      // ── Delete remote branch ──
+
+      case "delete-remote-branch": {
+        const confirmRemoteDel = await vscode.window.showWarningMessage(
+          `Delete remote branch '${msg.name}' from '${msg.remote}'? This affects the remote.`,
+          { modal: true },
+          "Delete",
+        );
+        if (confirmRemoteDel === "Delete") {
+          try {
+            await this._gitService.git([
+              "push",
+              msg.remote,
+              "--delete",
+              msg.name,
+            ]);
+            vscode.window.showInformationMessage(
+              `Deleted remote branch '${msg.remote}/${msg.name}'`,
+            );
+            await this.refresh();
+          } catch (e: any) {
+            vscode.window.showErrorMessage(
+              `Delete remote branch failed: ${e.message}`,
+            );
+          }
         }
         break;
       }

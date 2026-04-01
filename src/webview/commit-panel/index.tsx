@@ -1,4 +1,4 @@
-import { FileChange, ShelfEntry } from "../shared/types";
+import { FileChange, ShelfEntry, StashEntry, OperationState } from "../shared/types";
 
 const vscode = acquireVsCodeApi();
 
@@ -13,6 +13,9 @@ let state = {
   noVerify: false,
   shelves: [] as ShelfEntry[],
   shelfExpanded: true,
+  stashes: [] as StashEntry[],
+  stashExpanded: true,
+  operationState: { type: "none" } as OperationState,
 };
 
 // Restore state
@@ -26,6 +29,8 @@ document.addEventListener("DOMContentLoaded", () => {
   vscode.postMessage({ type: "webview-ready" });
   vscode.postMessage({ type: "fetch-shelves" });
   vscode.postMessage({ type: "fetch-commit-message-template" });
+  vscode.postMessage({ type: "fetch-stash-list" });
+  vscode.postMessage({ type: "fetch-operation-state" });
 });
 
 window.addEventListener("message", (event) => {
@@ -69,6 +74,14 @@ window.addEventListener("message", (event) => {
         saveState();
       }
       break;
+    case "stash-list-loaded":
+      state.stashes = msg.entries;
+      renderStashArea();
+      break;
+    case "operation-state":
+      state.operationState = msg.state;
+      renderOperationBanner();
+      break;
   }
 });
 
@@ -76,6 +89,7 @@ function render(): void {
   const root = document.getElementById("root")!;
   root.innerHTML = `
     <div class="commit-panel">
+      <div id="operation-banner"></div>
       <div class="file-lists" id="file-lists"></div>
       <div class="commit-area">
         <div class="commit-message-wrapper">
@@ -103,11 +117,14 @@ function render(): void {
         </div>
       </div>
       <div id="shelf-area"></div>
+      <div id="stash-area"></div>
     </div>
   `;
 
   renderFileLists();
   renderShelf();
+  renderStashArea();
+  renderOperationBanner();
   setupEventHandlers();
 }
 
@@ -437,6 +454,11 @@ function showFileContextMenu(
   isStaged: boolean,
 ): void {
   removeContextMenu();
+  const file = (isStaged ? state.staged : state.unstaged).find(
+    (f) => f.path === filePath,
+  );
+  const isConflicted = file?.status === "conflicted";
+
   const items: { label: string; action: () => void }[] = [
     {
       label: isStaged ? "Unstage" : "Stage",
@@ -455,10 +477,30 @@ function showFileContextMenu(
       label: "Revert Changes",
       action: () => vscode.postMessage({ type: "revert-file", path: filePath }),
     },
+  ];
+
+  if (isConflicted) {
+    items.push(
+      { label: "─", action: () => {} },
+      {
+        label: "Accept Theirs",
+        action: () =>
+          vscode.postMessage({ type: "accept-theirs", path: filePath }),
+      },
+      {
+        label: "Accept Yours",
+        action: () =>
+          vscode.postMessage({ type: "accept-yours", path: filePath }),
+      },
+    );
+  }
+
+  items.push(
     { label: "─", action: () => {} },
     {
       label: "Ignore File",
-      action: () => vscode.postMessage({ type: "ignore-file", path: filePath }),
+      action: () =>
+        vscode.postMessage({ type: "ignore-file", path: filePath }),
     },
     {
       label: "Move to Shelf...",
@@ -473,7 +515,27 @@ function showFileContextMenu(
         }
       },
     },
-  ];
+    {
+      label: "Stash This File...",
+      action: () => {
+        const message = prompt("Stash message (optional):");
+        if (message !== null) {
+          vscode.postMessage({
+            type: "stash-push",
+            message: message || undefined,
+            filePaths: [filePath],
+          });
+        }
+      },
+    },
+    { label: "─", action: () => {} },
+    {
+      label: "Open Exclude File",
+      action: () =>
+        vscode.postMessage({ type: "open-exclude-file" }),
+    },
+  );
+
   showContextMenu(e.clientX, e.clientY, items);
 }
 
@@ -510,4 +572,144 @@ function showContextMenu(
 
 function removeContextMenu(): void {
   document.querySelector(".context-menu")?.remove();
+}
+
+// ── Stash Area ──
+
+function renderStashArea(): void {
+  const container = document.getElementById("stash-area");
+  if (!container) return;
+
+  if (state.stashes.length === 0) {
+    container.innerHTML = `
+      <div class="stash-section">
+        <div class="section-header">
+          <span class="section-title">Stashes (0)</span>
+          <button class="icon-btn" id="btn-stash-push-cp" title="Stash Changes">+</button>
+        </div>
+      </div>
+    `;
+  } else {
+    container.innerHTML = `
+      <div class="stash-section">
+        <div class="section-header">
+          <button class="icon-btn" id="btn-toggle-stash" title="Toggle">${state.stashExpanded ? "▼" : "▶"}</button>
+          <span class="section-title">Stashes (${state.stashes.length})</span>
+          <div class="section-actions">
+            <button class="icon-btn" id="btn-stash-push-cp" title="Stash Changes">+</button>
+            <button class="icon-btn" id="btn-stash-clear-cp" title="Clear All">×</button>
+          </div>
+        </div>
+        ${state.stashExpanded ? `<div class="stash-list">
+          ${state.stashes.map((s) => `
+            <div class="stash-entry" data-index="${s.index}">
+              <span class="stash-name" title="${escapeHtml(s.message)}">${escapeHtml(s.message || "stash@{" + s.index + "}")}</span>
+              <div class="stash-actions">
+                <button class="icon-btn stash-apply-btn" data-index="${s.index}" title="Apply">⤓</button>
+                <button class="icon-btn stash-pop-btn" data-index="${s.index}" title="Pop">↩</button>
+                <button class="icon-btn stash-drop-btn" data-index="${s.index}" title="Drop">×</button>
+              </div>
+            </div>
+          `).join("")}
+        </div>` : ""}
+      </div>
+    `;
+  }
+
+  document.getElementById("btn-toggle-stash")?.addEventListener("click", () => {
+    state.stashExpanded = !state.stashExpanded;
+    renderStashArea();
+  });
+
+  document.getElementById("btn-stash-push-cp")?.addEventListener("click", () => {
+    const message = prompt("Stash message (optional):");
+    if (message !== null) {
+      vscode.postMessage({ type: "stash-push", message: message || undefined });
+    }
+  });
+
+  document.getElementById("btn-stash-clear-cp")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "stash-clear" });
+  });
+
+  container.querySelectorAll(".stash-apply-btn").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const index = parseInt((el as HTMLElement).dataset.index!, 10);
+      vscode.postMessage({ type: "stash-apply", index });
+    });
+  });
+
+  container.querySelectorAll(".stash-pop-btn").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const index = parseInt((el as HTMLElement).dataset.index!, 10);
+      vscode.postMessage({ type: "stash-pop", index });
+    });
+  });
+
+  container.querySelectorAll(".stash-drop-btn").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const index = parseInt((el as HTMLElement).dataset.index!, 10);
+      vscode.postMessage({ type: "stash-drop", index });
+    });
+  });
+}
+
+// ── Operation State Banner ──
+
+function renderOperationBanner(): void {
+  const container = document.getElementById("operation-banner");
+  if (!container) return;
+
+  if (state.operationState.type === "none") {
+    container.innerHTML = "";
+    return;
+  }
+
+  const opType = state.operationState.type;
+  const detail = state.operationState.detail || "";
+  const labels: Record<string, string> = {
+    merge: "Merging",
+    rebase: "Rebasing",
+    "cherry-pick": "Cherry-Picking",
+    revert: "Reverting",
+  };
+  const label = labels[opType] || opType;
+
+  let buttons = "";
+  if (opType === "rebase") {
+    buttons = `
+      <button class="op-btn" id="cp-op-continue">Continue</button>
+      <button class="op-btn" id="cp-op-skip">Skip</button>
+      <button class="op-btn op-btn-danger" id="cp-op-abort">Abort</button>
+    `;
+  } else if (opType === "cherry-pick") {
+    buttons = `
+      <button class="op-btn" id="cp-op-continue">Continue</button>
+      <button class="op-btn op-btn-danger" id="cp-op-abort">Abort</button>
+    `;
+  } else if (opType === "merge") {
+    buttons = `<button class="op-btn op-btn-danger" id="cp-op-abort">Abort Merge</button>`;
+  } else if (opType === "revert") {
+    buttons = `<button class="op-btn op-btn-danger" id="cp-op-abort">Abort Revert</button>`;
+  }
+
+  container.innerHTML = `
+    <div class="operation-banner op-${opType}">
+      <span class="op-label">⚠ ${label}${detail ? ": " + escapeHtml(detail) : ""} in progress</span>
+      <div class="op-actions">${buttons}</div>
+    </div>
+  `;
+
+  document.getElementById("cp-op-continue")?.addEventListener("click", () => {
+    vscode.postMessage({ type: `${opType}-continue` as any });
+  });
+  document.getElementById("cp-op-skip")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "rebase-skip" });
+  });
+  document.getElementById("cp-op-abort")?.addEventListener("click", () => {
+    vscode.postMessage({ type: `${opType}-abort` as any });
+  });
 }

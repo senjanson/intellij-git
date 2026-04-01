@@ -121,6 +121,56 @@
         "command": "intellijGit.openCommitInLog",
         "title": "Open Commit in Log",
         "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.stashChanges",
+        "title": "Stash Changes",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.unstashChanges",
+        "title": "Unstash Changes",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.mergeAbort",
+        "title": "Abort Merge",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.rebaseContinue",
+        "title": "Rebase Continue",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.rebaseAbort",
+        "title": "Rebase Abort",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.rebaseSkip",
+        "title": "Rebase Skip",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.cherryPickContinue",
+        "title": "Cherry-Pick Continue",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.cherryPickAbort",
+        "title": "Cherry-Pick Abort",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.showBlockHistory",
+        "title": "Show Block History (Line History)",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.cleanupMergedBranches",
+        "title": "Cleanup Merged Branches",
+        "category": "IntelliJ Git"
       }
     ],
     "menus": {
@@ -131,6 +181,10 @@
         },
         {
           "command": "intellijGit.showFileHistory",
+          "group": "intellij-git"
+        },
+        {
+          "command": "intellijGit.showBlockHistory",
           "group": "intellij-git"
         }
       ],

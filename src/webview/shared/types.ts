@@ -102,6 +102,25 @@ export interface ShelfEntry {
   patches: Record<string, string>;
 }
 
+export interface StashEntry {
+  index: number;
+  ref: string;
+  hash: string;
+  message: string;
+  date: string;
+}
+
+export interface RemoteInfo {
+  name: string;
+  fetchUrl: string;
+  pushUrl: string;
+}
+
+export interface OperationState {
+  type: "none" | "merge" | "rebase" | "cherry-pick" | "revert";
+  detail?: string;
+}
+
 // VS Code API type for the webview
 declare global {
   function acquireVsCodeApi(): {

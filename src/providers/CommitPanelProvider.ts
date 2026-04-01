@@ -274,6 +274,239 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
           vscode.window.showErrorMessage(`Ignore failed: ${e.message}`);
         }
         break;
+
+      // ── Stash operations ──
+
+      case "fetch-stash-list": {
+        try {
+          const entries = await this._gitService.stashList();
+          this._postMessage({ type: "stash-list-loaded", entries });
+        } catch {
+          this._postMessage({ type: "stash-list-loaded", entries: [] });
+        }
+        break;
+      }
+
+      case "stash-push": {
+        try {
+          await this._gitService.stashPush(msg.message, msg.filePaths);
+          vscode.window.showInformationMessage("Changes stashed");
+          await this._loadStatus();
+          const entries = await this._gitService.stashList();
+          this._postMessage({ type: "stash-list-loaded", entries });
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Stash failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "stash-pop": {
+        try {
+          await this._gitService.stashPop(msg.index);
+          vscode.window.showInformationMessage("Stash popped");
+          await this._loadStatus();
+          const entries = await this._gitService.stashList();
+          this._postMessage({ type: "stash-list-loaded", entries });
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Stash pop failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "stash-apply": {
+        try {
+          await this._gitService.stashApply(msg.index);
+          vscode.window.showInformationMessage("Stash applied");
+          await this._loadStatus();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Stash apply failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "stash-drop": {
+        try {
+          await this._gitService.stashDrop(msg.index);
+          vscode.window.showInformationMessage("Stash dropped");
+          const entries = await this._gitService.stashList();
+          this._postMessage({ type: "stash-list-loaded", entries });
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Stash drop failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "stash-clear": {
+        const confirmClear = await vscode.window.showWarningMessage(
+          "Clear all stash entries? This cannot be undone.",
+          { modal: true },
+          "Clear All",
+        );
+        if (confirmClear === "Clear All") {
+          try {
+            await this._gitService.stashClear();
+            vscode.window.showInformationMessage("All stashes cleared");
+            this._postMessage({ type: "stash-list-loaded", entries: [] });
+          } catch (e: any) {
+            vscode.window.showErrorMessage(`Stash clear failed: ${e.message}`);
+          }
+        }
+        break;
+      }
+
+      // ── Operation state ──
+
+      case "fetch-operation-state": {
+        const opState = this._gitService.getOperationState();
+        this._postMessage({ type: "operation-state", state: opState });
+        break;
+      }
+
+      // ── Conflict resolution (in commit panel) ──
+
+      case "accept-theirs": {
+        try {
+          await this._gitService.acceptTheirs(msg.path);
+          vscode.window.showInformationMessage(
+            `Accepted theirs for '${msg.path}'`,
+          );
+          await this._loadStatus();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Accept theirs failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "accept-yours": {
+        try {
+          await this._gitService.acceptYours(msg.path);
+          vscode.window.showInformationMessage(
+            `Accepted yours for '${msg.path}'`,
+          );
+          await this._loadStatus();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Accept yours failed: ${e.message}`);
+        }
+        break;
+      }
+
+      // ── Continuations (merge/rebase/cherry-pick) ──
+
+      case "cherry-pick-continue": {
+        try {
+          await this._gitService.cherryPickContinue();
+          vscode.window.showInformationMessage("Cherry-pick continued");
+          await this._loadStatus();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(
+            `Cherry-pick continue failed: ${e.message}`,
+          );
+        }
+        break;
+      }
+
+      case "cherry-pick-abort": {
+        try {
+          await this._gitService.cherryPickAbort();
+          vscode.window.showInformationMessage("Cherry-pick aborted");
+          await this._loadStatus();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(
+            `Cherry-pick abort failed: ${e.message}`,
+          );
+        }
+        break;
+      }
+
+      case "rebase-continue": {
+        try {
+          await this._gitService.rebaseContinue();
+          vscode.window.showInformationMessage("Rebase continued");
+          await this._loadStatus();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(
+            `Rebase continue failed: ${e.message}`,
+          );
+        }
+        break;
+      }
+
+      case "rebase-abort": {
+        try {
+          await this._gitService.rebaseAbort();
+          vscode.window.showInformationMessage("Rebase aborted");
+          await this._loadStatus();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Rebase abort failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "rebase-skip": {
+        try {
+          await this._gitService.rebaseSkip();
+          vscode.window.showInformationMessage("Rebase step skipped");
+          await this._loadStatus();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Rebase skip failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "merge-abort": {
+        try {
+          await this._gitService.mergeAbort();
+          vscode.window.showInformationMessage("Merge aborted");
+          await this._loadStatus();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Merge abort failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "revert-abort": {
+        try {
+          await this._gitService.revertAbort();
+          vscode.window.showInformationMessage("Revert aborted");
+          await this._loadStatus();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Revert abort failed: ${e.message}`);
+        }
+        break;
+      }
+
+      // ── Create patch (from commit panel) ──
+
+      case "create-patch": {
+        try {
+          const patch = await this._gitService.createPatch(
+            msg.filePaths,
+            msg.staged,
+          );
+          if (!patch.trim()) {
+            vscode.window.showInformationMessage("No changes to create patch from");
+            break;
+          }
+          await vscode.env.clipboard.writeText(patch);
+          vscode.window.showInformationMessage("Patch copied to clipboard");
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Create patch failed: ${e.message}`);
+        }
+        break;
+      }
+
+      // ── Open exclude file ──
+
+      case "open-exclude-file": {
+        try {
+          const excludePath = await this._gitService.openExcludeFile();
+          const doc = await vscode.workspace.openTextDocument(excludePath);
+          await vscode.window.showTextDocument(doc);
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Open exclude file failed: ${e.message}`);
+        }
+        break;
+      }
     }
   }
 

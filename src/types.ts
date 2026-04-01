@@ -1,3 +1,5 @@
+import { StashEntry as GitStashEntry } from "./git/GitService";
+
 // ── Commit & Log ──
 
 export interface CommitInfo {
@@ -149,7 +151,22 @@ export type ExtensionToWebviewMessage =
   | { type: "shelves-loaded"; shelves: ShelfEntry[] }
   | { type: "file-history-mode"; filePath: string; commits: CommitInfo[] }
   | { type: "select-commit"; hash: string }
-  | { type: "commit-message-template"; template: string };
+  | { type: "commit-message-template"; template: string }
+  | { type: "stash-list-loaded"; entries: GitStashEntry[] }
+  | {
+      type: "operation-state";
+      state: {
+        type: "none" | "merge" | "rebase" | "cherry-pick" | "revert";
+        detail?: string;
+      };
+    }
+  | {
+      type: "remotes-loaded";
+      remotes: { name: string; fetchUrl: string; pushUrl: string }[];
+    }
+  | { type: "compare-commits-loaded"; hash1: string; hash2: string; files: FileChange[] }
+  | { type: "merged-branches-loaded"; branches: string[] }
+  | { type: "conflict-files-loaded"; files: FileChange[] };
 
 export type WebviewToExtensionMessage =
   | { type: "fetch-log"; filter: LogFilter }
@@ -209,4 +226,45 @@ export type WebviewToExtensionMessage =
   | { type: "new-tag-at-commit"; hash: string }
   | { type: "sort-order"; order: "topo" | "date" }
   | { type: "go-to-hash"; hash: string }
-  | { type: "fetch-commit-message-template" };
+  | { type: "fetch-commit-message-template" }
+  // ── New messages for missing IntelliJ features ──
+  | { type: "stash-push"; message?: string; filePaths?: string[] }
+  | { type: "stash-pop"; index: number }
+  | { type: "stash-apply"; index: number }
+  | { type: "stash-drop"; index: number }
+  | { type: "stash-clear" }
+  | { type: "fetch-stash-list" }
+  | { type: "uncommit" }
+  | { type: "reword-commit"; hash: string }
+  | { type: "drop-commit"; hash: string }
+  | { type: "fixup-commit"; hash: string }
+  | { type: "cherry-pick-continue" }
+  | { type: "cherry-pick-abort" }
+  | { type: "rebase-continue" }
+  | { type: "rebase-abort" }
+  | { type: "rebase-skip" }
+  | { type: "merge-abort" }
+  | { type: "revert-abort" }
+  | { type: "delete-tag"; name: string }
+  | { type: "push-tag"; name: string; remote: string }
+  | { type: "push-all-tags"; remote: string }
+  | { type: "create-annotated-tag"; name: string; hash: string; message: string }
+  | { type: "fetch-remotes" }
+  | { type: "add-remote"; name: string; url: string }
+  | { type: "remove-remote"; name: string }
+  | { type: "rename-remote"; oldName: string; newName: string }
+  | { type: "set-remote-url"; name: string; url: string }
+  | { type: "fetch-operation-state" }
+  | { type: "compare-two-commits"; hash1: string; hash2: string }
+  | { type: "accept-theirs"; path: string }
+  | { type: "accept-yours"; path: string }
+  | { type: "fetch-conflict-files" }
+  | { type: "cleanup-merged-branches" }
+  | { type: "push-up-to-commit"; hash: string; remote: string }
+  | { type: "create-patch"; filePaths?: string[]; staged?: boolean }
+  | { type: "create-patch-from-commit"; hash: string }
+  | { type: "open-in-browser"; filePath?: string; hash?: string }
+  | { type: "copy-web-link"; filePath?: string; hash?: string }
+  | { type: "open-exclude-file" }
+  | { type: "show-block-history"; filePath: string; startLine: number; endLine: number }
+  | { type: "delete-remote-branch"; name: string; remote: string };
