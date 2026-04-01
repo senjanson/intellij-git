@@ -1,4 +1,9 @@
-import { FileChange, ShelfEntry, StashEntry, OperationState } from "../shared/types";
+import {
+  FileChange,
+  ShelfEntry,
+  StashEntry,
+  OperationState,
+} from "../shared/types";
 
 const vscode = acquireVsCodeApi();
 
@@ -499,8 +504,7 @@ function showFileContextMenu(
     { label: "─", action: () => {} },
     {
       label: "Ignore File",
-      action: () =>
-        vscode.postMessage({ type: "ignore-file", path: filePath }),
+      action: () => vscode.postMessage({ type: "ignore-file", path: filePath }),
     },
     {
       label: "Move to Shelf...",
@@ -531,8 +535,7 @@ function showFileContextMenu(
     { label: "─", action: () => {} },
     {
       label: "Open Exclude File",
-      action: () =>
-        vscode.postMessage({ type: "open-exclude-file" }),
+      action: () => vscode.postMessage({ type: "open-exclude-file" }),
     },
   );
 
@@ -600,8 +603,12 @@ function renderStashArea(): void {
             <button class="icon-btn" id="btn-stash-clear-cp" title="Clear All">×</button>
           </div>
         </div>
-        ${state.stashExpanded ? `<div class="stash-list">
-          ${state.stashes.map((s) => `
+        ${
+          state.stashExpanded
+            ? `<div class="stash-list">
+          ${state.stashes
+            .map(
+              (s) => `
             <div class="stash-entry" data-index="${s.index}">
               <span class="stash-name" title="${escapeHtml(s.message)}">${escapeHtml(s.message || "stash@{" + s.index + "}")}</span>
               <div class="stash-actions">
@@ -610,8 +617,12 @@ function renderStashArea(): void {
                 <button class="icon-btn stash-drop-btn" data-index="${s.index}" title="Drop">×</button>
               </div>
             </div>
-          `).join("")}
-        </div>` : ""}
+          `,
+            )
+            .join("")}
+        </div>`
+            : ""
+        }
       </div>
     `;
   }
@@ -621,16 +632,23 @@ function renderStashArea(): void {
     renderStashArea();
   });
 
-  document.getElementById("btn-stash-push-cp")?.addEventListener("click", () => {
-    const message = prompt("Stash message (optional):");
-    if (message !== null) {
-      vscode.postMessage({ type: "stash-push", message: message || undefined });
-    }
-  });
+  document
+    .getElementById("btn-stash-push-cp")
+    ?.addEventListener("click", () => {
+      const message = prompt("Stash message (optional):");
+      if (message !== null) {
+        vscode.postMessage({
+          type: "stash-push",
+          message: message || undefined,
+        });
+      }
+    });
 
-  document.getElementById("btn-stash-clear-cp")?.addEventListener("click", () => {
-    vscode.postMessage({ type: "stash-clear" });
-  });
+  document
+    .getElementById("btn-stash-clear-cp")
+    ?.addEventListener("click", () => {
+      vscode.postMessage({ type: "stash-clear" });
+    });
 
   container.querySelectorAll(".stash-apply-btn").forEach((el) => {
     el.addEventListener("click", (e) => {

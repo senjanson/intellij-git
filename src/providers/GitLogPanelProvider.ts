@@ -1019,7 +1019,9 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
         try {
           const merged = await this._gitService.getMergedBranches();
           if (merged.length === 0) {
-            vscode.window.showInformationMessage("No merged branches to clean up");
+            vscode.window.showInformationMessage(
+              "No merged branches to clean up",
+            );
             break;
           }
           const selected = await vscode.window.showQuickPick(
@@ -1069,7 +1071,9 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
             msg.staged,
           );
           if (!patch.trim()) {
-            vscode.window.showInformationMessage("No changes to create patch from");
+            vscode.window.showInformationMessage(
+              "No changes to create patch from",
+            );
             break;
           }
           const action = await vscode.window.showQuickPick(
@@ -1088,7 +1092,9 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
             });
             if (uri) {
               fs.writeFileSync(uri.fsPath, patch, "utf-8");
-              vscode.window.showInformationMessage(`Patch saved to ${uri.fsPath}`);
+              vscode.window.showInformationMessage(
+                `Patch saved to ${uri.fsPath}`,
+              );
             }
           }
         } catch (e: any) {
@@ -1119,7 +1125,9 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
             });
             if (uri) {
               fs.writeFileSync(uri.fsPath, patch, "utf-8");
-              vscode.window.showInformationMessage(`Patch saved to ${uri.fsPath}`);
+              vscode.window.showInformationMessage(
+                `Patch saved to ${uri.fsPath}`,
+              );
             }
           }
         } catch (e: any) {
@@ -1139,12 +1147,12 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
           if (webUrl) {
             await vscode.env.openExternal(vscode.Uri.parse(webUrl));
           } else {
-            vscode.window.showWarningMessage(
-              "Could not determine remote URL.",
-            );
+            vscode.window.showWarningMessage("Could not determine remote URL.");
           }
         } catch (e: any) {
-          vscode.window.showErrorMessage(`Open in browser failed: ${e.message}`);
+          vscode.window.showErrorMessage(
+            `Open in browser failed: ${e.message}`,
+          );
         }
         break;
       }
@@ -1159,9 +1167,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
             await vscode.env.clipboard.writeText(webUrl);
             vscode.window.showInformationMessage("Link copied to clipboard");
           } else {
-            vscode.window.showWarningMessage(
-              "Could not determine remote URL.",
-            );
+            vscode.window.showWarningMessage("Could not determine remote URL.");
           }
         } catch (e: any) {
           vscode.window.showErrorMessage(`Copy link failed: ${e.message}`);
@@ -1177,7 +1183,9 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
           const doc = await vscode.workspace.openTextDocument(excludePath);
           await vscode.window.showTextDocument(doc);
         } catch (e: any) {
-          vscode.window.showErrorMessage(`Open exclude file failed: ${e.message}`);
+          vscode.window.showErrorMessage(
+            `Open exclude file failed: ${e.message}`,
+          );
         }
         break;
       }
@@ -1198,9 +1206,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
             commits,
           });
         } catch (e: any) {
-          vscode.window.showErrorMessage(
-            `Block history failed: ${e.message}`,
-          );
+          vscode.window.showErrorMessage(`Block history failed: ${e.message}`);
         }
         break;
       }

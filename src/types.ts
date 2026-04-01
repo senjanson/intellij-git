@@ -164,7 +164,12 @@ export type ExtensionToWebviewMessage =
       type: "remotes-loaded";
       remotes: { name: string; fetchUrl: string; pushUrl: string }[];
     }
-  | { type: "compare-commits-loaded"; hash1: string; hash2: string; files: FileChange[] }
+  | {
+      type: "compare-commits-loaded";
+      hash1: string;
+      hash2: string;
+      files: FileChange[];
+    }
   | { type: "merged-branches-loaded"; branches: string[] }
   | { type: "conflict-files-loaded"; files: FileChange[] };
 
@@ -248,7 +253,12 @@ export type WebviewToExtensionMessage =
   | { type: "delete-tag"; name: string }
   | { type: "push-tag"; name: string; remote: string }
   | { type: "push-all-tags"; remote: string }
-  | { type: "create-annotated-tag"; name: string; hash: string; message: string }
+  | {
+      type: "create-annotated-tag";
+      name: string;
+      hash: string;
+      message: string;
+    }
   | { type: "fetch-remotes" }
   | { type: "add-remote"; name: string; url: string }
   | { type: "remove-remote"; name: string }
@@ -266,5 +276,10 @@ export type WebviewToExtensionMessage =
   | { type: "open-in-browser"; filePath?: string; hash?: string }
   | { type: "copy-web-link"; filePath?: string; hash?: string }
   | { type: "open-exclude-file" }
-  | { type: "show-block-history"; filePath: string; startLine: number; endLine: number }
+  | {
+      type: "show-block-history";
+      filePath: string;
+      startLine: number;
+      endLine: number;
+    }
   | { type: "delete-remote-branch"; name: string; remote: string };

@@ -484,7 +484,9 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
             msg.staged,
           );
           if (!patch.trim()) {
-            vscode.window.showInformationMessage("No changes to create patch from");
+            vscode.window.showInformationMessage(
+              "No changes to create patch from",
+            );
             break;
           }
           await vscode.env.clipboard.writeText(patch);
@@ -503,7 +505,9 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
           const doc = await vscode.workspace.openTextDocument(excludePath);
           await vscode.window.showTextDocument(doc);
         } catch (e: any) {
-          vscode.window.showErrorMessage(`Open exclude file failed: ${e.message}`);
+          vscode.window.showErrorMessage(
+            `Open exclude file failed: ${e.message}`,
+          );
         }
         break;
       }

@@ -297,9 +297,7 @@ export function activate(context: vscode.ExtensionContext): void {
         gitLogProvider.refresh();
         commitPanelProvider.refresh();
       } catch (e: any) {
-        vscode.window.showErrorMessage(
-          `Rebase continue failed: ${e.message}`,
-        );
+        vscode.window.showErrorMessage(`Rebase continue failed: ${e.message}`);
       }
     }),
     vscode.commands.registerCommand("intellijGit.rebaseAbort", async () => {
@@ -337,21 +335,18 @@ export function activate(context: vscode.ExtensionContext): void {
         }
       },
     ),
-    vscode.commands.registerCommand(
-      "intellijGit.cherryPickAbort",
-      async () => {
-        try {
-          await gitService.cherryPickAbort();
-          vscode.window.showInformationMessage("Cherry-pick aborted");
-          gitLogProvider.refresh();
-          commitPanelProvider.refresh();
-        } catch (e: any) {
-          vscode.window.showErrorMessage(
-            `Cherry-pick abort failed: ${e.message}`,
-          );
-        }
-      },
-    ),
+    vscode.commands.registerCommand("intellijGit.cherryPickAbort", async () => {
+      try {
+        await gitService.cherryPickAbort();
+        vscode.window.showInformationMessage("Cherry-pick aborted");
+        gitLogProvider.refresh();
+        commitPanelProvider.refresh();
+      } catch (e: any) {
+        vscode.window.showErrorMessage(
+          `Cherry-pick abort failed: ${e.message}`,
+        );
+      }
+    }),
 
     // ── Show block history (line history) ──
     vscode.commands.registerCommand(
@@ -397,9 +392,7 @@ export function activate(context: vscode.ExtensionContext): void {
           );
           gitLogProvider.refresh();
         } catch (e: any) {
-          vscode.window.showErrorMessage(
-            `Cleanup failed: ${e.message}`,
-          );
+          vscode.window.showErrorMessage(`Cleanup failed: ${e.message}`);
         }
       },
     ),

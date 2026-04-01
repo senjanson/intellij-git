@@ -868,10 +868,7 @@ export class GitService {
     }
   }
 
-  async squashCommits(
-    hashes: string[],
-    message?: string,
-  ): Promise<void> {
+  async squashCommits(hashes: string[], message?: string): Promise<void> {
     if (hashes.length < 2) {
       throw new Error("Need at least 2 commits to squash");
     }
@@ -958,10 +955,7 @@ export class GitService {
     { name: string; fetchUrl: string; pushUrl: string }[]
   > {
     const output = await this.git(["remote", "-v"]);
-    const remotes = new Map<
-      string,
-      { fetchUrl: string; pushUrl: string }
-    >();
+    const remotes = new Map<string, { fetchUrl: string; pushUrl: string }>();
     for (const line of output.split("\n").filter(Boolean)) {
       const match = line.match(/^(\S+)\s+(\S+)\s+\((\w+)\)$/);
       if (match) {
@@ -1015,11 +1009,7 @@ export class GitService {
     ) {
       let detail: string | undefined;
       try {
-        const msgPath = path.join(
-          gitDir,
-          "rebase-merge",
-          "message",
-        );
+        const msgPath = path.join(gitDir, "rebase-merge", "message");
         if (fs.existsSync(msgPath)) {
           detail = fs.readFileSync(msgPath, "utf-8").trim();
         }
@@ -1063,10 +1053,7 @@ export class GitService {
 
   // ── Compare two commits ──
 
-  async compareCommits(
-    hash1: string,
-    hash2: string,
-  ): Promise<FileChange[]> {
+  async compareCommits(hash1: string, hash2: string): Promise<FileChange[]> {
     const output = await this.git([
       "diff",
       "--name-status",
@@ -1087,7 +1074,10 @@ export class GitService {
       .map((line) => line.replace(/^\*?\s+/, "").trim())
       .filter(
         (name) =>
-          name !== "" && name !== "main" && name !== "master" && name !== "develop",
+          name !== "" &&
+          name !== "main" &&
+          name !== "master" &&
+          name !== "develop",
       );
   }
 
@@ -1103,8 +1093,7 @@ export class GitService {
     remote: string = "origin",
     branch?: string,
   ): Promise<void> {
-    const currentBranch =
-      branch || (await this.getCurrentBranch());
+    const currentBranch = branch || (await this.getCurrentBranch());
     await this.git(["push", remote, `${hash}:refs/heads/${currentBranch}`]);
   }
 
@@ -1192,9 +1181,7 @@ export class GitService {
 
     let baseUrl = origin.fetchUrl;
     // Convert SSH URL to HTTPS
-    const sshMatch = baseUrl.match(
-      /^git@([^:]+):(.+?)(?:\.git)?$/,
-    );
+    const sshMatch = baseUrl.match(/^git@([^:]+):(.+?)(?:\.git)?$/);
     if (sshMatch) {
       baseUrl = `https://${sshMatch[1]}/${sshMatch[2]}`;
     } else {
@@ -1217,8 +1204,7 @@ export class GitService {
 
     if (filePath) {
       const ref = hash || "HEAD";
-      const branch =
-        ref === "HEAD" ? await this.getCurrentBranch() : ref;
+      const branch = ref === "HEAD" ? await this.getCurrentBranch() : ref;
       if (isGitHub) {
         let url = `${baseUrl}/blob/${branch}/${filePath}`;
         if (startLine) {
@@ -1255,22 +1241,26 @@ export class GitService {
       if (!fs.existsSync(dir)) {
         fs.mkdirSync(dir, { recursive: true });
       }
-      fs.writeFileSync(excludePath, "# git ls-files --others --exclude-from=.git/info/exclude\n", "utf-8");
+      fs.writeFileSync(
+        excludePath,
+        "# git ls-files --others --exclude-from=.git/info/exclude\n",
+        "utf-8",
+      );
     }
     return excludePath;
   }
 
   // ── Init ──
 
-  async initRepo(
-    directory?: string,
-  ): Promise<void> {
+  async initRepo(directory?: string): Promise<void> {
     await this.git(["init"], directory || this._workspaceRoot);
   }
 
   // ── Worktree ──
 
-  async worktreeList(): Promise<{ path: string; head: string; branch: string }[]> {
+  async worktreeList(): Promise<
+    { path: string; head: string; branch: string }[]
+  > {
     const output = await this.git(["worktree", "list", "--porcelain"]);
     const entries: { path: string; head: string; branch: string }[] = [];
     let current: { path: string; head: string; branch: string } = {
@@ -1292,10 +1282,7 @@ export class GitService {
     return entries;
   }
 
-  async worktreeAdd(
-    worktreePath: string,
-    branch: string,
-  ): Promise<void> {
+  async worktreeAdd(worktreePath: string, branch: string): Promise<void> {
     await this.git(["worktree", "add", worktreePath, branch]);
   }
 

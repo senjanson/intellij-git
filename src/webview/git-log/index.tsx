@@ -998,7 +998,11 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
     items.push({
       label: `Compare with ${state.compareHash.substring(0, 8)}`,
       action: () => {
-        vscode.postMessage({ type: "compare-two-commits", hash1: state.compareHash!, hash2: hash });
+        vscode.postMessage({
+          type: "compare-two-commits",
+          hash1: state.compareHash!,
+          hash2: hash,
+        });
         state.compareHash = null;
       },
     });
@@ -1054,7 +1058,9 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
     {
       label: "Drop Commit",
       action: () => {
-        if (confirm(`Drop commit ${commit.shortHash}? This rewrites history.`)) {
+        if (
+          confirm(`Drop commit ${commit.shortHash}? This rewrites history.`)
+        ) {
           vscode.postMessage({ type: "drop-commit", hash });
         }
       },
@@ -1093,7 +1099,11 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
     {
       label: "Push Up To This Commit...",
       action: () =>
-        vscode.postMessage({ type: "push-up-to-commit", hash, remote: "origin" }),
+        vscode.postMessage({
+          type: "push-up-to-commit",
+          hash,
+          remote: "origin",
+        }),
     },
     {
       label: "Create Patch from Commit",
@@ -1160,7 +1170,10 @@ function showBranchContextMenu(e: MouseEvent, branchName: string): void {
       {
         label: "Compare with Current",
         action: () =>
-          vscode.postMessage({ type: "compare-with-current", name: branchName }),
+          vscode.postMessage({
+            type: "compare-with-current",
+            name: branchName,
+          }),
       },
       { label: "─", action: () => {} },
       {
@@ -1168,8 +1181,14 @@ function showBranchContextMenu(e: MouseEvent, branchName: string): void {
         action: () => {
           const remote = isRemote || "origin";
           const shortName = branchName.replace(/^[^/]+\//, "");
-          if (confirm(`Delete remote branch '${shortName}' from '${remote}'?`)) {
-            vscode.postMessage({ type: "delete-remote-branch", name: shortName, remote });
+          if (
+            confirm(`Delete remote branch '${shortName}' from '${remote}'?`)
+          ) {
+            vscode.postMessage({
+              type: "delete-remote-branch",
+              name: shortName,
+              remote,
+            });
           }
         },
       },
@@ -1194,7 +1213,10 @@ function showBranchContextMenu(e: MouseEvent, branchName: string): void {
       {
         label: "Rename Branch...",
         action: () =>
-          vscode.postMessage({ type: "rename-branch-dialog", name: branchName }),
+          vscode.postMessage({
+            type: "rename-branch-dialog",
+            name: branchName,
+          }),
       },
       {
         label: "Merge into Current",
@@ -1216,7 +1238,10 @@ function showBranchContextMenu(e: MouseEvent, branchName: string): void {
       {
         label: "Compare with Current",
         action: () =>
-          vscode.postMessage({ type: "compare-with-current", name: branchName }),
+          vscode.postMessage({
+            type: "compare-with-current",
+            name: branchName,
+          }),
       },
       {
         label: "Push Branch",
@@ -1625,7 +1650,9 @@ function renderStashSection(): void {
           </div>
         </div>
         <div class="stash-list">
-          ${state.stashes.map((s) => `
+          ${state.stashes
+            .map(
+              (s) => `
             <div class="stash-entry" data-index="${s.index}">
               <span class="stash-name" title="${escapeHtml(s.message)}">${escapeHtml(s.message || `stash@{${s.index}}`)}</span>
               <div class="stash-actions">
@@ -1634,7 +1661,9 @@ function renderStashSection(): void {
                 <button class="icon-btn stash-drop-btn" data-index="${s.index}" title="Drop">×</button>
               </div>
             </div>
-          `).join("")}
+          `,
+            )
+            .join("")}
         </div>
       </div>
     `;
@@ -1726,7 +1755,11 @@ function showTagContextMenu(e: MouseEvent, tagName: string): void {
     {
       label: "Push Tag to Remote",
       action: () =>
-        vscode.postMessage({ type: "push-tag", name: tagName, remote: "origin" }),
+        vscode.postMessage({
+          type: "push-tag",
+          name: tagName,
+          remote: "origin",
+        }),
     },
     {
       label: "Push All Tags",
@@ -1748,7 +1781,11 @@ function showTagContextMenu(e: MouseEvent, tagName: string): void {
 
 // ── Compare Result ──
 
-function showCompareResult(hash1: string, hash2: string, files: FileChange[]): void {
+function showCompareResult(
+  hash1: string,
+  hash2: string,
+  files: FileChange[],
+): void {
   const container = document.getElementById("commit-detail");
   if (!container) return;
   container.innerHTML = `
@@ -1795,7 +1832,9 @@ function showConflictFiles(files: FileChange[]): void {
     </div>
     <div class="detail-files">
       <div class="file-tree" id="file-tree">
-        ${files.map((f) => `
+        ${files
+          .map(
+            (f) => `
           <div class="file-node file-status-conflicted" data-path="${escapeHtml(f.path)}">
             <span class="file-icon">⚠</span>
             <span class="file-name">${escapeHtml(f.path)}</span>
@@ -1804,7 +1843,9 @@ function showConflictFiles(files: FileChange[]): void {
               <button class="btn-xs" data-action="yours" data-path="${escapeHtml(f.path)}">Accept Yours</button>
             </div>
           </div>
-        `).join("")}
+        `,
+          )
+          .join("")}
       </div>
     </div>
   `;
