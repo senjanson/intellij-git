@@ -491,6 +491,25 @@ body {
   color: var(--vscode-list-activeSelectionForeground);
 }
 
+/* Branch highlight: subtle tinted background when branch filter is active */
+.commit-row.branch-highlight {
+  /* background set inline via graph color; this ensures hover/selection override */
+}
+
+.commit-row.branch-highlight:hover {
+  background: var(--vscode-list-hoverBackground);
+}
+
+.commit-row.branch-highlight.selected {
+  background: var(--vscode-list-activeSelectionBackground);
+  color: var(--vscode-list-activeSelectionForeground);
+}
+
+.commit-row.branch-highlight.multi-selected {
+  background: var(--vscode-list-inactiveSelectionBackground);
+  color: var(--vscode-list-inactiveSelectionForeground);
+}
+
 .col-graph {
   flex-shrink: 0;
   min-width: 40px;

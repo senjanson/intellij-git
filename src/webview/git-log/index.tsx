@@ -58,6 +58,8 @@ let state = {
 // Module-level references for virtual scroll
 let _scrollEl: HTMLElement | null = null;
 let _contentEl: Element | null = null;
+let _lastClickedIndex = -1; // for Shift+click range selection
+let _isDragSelecting = false; // for Cmd+drag multi-select
 const ROW_HEIGHT = 22;
 
 // ── Init ──
@@ -457,27 +459,56 @@ function renderVisible(): void {
 
   // Attach click handlers
   _contentEl.querySelectorAll(".commit-row").forEach((row) => {
-    row.addEventListener("click", (e) => {
+    row.addEventListener("mousedown", (e) => {
       const hash = (row as HTMLElement).dataset.hash!;
       const evt = e as MouseEvent;
-      if (evt.ctrlKey || evt.metaKey) {
-        // Toggle multi-select
+      const idx = state.commits.findIndex((c) => c.hash === hash);
+
+      if (evt.shiftKey && _lastClickedIndex >= 0) {
+        // Shift+click: range select from last clicked to current
+        e.preventDefault();
+        const start = Math.min(_lastClickedIndex, idx);
+        const end = Math.max(_lastClickedIndex, idx);
+        if (!evt.ctrlKey && !evt.metaKey) {
+          state.selectedCommits.clear();
+        }
+        for (let i = start; i <= end; i++) {
+          state.selectedCommits.add(state.commits[i].hash);
+        }
+        selectCommit(hash);
+        updateMultiSelectVisuals();
+      } else if (evt.ctrlKey || evt.metaKey) {
+        // Cmd/Ctrl+click: toggle single item in multi-select, start drag mode
+        e.preventDefault();
         if (state.selectedCommits.has(hash)) {
           state.selectedCommits.delete(hash);
         } else {
           state.selectedCommits.add(hash);
         }
-        // Also set as primary selected
+        _lastClickedIndex = idx;
+        _isDragSelecting = true;
         selectCommit(hash);
-        // Update row selection visuals
-        _contentEl?.querySelectorAll(".commit-row").forEach((r) => {
-          const h = (r as HTMLElement).dataset.hash!;
-          r.classList.toggle("multi-selected", state.selectedCommits.has(h));
-        });
+        updateMultiSelectVisuals();
       } else {
+        // Normal click
         state.selectedCommits.clear();
+        _lastClickedIndex = idx;
         selectCommit(hash);
+        updateMultiSelectVisuals();
       }
+    });
+    // Cmd+drag: select rows as mouse moves over them
+    row.addEventListener("mouseenter", (e) => {
+      if (!_isDragSelecting) return;
+      const evt = e as MouseEvent;
+      if (!(evt.buttons & 1)) {
+        _isDragSelecting = false;
+        return;
+      }
+      const hash = (row as HTMLElement).dataset.hash!;
+      state.selectedCommits.add(hash);
+      selectCommit(hash);
+      row.classList.add("multi-selected");
     });
     row.addEventListener("dblclick", () => {
       const hash = (row as HTMLElement).dataset.hash!;
@@ -500,6 +531,18 @@ function renderVisible(): void {
       const hash = (row as HTMLElement).dataset.hash!;
       showCommitContextMenu(e as MouseEvent, hash);
     });
+  });
+}
+
+// End Cmd+drag on mouseup anywhere
+document.addEventListener("mouseup", () => {
+  _isDragSelecting = false;
+});
+
+function updateMultiSelectVisuals(): void {
+  _contentEl?.querySelectorAll(".commit-row").forEach((r) => {
+    const h = (r as HTMLElement).dataset.hash!;
+    r.classList.toggle("multi-selected", state.selectedCommits.has(h));
   });
 }
 
@@ -637,10 +680,18 @@ function renderCommitRow(
   // Author avatar
   const avatarUrl = getGravatarUrl(commit.authorEmail);
 
+  // Branch highlight: subtle background tint when branch filter is active
+  const branchColor =
+    commit.graphColor != null && state.filter.branch
+      ? GRAPH_COLORS[commit.graphColor % GRAPH_COLORS.length]
+      : null;
+  const branchBgStyle = branchColor ? `background: ${branchColor}12;` : "";
+  const branchHighlightClass = state.filter.branch ? " branch-highlight" : "";
+
   return `
-    <div class="commit-row ${isSelected ? "selected" : ""}"
+    <div class="commit-row ${isSelected ? "selected" : ""}${branchHighlightClass}"
       data-hash="${commit.hash}"
-      style="position: absolute; top: ${y}px; height: 22px; left: 0; right: 0;">
+      style="position: absolute; top: ${y}px; height: 22px; left: 0; right: 0; ${branchBgStyle}">
       <div class="col-graph" style="min-width: ${Math.max(graphWidth, 40)}px">${graphSvg}</div>
       <div class="col-message">
         ${sigBadge}
@@ -1159,9 +1210,12 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
       {
         label: `Cherry-Pick ${state.selectedCommits.size} Commits`,
         action: () => {
-          for (const h of state.selectedCommits) {
-            vscode.postMessage({ type: "cherry-pick", hash: h });
-          }
+          // Sort by commit order (oldest first) to cherry-pick in correct sequence
+          const ordered = state.commits
+            .filter((c) => state.selectedCommits.has(c.hash))
+            .map((c) => c.hash)
+            .reverse();
+          vscode.postMessage({ type: "cherry-pick-multiple", hashes: ordered });
           state.selectedCommits.clear();
         },
       },

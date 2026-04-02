@@ -277,6 +277,22 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
         }
         break;
 
+      case "cherry-pick-multiple":
+        try {
+          let picked = 0;
+          for (const hash of msg.hashes) {
+            await this._gitService.cherryPick(hash);
+            picked++;
+          }
+          vscode.window.showInformationMessage(
+            `Cherry-picked ${picked} commits`,
+          );
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Cherry-pick failed: ${e.message}`);
+        }
+        break;
+
       case "revert-commit":
         try {
           await this._gitService.revertCommit(msg.hash);

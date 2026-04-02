@@ -282,6 +282,7 @@ export type WebviewToExtensionMessage =
   | { type: "open-file-at-revision"; hash: string; filePath: string }
   | { type: "copy-to-clipboard"; text: string }
   | { type: "cherry-pick"; hash: string }
+  | { type: "cherry-pick-multiple"; hashes: string[] }
   | { type: "revert-commit"; hash: string }
   | { type: "reset-to-commit"; hash: string; mode: "soft" | "mixed" | "hard" }
   | { type: "create-tag"; name: string; hash: string }
