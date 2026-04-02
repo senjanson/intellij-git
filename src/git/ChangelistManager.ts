@@ -7,18 +7,25 @@ const DEFAULT_CHANGELIST_NAME = "Changes";
 /**
  * Manages IntelliJ-style changelists.
  * Changelists group files logically for selective commits.
- * Stored in .intellij-git/changelists.json
+ * Stored in .git/intellij-git/changelists.json (not tracked by git)
  */
 export class ChangelistManager {
   private _storePath: string;
   private _changelists: Changelist[] = [];
 
   constructor(workspaceRoot: string) {
-    const storeDir = path.join(workspaceRoot, ".intellij-git");
+    const storeDir = path.join(workspaceRoot, ".git", "intellij-git");
     if (!fs.existsSync(storeDir)) {
       fs.mkdirSync(storeDir, { recursive: true });
     }
     this._storePath = path.join(storeDir, "changelists.json");
+
+    // One-time migration from old location
+    const oldPath = path.join(workspaceRoot, ".intellij-git", "changelists.json");
+    if (fs.existsSync(oldPath) && !fs.existsSync(this._storePath)) {
+      try { fs.renameSync(oldPath, this._storePath); } catch { /* ignore */ }
+    }
+
     this._load();
   }
 

@@ -14,7 +14,14 @@ export class ShelfManager {
     private readonly _gitService: GitService,
     workspaceRoot: string,
   ) {
-    this._shelfDir = path.join(workspaceRoot, ".intellij-git", "shelf");
+    this._shelfDir = path.join(workspaceRoot, ".git", "intellij-git", "shelf");
+
+    // One-time migration from old location
+    const oldShelfDir = path.join(workspaceRoot, ".intellij-git", "shelf");
+    if (fs.existsSync(oldShelfDir) && !fs.existsSync(this._shelfDir)) {
+      try { fs.renameSync(oldShelfDir, this._shelfDir); } catch { /* ignore */ }
+    }
+
     this._ensureDir();
   }
 

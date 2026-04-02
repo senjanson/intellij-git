@@ -370,7 +370,10 @@
     "watch": "node esbuild.config.js --watch",
     "build:prod": "node esbuild.config.js --production",
     "package": "vsce package",
-    "lint": "eslint src --ext ts,tsx"
+    "lint": "eslint src --ext ts,tsx",
+    "export": "bash scripts/package-and-install.sh --all",
+    "export:vscode": "bash scripts/package-and-install.sh --vscode",
+    "export:cursor": "bash scripts/package-and-install.sh --cursor"
   },
   "devDependencies": {
     "@types/node": "^20.11.0",

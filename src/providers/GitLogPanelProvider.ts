@@ -27,7 +27,8 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
   private _getSavedFiltersPath(): string {
     return path.join(
       this._gitService.workspaceRoot,
-      ".intellij-git",
+      ".git",
+      "intellij-git",
       "saved-filters.json",
     );
   }
