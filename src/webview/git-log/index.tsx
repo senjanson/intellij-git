@@ -462,6 +462,8 @@ function renderVisible(): void {
     row.addEventListener("mousedown", (e) => {
       const hash = (row as HTMLElement).dataset.hash!;
       const evt = e as MouseEvent;
+      // Only handle left mouse button; ignore right-click (button=2)
+      if (evt.button !== 0) return;
       const idx = state.commits.findIndex((c) => c.hash === hash);
 
       if (evt.shiftKey && _lastClickedIndex >= 0) {
@@ -1622,11 +1624,22 @@ function showContextMenu(
   }
 
   document.body.appendChild(menu);
-  document.addEventListener("click", removeContextMenu, { once: true });
+  // Use mousedown (not click) so dismissal works even if DOM is rebuilt during the event
+  setTimeout(() => {
+    document.addEventListener("mousedown", removeContextMenu, { once: true });
+    document.addEventListener("keydown", _onContextMenuKeyDown);
+  }, 0);
+}
+
+function _onContextMenuKeyDown(e: KeyboardEvent): void {
+  if (e.key === "Escape") {
+    removeContextMenu();
+  }
 }
 
 function removeContextMenu(): void {
   document.querySelector(".context-menu")?.remove();
+  document.removeEventListener("keydown", _onContextMenuKeyDown);
 }
 
 // ── Filter Handlers ──
