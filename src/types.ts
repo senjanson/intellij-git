@@ -514,4 +514,17 @@ export type WebviewToExtensionMessage =
   | { type: "fetch-recent-commits" }
   | { type: "commit-amend-specific"; targetHash: string; message?: string }
   // ── Ignored files ──
-  | { type: "fetch-ignored-files" };
+  | { type: "fetch-ignored-files" }
+  // ── Rollback dialog ──
+  | { type: "rollback-changes-dialog" }
+  // ── Context menu actions ──
+  | { type: "open-file-in-editor"; path: string }
+  | { type: "delete-file"; path: string }
+  | { type: "commit-single-file"; path: string; message: string }
+  // ── Dialog-first actions (backend prompts via showInputBox/showWarningMessage) ──
+  | { type: "commit-file-dialog"; path: string }
+  | { type: "rollback-file-dialog"; path: string }
+  | { type: "new-changelist-dialog" }
+  | { type: "edit-changelist-dialog"; id: string }
+  | { type: "shelve-file-dialog"; filePaths: string[] }
+  | { type: "stash-file-dialog"; filePaths: string[] };

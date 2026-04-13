@@ -468,6 +468,7 @@ function renderFileLists(): void {
   // Attach file handlers
   container.querySelectorAll(".file-item").forEach((el) => {
     const filePath = (el as HTMLElement).dataset.path!;
+    const isStaged = (el as HTMLElement).dataset.staged === "true";
 
     el.querySelector<HTMLInputElement>(".file-checkbox")?.addEventListener(
       "click",
@@ -1018,15 +1019,7 @@ function setupChangesToolbarHandlers(): void {
   document.getElementById("btn-toolbar-commit")?.addEventListener("click", doCommit);
 
   document.getElementById("btn-toolbar-rollback")?.addEventListener("click", () => {
-    const allFiles = [...state.staged, ...state.unstaged];
-    if (allFiles.length === 0) return;
-    const confirm = window.confirm(
-      `Rollback ${allFiles.length} file(s)? This cannot be undone.`,
-    );
-    if (!confirm) return;
-    for (const f of allFiles) {
-      vscode.postMessage({ type: "revert-file", path: f.path });
-    }
+    vscode.postMessage({ type: "rollback-changes-dialog" });
   });
 
   document.getElementById("btn-toolbar-diff")?.addEventListener("click", () => {
@@ -1444,94 +1437,35 @@ function showFileContextMenu(
   isStaged: boolean,
 ): void {
   removeContextMenu();
-  const file = (isStaged ? state.staged : state.unstaged).find(
-    (f) => f.path === filePath,
-  );
-  const isConflicted = file?.status === "conflicted";
-
-  const items: { label: string; action: () => void }[] = [
-    {
-      label: isStaged ? "Unstage" : "Stage",
-      action: () =>
-        vscode.postMessage({
-          type: isStaged ? "unstage-file" : "stage-file",
-          path: filePath,
-        }),
-    },
-    {
-      label: "Show Diff",
-      action: () =>
-        vscode.postMessage(buildCommitPanelDiffMessage(filePath, isStaged)),
-    },
-    {
-      label: "Revert Changes",
-      action: () => vscode.postMessage({ type: "revert-file", path: filePath }),
-    },
-  ];
-
-  if (isConflicted) {
-    items.push(
-      { label: "─", action: () => {} },
-      {
-        label: "Accept Theirs",
-        action: () =>
-          vscode.postMessage({ type: "accept-theirs", path: filePath }),
-      },
-      {
-        label: "Accept Yours",
-        action: () =>
-          vscode.postMessage({ type: "accept-yours", path: filePath }),
-      },
-    );
-  }
-
-  items.push(
-    { label: "─", action: () => {} },
-    {
-      label: "Ignore File",
-      action: () => vscode.postMessage({ type: "ignore-file", path: filePath }),
-    },
-    {
-      label: "Move to Shelf...",
-      action: () => {
-        const name = prompt("Shelf name:");
-        if (name) {
-          vscode.postMessage({
-            type: "shelve-files",
-            filePaths: [filePath],
-            name,
-          });
-        }
-      },
-    },
-    {
-      label: "Stash This File...",
-      action: () => {
-        const message = prompt("Stash message (optional):");
-        if (message !== null) {
-          vscode.postMessage({
-            type: "stash-push",
-            message: message || undefined,
-            filePaths: [filePath],
-          });
-        }
-      },
-    },
-    {
-      label: "Create Patch",
-      action: () =>
-        vscode.postMessage({
-          type: "create-patch",
-          filePaths: [filePath],
-          staged: isStaged,
-        }),
-    },
+  const file =
+    state.staged.find((f) => f.path === filePath) ||
+    state.unstaged.find((f) => f.path === filePath);
+  const status = file?.status;
+  const isUntracked = status === "untracked";
+  const isAdded = status === "added";
+  const isConflicted = status === "conflicted";
+  const currentChangelist = state.changelists.find((cl) =>
+    cl.files.includes(filePath),
   );
 
-  // Changelist submenu
+  const items: { label: string; action: () => void }[] = [];
+
+  // ── Commit / Rollback / Move to Another Changelist ──
+  items.push({
+    label: "Commit File...",
+    action: () =>
+      vscode.postMessage({ type: "commit-file-dialog", path: filePath }),
+  });
+
+  items.push({
+    label: "Rollback...",
+    action: () =>
+      vscode.postMessage({ type: "rollback-file-dialog", path: filePath }),
+  });
+
   if (state.changelists.length > 1) {
-    items.push({ label: "─", action: () => {} });
     for (const cl of state.changelists) {
+      if (cl.id === currentChangelist?.id) continue;
       items.push({
         label: `Move to "${cl.name}"`,
         action: () =>
@@ -1544,13 +1478,127 @@ function showFileContextMenu(
     }
   }
 
-  items.push(
-    { label: "─", action: () => {} },
-    {
-      label: "Open Exclude File",
-      action: () => vscode.postMessage({ type: "open-exclude-file" }),
-    },
-  );
+  // ── Show Diff / Jump to Source ──
+  items.push({ label: "─", action: () => {} });
+
+  items.push({
+    label: "Show Diff",
+    action: () =>
+      vscode.postMessage(buildCommitPanelDiffMessage(filePath, isStaged)),
+  });
+
+  items.push({
+    label: "Jump to Source",
+    action: () =>
+      vscode.postMessage({ type: "open-file-in-editor", path: filePath }),
+  });
+
+  // ── Delete / Add to VCS ──
+  items.push({ label: "─", action: () => {} });
+
+  items.push({
+    label: "Delete...",
+    action: () =>
+      vscode.postMessage({ type: "delete-file", path: filePath }),
+  });
+
+  if (isUntracked) {
+    items.push({
+      label: "Add to VCS",
+      action: () => vscode.postMessage({ type: "stage-file", path: filePath }),
+    });
+  }
+
+  // ── Conflict resolution ──
+  if (isConflicted) {
+    items.push({ label: "─", action: () => {} });
+    items.push({
+      label: "Accept Theirs",
+      action: () =>
+        vscode.postMessage({ type: "accept-theirs", path: filePath }),
+    });
+    items.push({
+      label: "Accept Yours",
+      action: () =>
+        vscode.postMessage({ type: "accept-yours", path: filePath }),
+    });
+  }
+
+  // ── Changelist / Patch / Shelve ──
+  items.push({ label: "─", action: () => {} });
+
+  items.push({
+    label: "New Changelist...",
+    action: () => vscode.postMessage({ type: "new-changelist-dialog" }),
+  });
+
+  if (currentChangelist) {
+    items.push({
+      label: "Edit Changelist...",
+      action: () =>
+        vscode.postMessage({
+          type: "edit-changelist-dialog",
+          id: currentChangelist.id,
+        }),
+    });
+  }
+
+  items.push({
+    label: "Create Patch from Local Changes...",
+    action: () =>
+      vscode.postMessage({
+        type: "create-patch",
+        filePaths: [filePath],
+        staged: isStaged,
+      }),
+  });
+
+  items.push({
+    label: "Copy as Patch to Clipboard",
+    action: () =>
+      vscode.postMessage({
+        type: "create-patch",
+        filePaths: [filePath],
+        staged: isStaged,
+      }),
+  });
+
+  items.push({ label: "─", action: () => {} });
+
+  items.push({
+    label: "Shelve Changes...",
+    action: () =>
+      vscode.postMessage({
+        type: "shelve-file-dialog",
+        filePaths: [filePath],
+      }),
+  });
+
+  items.push({
+    label: "Stash This File...",
+    action: () =>
+      vscode.postMessage({
+        type: "stash-file-dialog",
+        filePaths: [filePath],
+      }),
+  });
+
+  items.push({
+    label: "Ignore File",
+    action: () =>
+      vscode.postMessage({ type: "ignore-file", path: filePath }),
+  });
+
+  // ── Refresh ──
+  items.push({ label: "─", action: () => {} });
+
+  items.push({
+    label: "Refresh",
+    action: () => vscode.postMessage({ type: "fetch-status" }),
+  });
+
+  // Suppress unused warning
+  void isAdded;
 
   showContextMenu(e.clientX, e.clientY, items);
 }

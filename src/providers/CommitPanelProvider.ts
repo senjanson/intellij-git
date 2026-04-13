@@ -1,5 +1,6 @@
 import * as vscode from "vscode";
 import * as path from "path";
+import * as fs from "fs";
 import { GitService } from "../git/GitService";
 import { ShelfManager } from "../git/ShelfManager";
 import { ChangelistManager } from "../git/ChangelistManager";
@@ -817,7 +818,340 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         this._postMessage({ type: "ignored-files-loaded", files });
         break;
       }
+
+      case "rollback-changes-dialog":
+        await this._showRollbackDialog();
+        break;
+
+      case "open-file-in-editor": {
+        const absPath = path.join(this._gitService.workspaceRoot, msg.path);
+        try {
+          await vscode.commands.executeCommand(
+            "vscode.open",
+            vscode.Uri.file(absPath),
+          );
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Open file failed: ${e?.message ?? e}`);
+        }
+        break;
+      }
+
+      case "delete-file": {
+        const confirm = await vscode.window.showWarningMessage(
+          `Delete ${msg.path}? This cannot be undone.`,
+          { modal: true },
+          "Delete",
+        );
+        if (confirm !== "Delete") break;
+        await this._enqueueGitOp(async () => {
+          const absPath = path.join(this._gitService.workspaceRoot, msg.path);
+          try {
+            // If the file is tracked, git rm (removes from index + disk).
+            // Otherwise just delete from disk.
+            const tracked = (
+              await this._gitService
+                .gitAllowNonZero(["ls-files", "--", msg.path])
+                .catch(() => "")
+            ).trim();
+            if (tracked) {
+              await this._gitService.git(["rm", "-f", "--", msg.path]);
+            } else if (fs.existsSync(absPath)) {
+              fs.rmSync(absPath, { recursive: true, force: true });
+            }
+            await this._refreshState();
+          } catch (e: any) {
+            vscode.window.showErrorMessage(`Delete failed: ${e?.message ?? e}`);
+          }
+        });
+        break;
+      }
+
+      case "commit-file-dialog": {
+        const message = await vscode.window.showInputBox({
+          title: `Commit ${msg.path}`,
+          prompt: "Commit message",
+          ignoreFocusOut: true,
+        });
+        if (!message?.trim()) break;
+        await this._enqueueGitOp(async () => {
+          try {
+            await this._gitService.git([
+              "commit",
+              "-o",
+              "-m",
+              message.trim(),
+              "--",
+              msg.path,
+            ]);
+            this._postMessage({ type: "commit-success" });
+            vscode.window.showInformationMessage(`Committed ${msg.path}`);
+            await this._refreshState();
+          } catch (e: any) {
+            vscode.window.showErrorMessage(
+              `Commit file failed: ${e?.message ?? e}`,
+            );
+          }
+        });
+        break;
+      }
+
+      case "rollback-file-dialog": {
+        const confirm = await vscode.window.showWarningMessage(
+          `Rollback ${msg.path}? This cannot be undone.`,
+          { modal: true },
+          "Rollback",
+        );
+        if (confirm !== "Rollback") break;
+        await this._enqueueGitOp(async () => {
+          try {
+            await this._gitService.revertFile(msg.path);
+            await this._refreshState();
+          } catch (e: any) {
+            vscode.window.showErrorMessage(
+              `Rollback failed: ${e?.message ?? e}`,
+            );
+          }
+        });
+        break;
+      }
+
+      case "new-changelist-dialog": {
+        const name = await vscode.window.showInputBox({
+          title: "New Changelist",
+          prompt: "Changelist name",
+          ignoreFocusOut: true,
+        });
+        if (!name?.trim()) break;
+        this._changelistManager.create(name.trim());
+        this._postMessage({
+          type: "changelists-loaded",
+          changelists: this._changelistManager.getAll(),
+        });
+        break;
+      }
+
+      case "edit-changelist-dialog": {
+        const cl = this._changelistManager.getAll().find((c) => c.id === msg.id);
+        if (!cl) break;
+        const name = await vscode.window.showInputBox({
+          title: "Rename Changelist",
+          prompt: "New name",
+          value: cl.name,
+          ignoreFocusOut: true,
+        });
+        if (!name?.trim() || name.trim() === cl.name) break;
+        this._changelistManager.rename(msg.id, name.trim());
+        this._postMessage({
+          type: "changelists-loaded",
+          changelists: this._changelistManager.getAll(),
+        });
+        break;
+      }
+
+      case "shelve-file-dialog": {
+        const name = await vscode.window.showInputBox({
+          title: "Shelve Changes",
+          prompt: "Shelf name (optional)",
+          ignoreFocusOut: true,
+        });
+        if (name === undefined) break;
+        try {
+          await this._shelfManager.shelveFiles(msg.filePaths, name);
+          await this._refreshState(true);
+          vscode.window.showInformationMessage(
+            `Shelved ${msg.filePaths.length} file(s)`,
+          );
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Shelve failed: ${e?.message ?? e}`);
+        }
+        break;
+      }
+
+      case "stash-file-dialog": {
+        const message = await vscode.window.showInputBox({
+          title: "Stash File",
+          prompt: "Stash message (optional)",
+          ignoreFocusOut: true,
+        });
+        if (message === undefined) break;
+        await this._enqueueGitOp(async () => {
+          try {
+            await this._gitService.stashPush(
+              message || undefined,
+              msg.filePaths,
+            );
+            await this._refreshState(false, true);
+            vscode.window.showInformationMessage("Stashed file(s)");
+          } catch (e: any) {
+            vscode.window.showErrorMessage(`Stash failed: ${e?.message ?? e}`);
+          }
+        });
+        break;
+      }
+
+      case "commit-single-file": {
+        if (!msg.message.trim()) {
+          vscode.window.showErrorMessage("Commit message cannot be empty");
+          break;
+        }
+        await this._enqueueGitOp(async () => {
+          try {
+            // `git commit -o -m <msg> -- <path>` commits ONLY the given path,
+            // bypassing the index state of other files.
+            await this._gitService.git([
+              "commit",
+              "-o",
+              "-m",
+              msg.message,
+              "--",
+              msg.path,
+            ]);
+            this._postMessage({ type: "commit-success" });
+            vscode.window.showInformationMessage(`Committed ${msg.path}`);
+            await this._refreshState();
+          } catch (e: any) {
+            this._postMessage({
+              type: "commit-error",
+              error: e?.message ?? String(e),
+            });
+            vscode.window.showErrorMessage(
+              `Commit file failed: ${e?.message ?? e}`,
+            );
+          }
+        });
+        break;
+      }
     }
+  }
+
+  private async _showRollbackDialog(): Promise<void> {
+    const { staged, unstaged } = await this._gitService.getStatus();
+    // Deduplicate by path (a file can appear in both staged+unstaged), prefer
+    // the staged status for display since it's the "more advanced" state.
+    const byPath = new Map<
+      string,
+      { path: string; status: string; staged: boolean }
+    >();
+    for (const f of unstaged) {
+      byPath.set(f.path, { path: f.path, status: f.status, staged: false });
+    }
+    for (const f of staged) {
+      byPath.set(f.path, { path: f.path, status: f.status, staged: true });
+    }
+    const allFiles = Array.from(byPath.values());
+    if (allFiles.length === 0) {
+      vscode.window.showInformationMessage("Nothing to rollback.");
+      return;
+    }
+
+    const statusLabel = (s: string): string => {
+      switch (s) {
+        case "modified":
+          return "M";
+        case "added":
+          return "A";
+        case "deleted":
+          return "D";
+        case "renamed":
+          return "R";
+        case "copied":
+          return "C";
+        case "untracked":
+          return "?";
+        case "conflicted":
+          return "!";
+        default:
+          return s.charAt(0).toUpperCase();
+      }
+    };
+
+    type FilePick = vscode.QuickPickItem & { filePath: string; status: string };
+    const items: FilePick[] = allFiles.map((f) => {
+      const slash = f.path.lastIndexOf("/");
+      const name = slash >= 0 ? f.path.substring(slash + 1) : f.path;
+      const dir = slash >= 0 ? f.path.substring(0, slash) : "";
+      return {
+        label: `$(git-commit) ${statusLabel(f.status)}  ${name}`,
+        description: dir,
+        filePath: f.path,
+        status: f.status,
+        picked: true,
+      };
+    });
+
+    const title =
+      allFiles.length === 1
+        ? "Rollback Changes — 1 file"
+        : `Rollback Changes — ${allFiles.length} files`;
+
+    const picked = await vscode.window.showQuickPick(items, {
+      title,
+      placeHolder: "Select files to rollback (Space to toggle, Enter to confirm)",
+      canPickMany: true,
+      ignoreFocusOut: true,
+      matchOnDescription: true,
+    });
+
+    if (!picked || picked.length === 0) return;
+
+    // If any "added" (newly staged) file is selected, ask whether to also
+    // delete local copies — matches IntelliJ's "Delete local copies of added
+    // files" checkbox.
+    const hasAdded = picked.some((p) => p.status === "added");
+    let deleteAddedLocal = false;
+    if (hasAdded) {
+      const choice = await vscode.window.showQuickPick(
+        [
+          {
+            label: "Keep local copies",
+            description:
+              "Unstage added files but leave them on disk as untracked",
+            value: false,
+          },
+          {
+            label: "Delete local copies",
+            description:
+              "Unstage and delete newly added files from disk (destructive)",
+            value: true,
+          },
+        ],
+        {
+          title: "Added files found",
+          placeHolder: "What should happen to newly added files?",
+          ignoreFocusOut: true,
+        },
+      );
+      if (!choice) return;
+      deleteAddedLocal = choice.value;
+    }
+
+    const confirm = await vscode.window.showWarningMessage(
+      `Rollback ${picked.length} file(s)? This cannot be undone.`,
+      { modal: true },
+      "Rollback",
+    );
+    if (confirm !== "Rollback") return;
+
+    await this._enqueueGitOp(async () => {
+      for (const p of picked) {
+        try {
+          if (p.status === "added" && !deleteAddedLocal) {
+            // Only unstage, leave on disk as untracked.
+            await this._gitService.unstageFile(p.filePath);
+          } else {
+            await this._gitService.revertFile(p.filePath);
+          }
+        } catch (e: any) {
+          vscode.window.showErrorMessage(
+            `Rollback failed for ${p.filePath}: ${e?.message ?? e}`,
+          );
+        }
+      }
+      await this._refreshState();
+    });
+    vscode.window.showInformationMessage(
+      `Rolled back ${picked.length} file(s)`,
+    );
   }
 
   private async _loadStatus(): Promise<void> {
