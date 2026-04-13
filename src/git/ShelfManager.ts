@@ -19,7 +19,11 @@ export class ShelfManager {
     // One-time migration from old location
     const oldShelfDir = path.join(workspaceRoot, ".intellij-git", "shelf");
     if (fs.existsSync(oldShelfDir) && !fs.existsSync(this._shelfDir)) {
-      try { fs.renameSync(oldShelfDir, this._shelfDir); } catch { /* ignore */ }
+      try {
+        fs.renameSync(oldShelfDir, this._shelfDir);
+      } catch {
+        /* ignore */
+      }
     }
 
     this._ensureDir();
@@ -134,7 +138,9 @@ export class ShelfManager {
     }
 
     if (failures.length > 0) {
-      throw new Error(`Failed to apply shelved changes for: ${failures.join(", ")}`);
+      throw new Error(
+        `Failed to apply shelved changes for: ${failures.join(", ")}`,
+      );
     }
 
     if (deleteAfter && failures.length === 0) {
@@ -161,9 +167,7 @@ export class ShelfManager {
       }
     }
 
-    return entries.sort(
-      (a, b) => b.createdAt - a.createdAt,
-    );
+    return entries.sort((a, b) => b.createdAt - a.createdAt);
   }
 
   private _safeEntryPath(id: string): string | null {

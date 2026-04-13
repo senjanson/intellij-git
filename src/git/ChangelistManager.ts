@@ -21,9 +21,21 @@ export class ChangelistManager {
     this._storePath = path.join(storeDir, "changelists.json");
 
     // One-time migration from old location
-    const oldPath = path.join(workspaceRoot, ".intellij-git", "changelists.json");
+    const oldDir = path.join(workspaceRoot, ".intellij-git");
+    const oldPath = path.join(oldDir, "changelists.json");
     if (fs.existsSync(oldPath) && !fs.existsSync(this._storePath)) {
-      try { fs.renameSync(oldPath, this._storePath); } catch { /* ignore */ }
+      try {
+        fs.renameSync(oldPath, this._storePath);
+      } catch {
+        /* ignore */
+      }
+    }
+    // Clean up old file regardless of migration outcome
+    if (fs.existsSync(oldPath)) {
+      try { fs.unlinkSync(oldPath); } catch { /* ignore */ }
+    }
+    if (fs.existsSync(oldDir)) {
+      try { fs.rmSync(oldDir, { recursive: true, force: true }); } catch { /* ignore */ }
     }
 
     this._load();
