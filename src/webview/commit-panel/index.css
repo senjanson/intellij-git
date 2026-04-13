@@ -24,45 +24,68 @@ body {
   height: 100%;
 }
 
-.commit-header {
+/* ── IntelliJ-style Changes toolbar (top of commit panel) ── */
+.changes-toolbar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  min-height: 34px;
-  padding: 0 10px;
+  gap: 1px;
+  padding: 2px 4px;
+  min-height: 26px;
   border-bottom: 1px solid
     var(--vscode-panel-border, var(--vscode-sideBar-border));
-  background: color-mix(
-    in srgb,
-    var(--vscode-sideBar-background, var(--vscode-editor-background)) 92%,
-    var(
-        --vscode-editorGroupHeader-tabsBackground,
-        var(--vscode-editor-background)
-      )
-      8%
-  );
+  background: var(--vscode-sideBar-background, var(--vscode-editor-background));
+  flex-shrink: 0;
 }
 
-.commit-header-title {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
+.changes-toolbar .icon-btn {
+  min-width: 22px;
+  width: 22px;
+  height: 22px;
+  padding: 0;
 }
 
-.commit-header-label {
-  font-size: 12px;
-  font-weight: 700;
+.changes-toolbar .toolbar-separator {
+  display: inline-block;
+  width: 1px;
+  height: 14px;
+  margin: 0 4px;
+  background: var(--vscode-panel-border, rgba(128, 128, 128, 0.35));
+  opacity: 0.6;
 }
 
-.commit-header-meta {
-  font-size: 11px;
-  color: var(--vscode-descriptionForeground);
-}
-
-.commit-header-actions {
-  display: flex;
-  align-items: center;
+/* Untracked section chevron */
+.section-header-untracked {
+  cursor: pointer;
   gap: 4px;
+  justify-content: flex-start;
+}
+
+.section-chevron {
+  font-size: 12px;
+  opacity: 0.75;
+}
+
+/* Changelists popup */
+.commit-popup-menu {
+  background: var(--vscode-menu-background, var(--vscode-editorWidget-background));
+  color: var(--vscode-menu-foreground, var(--vscode-foreground));
+  border: 1px solid var(--vscode-menu-border, var(--vscode-panel-border));
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
+  min-width: 200px;
+  z-index: 1000;
+  padding: 4px 0;
+  font-size: 12px;
+}
+
+.commit-popup-item {
+  padding: 5px 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.commit-popup-item:hover {
+  background: var(--vscode-menu-selectionBackground, var(--vscode-list-hoverBackground));
+  color: var(--vscode-menu-selectionForeground, var(--vscode-foreground));
 }
 
 .commit-panel {
@@ -158,6 +181,24 @@ body {
 
 .file-item:hover .file-actions {
   visibility: visible;
+}
+
+/* File-level checkbox (stage/unstage toggle) */
+.file-checkbox {
+  margin: 0 2px 0 0;
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+/* Group-level tri-state checkbox on changelist/untracked header */
+.group-checkbox {
+  margin: 0 4px 0 0;
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  cursor: pointer;
 }
 
 .file-status-icon {
@@ -853,11 +894,16 @@ body {
   border-bottom: 1px solid rgba(128, 128, 128, 0.1);
 }
 
+.changelist-group-unassigned .changelist-header {
+  font-style: italic;
+  opacity: 0.75;
+}
+
 .changelist-header {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  padding: 4px 12px;
+  gap: 4px;
+  padding: 4px 8px 4px 6px;
   font-size: 11px;
   color: var(--vscode-descriptionForeground);
   background: color-mix(
@@ -865,11 +911,37 @@ body {
     var(--vscode-sideBar-background, var(--vscode-editor-background)) 94%,
     var(--vscode-editorWidget-background, var(--vscode-editor-background)) 6%
   );
-  cursor: default;
+  cursor: pointer;
+  user-select: none;
+}
+
+.changelist-header:hover {
+  background: var(--vscode-list-hoverBackground);
+  color: var(--vscode-list-hoverForeground, var(--vscode-foreground));
+}
+
+.changelist-header:hover .changelist-actions {
+  opacity: 1;
 }
 
 .changelist-header.changelist-default {
   font-weight: 600;
+}
+
+.changelist-header.changelist-drag-over {
+  background: color-mix(
+    in srgb,
+    var(--vscode-focusBorder) 20%,
+    var(--vscode-list-hoverBackground) 80%
+  );
+  outline: 1px dashed var(--vscode-focusBorder);
+  outline-offset: -1px;
+}
+
+.changelist-chevron {
+  font-size: 11px;
+  flex-shrink: 0;
+  opacity: 0.7;
 }
 
 .changelist-name {
@@ -877,10 +949,40 @@ body {
   text-overflow: ellipsis;
   white-space: nowrap;
   flex: 1;
+  min-width: 0;
+}
+
+.changelist-count {
+  flex-shrink: 0;
+  opacity: 0.7;
+  font-size: 10px;
+}
+
+.changelist-actions {
+  opacity: 0;
+  transition: opacity 0.1s;
+  flex-shrink: 0;
+  margin-left: 2px;
 }
 
 .changelist-file-list {
   max-height: none;
+}
+
+.changelist-file-list.changelist-drag-over {
+  background: color-mix(
+    in srgb,
+    var(--vscode-focusBorder) 10%,
+    var(--vscode-sideBar-background, var(--vscode-editor-background)) 90%
+  );
+  outline: 1px dashed var(--vscode-focusBorder);
+  outline-offset: -1px;
+}
+
+.changelist-drop-hint {
+  font-style: italic;
+  color: var(--vscode-descriptionForeground);
+  opacity: 0.7;
 }
 
 /* ── Drag-to-Shelf ── */
@@ -896,4 +998,100 @@ body {
   );
   outline: 2px dashed var(--vscode-focusBorder);
   outline-offset: -2px;
+}
+
+/* ── View Options popup ── */
+.view-options-menu {
+  min-width: 180px;
+  padding: 4px 0;
+}
+
+.commit-popup-section-title {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  color: var(--vscode-descriptionForeground);
+  padding: 4px 12px 2px;
+  user-select: none;
+}
+
+.commit-popup-check-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 12px;
+  cursor: pointer;
+  white-space: nowrap;
+  font-size: var(--vscode-font-size, 13px);
+}
+
+.commit-popup-check-item:hover {
+  background: var(--vscode-list-hoverBackground);
+}
+
+.commit-popup-check-item input[type="checkbox"] {
+  margin: 0;
+  cursor: pointer;
+}
+
+.commit-popup-separator {
+  height: 1px;
+  background: var(--vscode-panel-border, var(--vscode-sideBar-border));
+  margin: 4px 0;
+}
+
+/* ── Directory grouping ── */
+.dir-group {
+  margin-bottom: 2px;
+}
+
+.dir-group-header {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 4px 1px 12px;
+  font-size: 11px;
+  color: var(--vscode-descriptionForeground);
+  user-select: none;
+}
+
+.dir-group-header .codicon {
+  font-size: 11px;
+  opacity: 0.7;
+}
+
+.dir-group-name {
+  opacity: 0.85;
+}
+
+.dir-group-files .file-item {
+  padding-left: 28px;
+}
+
+/* ── Ignored files group ── */
+.ignored-file-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 4px 1px 22px;
+  opacity: 0.55;
+  font-size: var(--vscode-font-size, 13px);
+  cursor: default;
+  user-select: none;
+}
+
+.ignored-file-item .file-status-icon {
+  color: var(--vscode-descriptionForeground);
+  font-size: 10px;
+  width: 12px;
+  text-align: center;
+}
+
+.ignored-file-item .file-path {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

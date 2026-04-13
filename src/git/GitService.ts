@@ -2,6 +2,7 @@ import { execFile } from "child_process";
 import { promisify } from "util";
 import * as path from "path";
 import * as fs from "fs";
+import * as crypto from "crypto";
 import {
   CommitInfo,
   BranchInfo,
@@ -419,6 +420,11 @@ export class GitService {
     return { branches, tags, current };
   }
 
+  async getLocalBranchNames(): Promise<string[]> {
+    const { branches } = await this.getBranches();
+    return branches.filter((b) => !b.remote).map((b) => b.name);
+  }
+
   async checkoutBranch(name: string): Promise<void> {
     await this.git(["checkout", name]);
   }
@@ -443,6 +449,9 @@ export class GitService {
     branchName: string,
     strategy: "default" | "no-ff" | "squash" | "ff-only",
     message?: string,
+    noCommit?: boolean,
+    noVerify?: boolean,
+    allowUnrelatedHistories?: boolean,
   ): Promise<void> {
     const args = ["merge"];
     switch (strategy) {
@@ -459,6 +468,9 @@ export class GitService {
     if (message) {
       args.push("-m", message);
     }
+    if (noCommit && strategy !== "squash") args.push("--no-commit");
+    if (noVerify) args.push("--no-verify");
+    if (allowUnrelatedHistories) args.push("--allow-unrelated-histories");
     args.push(branchName);
     await this.git(args);
     // After squash merge, commit is needed separately
@@ -473,6 +485,12 @@ export class GitService {
 
   async rebaseOnto(branchName: string): Promise<void> {
     await this.git(["rebase", branchName]);
+  }
+
+  async checkoutAndRebase(targetBranch: string): Promise<void> {
+    const current = await this.getCurrentBranch();
+    await this.git(["checkout", targetBranch]);
+    await this.git(["rebase", current]);
   }
 
   async getRemotes(): Promise<string[]> {
@@ -508,6 +526,30 @@ export class GitService {
       .filter(Boolean)
       .map((line) => line.replace(/^\*?\s+/, "").trim())
       .filter((line) => !line.includes("HEAD detached"));
+  }
+
+  async getCherryPickedCommits(
+    compareBranch: string,
+  ): Promise<Set<string>> {
+    try {
+      const current = await this.getCurrentBranch();
+      const output = await this.gitAllowNonZero([
+        "log",
+        "--format=%m %H",
+        "--cherry-mark",
+        `${compareBranch}...${current}`,
+      ]);
+      const cherryPicked = new Set<string>();
+      for (const line of output.split("\n")) {
+        const trimmed = line.trim();
+        if (trimmed.startsWith("= ")) {
+          cherryPicked.add(trimmed.substring(2).trim());
+        }
+      }
+      return cherryPicked;
+    } catch {
+      return new Set<string>();
+    }
   }
 
   async ignoreFile(filePath: string): Promise<void> {
@@ -681,6 +723,16 @@ export class GitService {
     await this.git(["reset", "HEAD", "--", filePath]);
   }
 
+  async stageFiles(filePaths: string[]): Promise<void> {
+    if (filePaths.length === 0) return;
+    await this.git(["add", "--", ...filePaths]);
+  }
+
+  async unstageFiles(filePaths: string[]): Promise<void> {
+    if (filePaths.length === 0) return;
+    await this.git(["reset", "HEAD", "--", ...filePaths]);
+  }
+
   async stageAll(): Promise<void> {
     await this.git(["add", "-A"]);
   }
@@ -796,6 +848,41 @@ export class GitService {
     return this.git(args);
   }
 
+  async resetBranchToRemote(remote: string, branch: string): Promise<void> {
+    await this.git(["fetch", remote]);
+    await this.git(["reset", "--hard", `${remote}/${branch}`]);
+  }
+
+  async updateTrackingBranch(
+    branchName: string,
+    strategy: "merge" | "rebase" = "merge",
+  ): Promise<void> {
+    const upstream = await this.gitAllowNonZero([
+      "rev-parse",
+      "--abbrev-ref",
+      "--symbolic-full-name",
+      `${branchName}@{upstream}`,
+    ]);
+    const upstreamTrimmed = upstream.trim();
+    if (!upstreamTrimmed || upstreamTrimmed === `${branchName}@{upstream}`) {
+      throw new Error(`Branch '${branchName}' has no upstream configured`);
+    }
+    const remote = upstreamTrimmed.split("/")[0];
+    await this.git(["fetch", remote]);
+    if (strategy === "rebase") {
+      await this.git(["rebase", upstreamTrimmed, branchName]);
+    } else {
+      const current = await this.getCurrentBranch();
+      if (current !== branchName) {
+        await this.git(["checkout", branchName]);
+      }
+      await this.git(["merge", "--ff-only", upstreamTrimmed]);
+      if (current !== branchName) {
+        await this.git(["checkout", current]);
+      }
+    }
+  }
+
   // ── Blame ──
 
   async getBlame(filePath: string): Promise<BlameInfo[]> {
@@ -867,7 +954,7 @@ export class GitService {
     // Write patch to a temp file to avoid shell injection via stdin
     const tmpFile = path.join(
       this._workspaceRoot,
-      `.git/.intellij-git-patch-${Date.now()}.patch`,
+      `.git/.intellij-git-patch-${crypto.randomBytes(8).toString("hex")}.patch`,
     );
     fs.writeFileSync(tmpFile, patch, "utf8");
     try {
@@ -893,6 +980,16 @@ export class GitService {
 
   async revertCommit(hash: string): Promise<void> {
     await this.git(["revert", "--no-edit", hash]);
+  }
+
+  async extractChangesFromCommit(
+    hash: string,
+    filePaths: string[],
+  ): Promise<void> {
+    // Cherry-pick specific files from a commit using checkout
+    for (const filePath of filePaths) {
+      await this.git(["checkout", hash, "--", filePath]);
+    }
   }
 
   async resetToCommit(
@@ -1115,13 +1212,31 @@ export class GitService {
     }
   }
 
+  async createAmendFixup(
+    targetHash: string,
+    stagedMessage?: string,
+  ): Promise<void> {
+    if (!/^[a-f0-9]{4,40}$/i.test(targetHash)) {
+      throw new Error(`Invalid commit hash: ${targetHash}`);
+    }
+    // Creates "amend! <original-subject>" commit from staged changes
+    // Works with git rebase --autosquash to amend the target commit
+    const args = ["commit", `--fixup=amend:${targetHash}`];
+    if (stagedMessage) {
+      // Override message via -m if user provided one
+      args.push("-m", stagedMessage);
+    }
+    await this.git(args);
+  }
+
   async squashCommits(hashes: string[], message?: string): Promise<void> {
     if (hashes.length < 2) {
       throw new Error("Need at least 2 commits to squash");
     }
-    // Sort by commit order (oldest first)
+    // Sort by commit order (oldest first). Reset to the PARENT of the oldest
+    // commit so that all selected commits become staged changes.
     const oldest = hashes[hashes.length - 1];
-    await this.git(["reset", "--soft", `${oldest}`]);
+    await this.git(["reset", "--soft", `${oldest}~1`]);
     if (message) {
       await this.git(["commit", "-m", message]);
     } else {
@@ -1135,6 +1250,10 @@ export class GitService {
 
   async fixupCommit(hash: string): Promise<void> {
     await this.git(["commit", "--fixup", hash]);
+  }
+
+  async createSquashCommit(hash: string): Promise<void> {
+    await this.git(["commit", "--squash", hash]);
   }
 
   // ── Cherry-pick / Rebase / Merge continuations ──
@@ -1564,6 +1683,24 @@ export class GitService {
     await this.git(["fetch", "--unshallow"]);
   }
 
+  async getIgnoredFiles(): Promise<string[]> {
+    try {
+      const output = await this.gitAllowNonZero([
+        "ls-files",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "-z",
+      ]);
+      return output
+        .split("\0")
+        .map((l) => l.trim())
+        .filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
   // ── Line-level staging ──
 
   async stageLines(
@@ -1731,22 +1868,32 @@ export class GitService {
   async executeInteractiveRebase(
     onto: string,
     entries: Array<{ action: string; hash: string }>,
+    autosquash?: boolean,
   ): Promise<void> {
+    if (autosquash) {
+      // GIT_SEQUENCE_EDITOR=: is a shell no-op, accepts the --autosquash-generated todo as-is
+      const env = { ...process.env, GIT_SEQUENCE_EDITOR: ":" };
+      await this.git(["rebase", "-i", "--autosquash", onto], undefined, env);
+      return;
+    }
     // Build the todo list for git rebase
     const todoContent =
       entries.map((e) => `${e.action} ${e.hash}`).join("\n") + "\n";
 
     // Write a GIT_SEQUENCE_EDITOR script that outputs our todo
+    const rand = crypto.randomBytes(8).toString("hex");
     const tmpTodo = path.join(
       this._workspaceRoot,
-      `.git/.intellij-git-rebase-todo-${Date.now()}`,
+      `.git/.intellij-git-rebase-todo-${rand}`,
     );
     const tmpScript = path.join(
       this._workspaceRoot,
-      `.git/.intellij-git-rebase-editor-${Date.now()}.sh`,
+      `.git/.intellij-git-rebase-editor-${rand}.sh`,
     );
     fs.writeFileSync(tmpTodo, todoContent, "utf8");
-    fs.writeFileSync(tmpScript, `#!/bin/sh\ncat "${tmpTodo}" > "$1"\n`, {
+    // Shell-escape tmpTodo by wrapping in single quotes and escaping any single quotes inside
+    const shellQuoted = `'${tmpTodo.replace(/'/g, "'\\''")}'`;
+    fs.writeFileSync(tmpScript, `#!/bin/sh\ncat ${shellQuoted} > "$1"\n`, {
       mode: 0o755,
     });
 

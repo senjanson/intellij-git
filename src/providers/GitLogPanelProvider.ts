@@ -78,7 +78,16 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
     webviewView.webview.html = this._getHtml(webviewView.webview);
     webviewView.webview.onDidReceiveMessage(
       (msg: WebviewToExtensionMessage) => {
-        this._handleMessage(msg);
+        this._handleMessage(msg).catch((e) => {
+          console.error(
+            "[IntelliJ Git] GitLogPanel message handler error:",
+            (msg as any)?.type,
+            e,
+          );
+          vscode.window.showErrorMessage(
+            `Operation failed: ${e?.message ?? e}`,
+          );
+        });
       },
     );
   }
@@ -172,6 +181,20 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
         break;
       }
 
+      case "fetch-commit-files-for-extract": {
+        try {
+          const files = await this._gitService.getCommitFiles(msg.hash);
+          this._postMessage({
+            type: "commit-files-for-extract-loaded",
+            hash: msg.hash,
+            files: files.map((f) => f.path),
+          });
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Failed to load commit files: ${e.message}`);
+        }
+        break;
+      }
+
       case "open-diff": {
         let leftRef = msg.leftRef;
         let rightRef = msg.rightRef;
@@ -212,13 +235,53 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
 
       case "checkout-branch":
         try {
-          await this._gitService.checkoutBranch(msg.name);
+          // If checking out a remote branch, check for local name conflict
+          const isRemote = msg.name.includes("/");
+          if (isRemote) {
+            const shortName = msg.name.replace(/^[^/]+\//, "");
+            const localBranches = await this._gitService.getLocalBranchNames();
+            if (localBranches.includes(shortName)) {
+              const choice = await vscode.window.showWarningMessage(
+                `A local branch '${shortName}' already exists. What would you like to do?`,
+                "Checkout Local Branch",
+                "Overwrite with Remote",
+                "Cancel",
+              );
+              if (!choice || choice === "Cancel") break;
+              if (choice === "Checkout Local Branch") {
+                await this._gitService.checkoutBranch(shortName);
+              } else {
+                // Overwrite: delete local and checkout from remote
+                await this._gitService.deleteBranch(shortName, true);
+                await this._gitService.checkoutBranch(msg.name);
+              }
+            } else {
+              await this._gitService.checkoutBranch(msg.name);
+            }
+          } else {
+            await this._gitService.checkoutBranch(msg.name);
+          }
           vscode.window.showInformationMessage(
             `Switched to branch '${msg.name}'`,
           );
           await this.refresh();
         } catch (e: any) {
           vscode.window.showErrorMessage(`Checkout failed: ${e.message}`);
+        }
+        break;
+
+      case "checkout-and-rebase":
+        try {
+          await this._gitService.checkoutAndRebase(msg.name);
+          vscode.window.showInformationMessage(
+            `Checked out '${msg.name}' and rebased`,
+          );
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(
+            `Checkout and rebase failed: ${e.message}`,
+          );
+          await this.refresh();
         }
         break;
 
@@ -305,6 +368,24 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
           vscode.window.showErrorMessage(`Revert failed: ${e.message}`);
         }
         break;
+
+      case "extract-changes-from-commit": {
+        try {
+          await this._gitService.extractChangesFromCommit(
+            msg.hash,
+            msg.filePaths,
+          );
+          vscode.window.showInformationMessage(
+            `Extracted ${msg.filePaths.length} file(s) from commit ${msg.hash.substring(0, 8)}`,
+          );
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(
+            `Extract changes failed: ${e.message}`,
+          );
+        }
+        break;
+      }
 
       case "reset-to-commit": {
         const confirm = await vscode.window.showWarningMessage(
@@ -395,7 +476,32 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
           );
           await this.refresh();
         } catch (e: any) {
-          vscode.window.showErrorMessage(`Push failed: ${e.message}`);
+          const errMsg: string = e.message ?? "";
+          const isForcePushRejected =
+            errMsg.includes("rejected") || errMsg.includes("non-fast-forward");
+
+          if (isForcePushRejected) {
+            const choice = await vscode.window.showWarningMessage(
+              `Push rejected (non-fast-forward). The remote may have been force-pushed.`,
+              "Fetch & Reset to Remote",
+              "Cancel",
+            );
+            if (choice === "Fetch & Reset to Remote") {
+              try {
+                await this._gitService.resetBranchToRemote(msg.remote, msg.name);
+                vscode.window.showInformationMessage(
+                  `Reset '${msg.name}' to '${msg.remote}/${msg.name}'`,
+                );
+                await this.refresh();
+              } catch (resetErr: any) {
+                vscode.window.showErrorMessage(
+                  `Reset failed: ${resetErr.message}`,
+                );
+              }
+            }
+          } else {
+            vscode.window.showErrorMessage(`Push failed: ${errMsg}`);
+          }
         }
         break;
 
@@ -410,6 +516,29 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
           vscode.window.showErrorMessage(`Set upstream failed: ${e.message}`);
         }
         break;
+
+      case "update-branch": {
+        try {
+          const strategy: "merge" | "rebase" =
+            msg.strategy === "rebase" ? "rebase" : "merge";
+          await vscode.window.withProgress(
+            {
+              location: vscode.ProgressLocation.Notification,
+              title: `Updating branch '${msg.name}'...`,
+            },
+            async () => {
+              await this._gitService.updateTrackingBranch(msg.name, strategy);
+            },
+          );
+          vscode.window.showInformationMessage(
+            `Branch '${msg.name}' updated from remote`,
+          );
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Update branch failed: ${e.message}`);
+        }
+        break;
+      }
 
       case "compare-with-current":
         try {
@@ -507,6 +636,20 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
             hash: msg.hash,
             branches: [],
           });
+        }
+        break;
+      }
+      case "fetch-cherry-picked": {
+        try {
+          const cherryHashes = await this._gitService.getCherryPickedCommits(
+            msg.compareBranch,
+          );
+          this._postMessage({
+            type: "cherry-picked-loaded",
+            hashes: Array.from(cherryHashes),
+          });
+        } catch (e: any) {
+          this._postMessage({ type: "cherry-picked-loaded", hashes: [] });
         }
         break;
       }
@@ -681,8 +824,6 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
           await this._gitService.stashPush(msg.message, msg.filePaths);
           vscode.window.showInformationMessage("Changes stashed");
           await this.refresh();
-          const entries = await this._gitService.stashList();
-          this._postMessage({ type: "stash-list-loaded", entries });
         } catch (e: any) {
           vscode.window.showErrorMessage(`Stash failed: ${e.message}`);
         }
@@ -694,8 +835,6 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
           await this._gitService.stashPop(msg.index);
           vscode.window.showInformationMessage("Stash popped");
           await this.refresh();
-          const entries = await this._gitService.stashList();
-          this._postMessage({ type: "stash-list-loaded", entries });
         } catch (e: any) {
           vscode.window.showErrorMessage(`Stash pop failed: ${e.message}`);
         }
@@ -717,8 +856,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
         try {
           await this._gitService.stashDrop(msg.index);
           vscode.window.showInformationMessage("Stash dropped");
-          const entries = await this._gitService.stashList();
-          this._postMessage({ type: "stash-list-loaded", entries });
+          await this.refresh();
         } catch (e: any) {
           vscode.window.showErrorMessage(`Stash drop failed: ${e.message}`);
         }
@@ -806,6 +944,19 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
           await this.refresh();
         } catch (e: any) {
           vscode.window.showErrorMessage(`Fixup failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "squash-commit": {
+        try {
+          await this._gitService.createSquashCommit(msg.hash);
+          vscode.window.showInformationMessage(
+            `Created squash commit for ${(msg.hash as string).substring(0, 8)}`,
+          );
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Squash commit failed: ${e.message}`);
         }
         break;
       }
@@ -950,6 +1101,50 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       }
 
       // ── Remotes ──
+
+      case "quick-fetch": {
+        try {
+          await vscode.window.withProgress(
+            { location: vscode.ProgressLocation.Notification, title: "Fetching all remotes..." },
+            async () => { await this._gitService.fetch(); }
+          );
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Fetch failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "quick-pull": {
+        try {
+          await vscode.window.withProgress(
+            { location: vscode.ProgressLocation.Notification, title: "Pulling..." },
+            async () => { await this._gitService.pull(); }
+          );
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Pull failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "quick-push": {
+        try {
+          const currentBranch = await this._gitService.getCurrentBranch();
+          if (!currentBranch) { vscode.window.showErrorMessage("No current branch"); break; }
+          const remotes = await this._gitService.getRemotes();
+          const remote = remotes[0] ?? "origin";
+          await vscode.window.withProgress(
+            { location: vscode.ProgressLocation.Notification, title: `Pushing '${currentBranch}'...` },
+            async () => { await this._gitService.pushBranch(remote, currentBranch, false, true); }
+          );
+          vscode.window.showInformationMessage(`Pushed '${currentBranch}' to '${remote}'`);
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Push failed: ${e.message}`);
+        }
+        break;
+      }
 
       case "fetch-remotes": {
         try {
@@ -1358,6 +1553,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
           await this._gitService.executeInteractiveRebase(
             msg.onto,
             msg.entries,
+            msg.autosquash,
           );
           this._postMessage({ type: "interactive-rebase-done", success: true });
           vscode.window.showInformationMessage("Interactive rebase completed");
@@ -1459,6 +1655,9 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
             msg.name,
             msg.strategy,
             msg.message,
+            msg.noCommit,
+            msg.noVerify,
+            msg.allowUnrelatedHistories,
           );
           vscode.window.showInformationMessage(
             `Merged '${msg.name}' into current branch (${msg.strategy})`,
@@ -1915,7 +2114,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
   <meta charset="UTF-8">
   <meta http-equiv="Content-Security-Policy"
     content="default-src 'none';
-    img-src ${webview.cspSource} https://www.gravatar.com https://gravatar.com;
+    img-src ${webview.cspSource} https://www.gravatar.com https://gravatar.com data:;
     style-src ${webview.cspSource} 'unsafe-inline';
     font-src ${webview.cspSource};
     script-src 'nonce-${nonce}';">

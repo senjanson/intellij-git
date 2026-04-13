@@ -115,7 +115,12 @@ export interface ShelfEntry {
 
 export type ShelfPatchEntry =
   | { kind: "patch"; content: string }
-  | { kind: "untracked"; content: string };
+  | {
+      kind: "untracked";
+      content: string;
+      /** "base64" for binary files, "utf-8" (default for legacy entries) otherwise */
+      encoding?: "utf-8" | "base64";
+    };
 
 // ── Log Filter ──
 
@@ -154,7 +159,7 @@ export type ExtensionToWebviewMessage =
       staged: FileChange[];
       unstaged: FileChange[];
     }
-  | { type: "commit-success"; hash: string }
+  | { type: "commit-success"; hash?: string }
   | { type: "commit-error"; error: string }
   | { type: "loading"; loading: boolean }
   | { type: "error"; message: string }
@@ -237,7 +242,22 @@ export type ExtensionToWebviewMessage =
   | {
       type: "saved-filters-loaded";
       filters: { name: string; filter: LogFilter }[];
-    };
+    }
+  // ── Cherry-pick highlight ──
+  | { type: "cherry-picked-loaded"; hashes: string[] }
+  // ── Extract files from commit ──
+  | {
+      type: "commit-files-for-extract-loaded";
+      hash: string;
+      files: string[];
+    }
+  // ── Amend specific commit ──
+  | {
+      type: "recent-commits-loaded";
+      commits: Array<{ hash: string; subject: string; date?: string }>;
+    }
+  // ── Ignored files ──
+  | { type: "ignored-files-loaded"; files: string[] };
 
 // ── Changelist ──
 
@@ -264,11 +284,14 @@ export type WebviewToExtensionMessage =
   | { type: "fetch-commit-detail"; hash: string }
   | { type: "stage-file"; path: string }
   | { type: "unstage-file"; path: string }
+  | { type: "stage-files"; paths: string[] }
+  | { type: "unstage-files"; paths: string[] }
   | { type: "stage-all" }
   | { type: "unstage-all" }
   | { type: "commit"; message: string; amend: boolean }
   | { type: "commit-and-push"; message: string; amend: boolean }
   | { type: "checkout-branch"; name: string }
+  | { type: "checkout-and-rebase"; name: string }
   | { type: "create-branch"; name: string; from: string }
   | { type: "delete-branch"; name: string; force: boolean }
   | {
@@ -284,6 +307,7 @@ export type WebviewToExtensionMessage =
   | { type: "cherry-pick"; hash: string }
   | { type: "cherry-pick-multiple"; hashes: string[] }
   | { type: "revert-commit"; hash: string }
+  | { type: "extract-changes-from-commit"; hash: string; filePaths: string[] }
   | { type: "reset-to-commit"; hash: string; mode: "soft" | "mixed" | "hard" }
   | { type: "create-tag"; name: string; hash: string }
   | { type: "refresh" }
@@ -301,6 +325,7 @@ export type WebviewToExtensionMessage =
       setUpstream: boolean;
     }
   | { type: "set-upstream"; branch: string; upstream: string }
+  | { type: "update-branch"; name: string; strategy?: "merge" | "rebase" }
   | { type: "compare-with-current"; name: string }
   | { type: "fetch-authors" }
   | { type: "fetch-branches-containing"; hash: string }
@@ -335,6 +360,7 @@ export type WebviewToExtensionMessage =
   | { type: "reword-commit"; hash: string }
   | { type: "drop-commit"; hash: string }
   | { type: "fixup-commit"; hash: string }
+  | { type: "squash-commit"; hash: string }
   | { type: "cherry-pick-continue" }
   | { type: "cherry-pick-abort" }
   | { type: "rebase-continue" }
@@ -399,6 +425,7 @@ export type WebviewToExtensionMessage =
       type: "execute-interactive-rebase";
       onto: string;
       entries: Array<{ action: string; hash: string }>;
+      autosquash?: boolean;
     }
   // ── Push Dialog ──
   | { type: "fetch-push-preview"; remote: string; branch: string }
@@ -419,6 +446,9 @@ export type WebviewToExtensionMessage =
       name: string;
       strategy: "default" | "no-ff" | "squash" | "ff-only";
       message?: string;
+      noCommit?: boolean;
+      noVerify?: boolean;
+      allowUnrelatedHistories?: boolean;
     }
   // ── Pull with options ──
   | {
@@ -470,4 +500,18 @@ export type WebviewToExtensionMessage =
   // ── Log filter persistence ──
   | { type: "save-log-filter"; name: string; filter: LogFilter }
   | { type: "fetch-saved-filters" }
-  | { type: "delete-saved-filter"; name: string };
+  | { type: "delete-saved-filter"; name: string }
+  // ── Quick toolbar actions ──
+  | { type: "quick-fetch" }
+  | { type: "quick-pull" }
+  | { type: "quick-push" }
+  // ── Cherry-pick highlight ──
+  | { type: "fetch-cherry-picked"; compareBranch: string }
+  // ── Extract files from commit ──
+  | { type: "fetch-commit-files-for-extract"; hash: string }
+  | { type: "extract-changes-from-commit"; hash: string; filePaths: string[] }
+  // ── Amend specific commit ──
+  | { type: "fetch-recent-commits" }
+  | { type: "commit-amend-specific"; targetHash: string; message?: string }
+  // ── Ignored files ──
+  | { type: "fetch-ignored-files" };

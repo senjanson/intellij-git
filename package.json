@@ -248,6 +248,11 @@
         "command": "intellijGit.applyPatch",
         "title": "Apply Patch from File",
         "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.unshallow",
+        "title": "Unshallow Repository (Fetch Full History)",
+        "category": "IntelliJ Git"
       }
     ],
     "menus": {
@@ -373,13 +378,16 @@
     "lint": "eslint src --ext ts,tsx",
     "export": "bash scripts/package-and-install.sh --all",
     "export:vscode": "bash scripts/package-and-install.sh --vscode",
-    "export:cursor": "bash scripts/package-and-install.sh --cursor"
+    "export:cursor": "bash scripts/package-and-install.sh --cursor",
+    "test": "vitest run",
+    "test:watch": "vitest"
   },
   "devDependencies": {
     "@types/node": "^20.11.0",
     "@types/vscode": "^1.85.0",
     "esbuild": "^0.20.0",
-    "typescript": "^5.3.3"
+    "typescript": "^5.3.3",
+    "vitest": "^4.1.4"
   },
   "dependencies": {
     "@vscode/codicons": "^0.0.45"

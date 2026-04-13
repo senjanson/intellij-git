@@ -53,6 +53,9 @@ let state = {
     branch: string;
     commits: CommitInfo[];
   },
+  cherryHighlightEnabled: false,
+  cherryHighlightBranch: "" as string,
+  cherryPickedHashes: new Set<string>(),
 };
 
 // Module-level references for virtual scroll
@@ -66,6 +69,21 @@ const ROW_HEIGHT = 22;
 document.addEventListener("DOMContentLoaded", () => {
   render();
   setupFocusTracking();
+  // Capturing listener for avatar load failures — error events don't bubble,
+  // so this is the only way to do delegation for them.
+  document.addEventListener(
+    "error",
+    (e) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target as HTMLImageElement).tagName === "IMG" && target.classList.contains("author-avatar")) {
+        handleAvatarError(
+          target as HTMLImageElement,
+          (target as HTMLImageElement).dataset.author || "",
+        );
+      }
+    },
+    true,
+  );
   vscode.postMessage({ type: "webview-ready" });
   vscode.postMessage({ type: "fetch-authors" });
   vscode.postMessage({ type: "fetch-operation-state" });
@@ -138,6 +156,10 @@ window.addEventListener("message", (event) => {
       state.branchesContaining[msg.hash] = msg.branches;
       renderBranchesContaining();
       break;
+    case "cherry-picked-loaded":
+      state.cherryPickedHashes = new Set(msg.hashes);
+      renderCommitList();
+      break;
     case "file-history-mode":
       state.fileHistoryMode = true;
       state.fileHistoryFilePath = msg.filePath;
@@ -195,9 +217,11 @@ window.addEventListener("message", (event) => {
       showGpgConfigInfo(msg.signCommits, msg.signingKey);
       break;
     case "submodules-loaded":
+      renderSubmoduleSection(msg.submodules.length);
       showSubmodulesInfo(msg.submodules);
       break;
     case "worktrees-loaded":
+      renderWorktreeSection(msg.worktrees.length);
       showWorktreesInfo(msg.worktrees);
       break;
     case "bisect-output":
@@ -206,6 +230,49 @@ window.addEventListener("message", (event) => {
     case "saved-filters-loaded":
       renderSavedFilters(msg.filters);
       break;
+    case "commit-files-for-extract-loaded": {
+      const overlay = document.createElement("div");
+      overlay.className = "modal-overlay";
+      const files: string[] = msg.files;
+      overlay.innerHTML = `
+        <div class="modal-dialog" style="width:480px;max-height:500px">
+          <div class="modal-header">
+            <span>Extract Files from Commit ${escapeHtml(msg.hash.substring(0, 8))}</span>
+            <button class="modal-close" id="btn-close-extract">×</button>
+          </div>
+          <div class="modal-body" style="padding:8px;overflow-y:auto;max-height:340px">
+            <div style="font-size:11px;opacity:0.7;margin-bottom:8px">Select files to checkout into working tree:</div>
+            ${files.map((f, i) => `
+              <label style="display:flex;align-items:center;gap:8px;padding:3px 4px;cursor:pointer;font-size:12px">
+                <input type="checkbox" class="extract-file-cb" data-index="${i}" checked>
+                <span style="font-family:monospace">${escapeHtml(f)}</span>
+              </label>
+            `).join("")}
+          </div>
+          <div class="modal-footer">
+            <button class="btn btn-primary" id="btn-do-extract">Extract</button>
+            <button class="btn" id="btn-cancel-extract">Cancel</button>
+          </div>
+        </div>
+      `;
+      document.body.appendChild(overlay);
+      const close = () => overlay.remove();
+      document.getElementById("btn-close-extract")?.addEventListener("click", close);
+      document.getElementById("btn-cancel-extract")?.addEventListener("click", close);
+      document.getElementById("btn-do-extract")?.addEventListener("click", () => {
+        const selected = Array.from(
+          overlay.querySelectorAll<HTMLInputElement>(".extract-file-cb:checked")
+        ).map((cb) => files[parseInt(cb.dataset.index!)]);
+        if (selected.length === 0) { close(); return; }
+        vscode.postMessage({
+          type: "extract-changes-from-commit",
+          hash: msg.hash,
+          filePaths: selected,
+        });
+        close();
+      });
+      break;
+    }
   }
 });
 
@@ -223,6 +290,8 @@ const GRAPH_COLORS = [
 
 // ── Render ──
 function render(): void {
+  // Clean up any leftover context menus from previous renders
+  document.querySelectorAll(".context-menu").forEach((el) => el.remove());
   const root = document.getElementById("root")!;
   root.innerHTML = `
     <div class="toolwindow-shell">
@@ -260,6 +329,8 @@ function render(): void {
           </div>
           <div class="branch-tree" id="branch-tree"></div>
           <div id="stash-section"></div>
+          <div id="worktree-section"></div>
+          <div id="submodule-section"></div>
         </div>
         <div class="resize-handle" id="resize-left"></div>
         <div class="commit-list-panel">
@@ -286,8 +357,98 @@ function render(): void {
   setupResizeHandles();
   renderOperationBanner();
   renderStashSection();
+  renderWorktreeSection();
+  renderSubmoduleSection();
   setupTabHandlers();
+  setupHeaderButtons();
   if (state.activeTab === "console") renderConsoleTab();
+}
+
+function renderActionToolbar(): string {
+  return `
+    <div class="action-toolbar">
+      <div class="action-group">
+        <button class="action-btn" id="btn-quick-fetch" title="Fetch All Remotes">
+          <span class="codicon codicon-cloud-download"></span>
+          <span class="action-btn-label">Fetch</span>
+        </button>
+        <button class="action-btn" id="btn-quick-pull" title="Pull Current Branch">
+          <span class="codicon codicon-arrow-down"></span>
+          <span class="action-btn-label">Pull</span>
+        </button>
+        <button class="action-btn" id="btn-quick-push" title="Push Current Branch">
+          <span class="codicon codicon-arrow-up"></span>
+          <span class="action-btn-label">Push</span>
+        </button>
+      </div>
+      <div class="action-separator"></div>
+      <div class="action-group">
+        <button class="action-btn" id="btn-new-branch" title="New Branch">
+          <span class="codicon codicon-git-branch"></span>
+          <span class="action-btn-label">Branch</span>
+        </button>
+        <button class="action-btn" id="btn-toolbar-merge" title="Merge Branch">
+          <span class="codicon codicon-git-merge"></span>
+          <span class="action-btn-label">Merge</span>
+        </button>
+      </div>
+      <div class="action-separator"></div>
+      <div class="action-group">
+        <button class="action-btn" id="btn-toolbar-stash" title="Stash Changes">
+          <span class="codicon codicon-archive"></span>
+          <span class="action-btn-label">Stash</span>
+        </button>
+        <button class="icon-btn ${state.cherryHighlightEnabled ? "active" : ""}" id="btn-toolbar-cherry" title="Highlight Cherry-Picked Commits">
+          <span class="codicon codicon-git-compare"></span>
+        </button>
+      </div>
+      <div style="flex:1"></div>
+      <div class="action-group">
+        <button class="icon-btn" id="btn-toolbar-refresh" title="Refresh">
+          <span class="codicon codicon-refresh"></span>
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+function setupActionToolbarHandlers(): void {
+  document.getElementById("btn-quick-fetch")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "quick-fetch" });
+  });
+  document.getElementById("btn-quick-pull")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "quick-pull" });
+  });
+  document.getElementById("btn-quick-push")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "quick-push" });
+  });
+  document.getElementById("btn-new-branch")?.addEventListener("click", () => {
+    const name = prompt("New branch name:");
+    if (name?.trim()) {
+      vscode.postMessage({ type: "create-branch", name: name.trim() });
+    }
+  });
+  document.getElementById("btn-toolbar-merge")?.addEventListener("click", () => {
+    const currentBranch = state.currentBranch;
+    if (currentBranch) showMergeOptionsDialog(currentBranch);
+  });
+  document.getElementById("btn-toolbar-stash")?.addEventListener("click", () => {
+    const msg = prompt("Stash message (optional):") ?? "";
+    vscode.postMessage({ type: "stash-push", message: msg });
+  });
+  document.getElementById("btn-toolbar-cherry")?.addEventListener("click", () => {
+    if (state.cherryHighlightEnabled) {
+      state.cherryHighlightEnabled = false;
+      state.cherryPickedHashes.clear();
+      renderCommitList();
+    } else {
+      showCherryBranchPicker(state.branches.map((b) => b.name));
+    }
+  });
+  document.getElementById("btn-toolbar-refresh")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "fetch-log", filter: state.filter });
+    vscode.postMessage({ type: "fetch-branches" });
+  });
 }
 
 function renderFilterToolbar(): string {
@@ -301,6 +462,7 @@ function renderFilterToolbar(): string {
       </div>
     `;
   }
+  const f = state.filter;
   return `
     <div class="filter-toolbar">
       <div class="filter-group">
@@ -312,30 +474,40 @@ function renderFilterToolbar(): string {
           id="btn-case" title="Case Sensitive">Cc</button>
       </div>
       <div class="filter-group">
-        <select class="filter-select" id="branch-filter">
-          <option value="">All Branches</option>
-          ${state.branches
-            .map(
-              (b) =>
-                `<option value="${escapeHtml(b.name)}" ${state.filter.branch === b.name ? "selected" : ""}>${escapeHtml(b.name)}</option>`,
-            )
-            .join("")}
-        </select>
-        <select class="filter-select" id="user-filter">
-          <option value="">All Users</option>
-          ${state.authors
-            .map(
-              (a) =>
-                `<option value="${escapeHtml(a)}" ${state.filter.author === a ? "selected" : ""}>${escapeHtml(a)}</option>`,
-            )
-            .join("")}
-        </select>
-        <select class="filter-select" id="date-filter">
-          <option value="">All Dates</option>
-          <option value="today">Today</option>
-          <option value="week">This Week</option>
-          <option value="month">This Month</option>
-        </select>
+        <div class="filter-chip ${f.branch ? "active" : ""}">
+          <select class="filter-select" id="branch-filter">
+            <option value="">All Branches</option>
+            <option value="HEAD" ${state.filter.branch === "HEAD" ? "selected" : ""}>HEAD</option>
+            ${state.branches
+              .map(
+                (b) =>
+                  `<option value="${escapeHtml(b.name)}" ${state.filter.branch === b.name ? "selected" : ""}>${escapeHtml(b.name)}</option>`,
+              )
+              .join("")}
+          </select>
+          ${f.branch ? `<button class="filter-chip-clear" id="btn-clear-branch" title="Clear branch filter"><span class="codicon codicon-close"></span></button>` : ""}
+        </div>
+        <div class="filter-chip ${f.author ? "active" : ""}">
+          <select class="filter-select" id="user-filter">
+            <option value="">All Users</option>
+            ${state.authors
+              .map(
+                (a) =>
+                  `<option value="${escapeHtml(a)}" ${state.filter.author === a ? "selected" : ""}>${escapeHtml(a)}</option>`,
+              )
+              .join("")}
+          </select>
+          ${f.author ? `<button class="filter-chip-clear" id="btn-clear-author" title="Clear user filter"><span class="codicon codicon-close"></span></button>` : ""}
+        </div>
+        <div class="filter-chip ${f.dateFrom ? "active" : ""}">
+          <select class="filter-select" id="date-filter">
+            <option value="">All Dates</option>
+            <option value="today">Today</option>
+            <option value="week">This Week</option>
+            <option value="month">This Month</option>
+          </select>
+          ${f.dateFrom ? `<button class="filter-chip-clear" id="btn-clear-date" title="Clear date filter"><span class="codicon codicon-close"></span></button>` : ""}
+        </div>
       </div>
       <div class="filter-group">
         <input type="text" class="search-input filter-search" id="paths-filter"
@@ -348,6 +520,8 @@ function renderFilterToolbar(): string {
         <button class="icon-btn" id="btn-go-to-hash" title="Go to Hash"><span class="codicon codicon-arrow-right"></span></button>
         <button class="icon-btn" id="btn-save-filter" title="Save Current Filter"><span class="codicon codicon-save"></span></button>
         <button class="icon-btn" id="btn-load-filter" title="Load Saved Filter"><span class="codicon codicon-list-selection"></span></button>
+        <button class="icon-btn ${state.cherryHighlightEnabled ? "active" : ""}" id="btn-cherry-highlight" title="Highlight Cherry-Picked Commits"><span class="codicon codicon-git-compare"></span></button>
+        <span class="toolbar-separator"></span>
         <button class="icon-btn" id="btn-refresh" title="Refresh"><span class="codicon codicon-refresh"></span></button>
       </div>
       <div id="saved-filters-list" style="display:none;position:absolute;right:0;top:100%;background:var(--vscode-dropdown-background);border:1px solid var(--vscode-dropdown-border);z-index:100;min-width:200px;box-shadow:0 2px 8px rgba(0,0,0,0.3)"></div>
@@ -697,11 +871,12 @@ function renderCommitRow(
       <div class="col-graph" style="min-width: ${Math.max(graphWidth, 40)}px">${graphSvg}</div>
       <div class="col-message">
         ${sigBadge}
+        ${state.cherryPickedHashes.has(commit.hash) ? `<span class="cherry-badge" title="Cherry-picked equivalent exists">🍒</span>` : ""}
         <span class="commit-subject" title="${escapeHtml(commit.subject)}">${highlightText(commit.subject, searchQ)}</span>
         ${refTags}
       </div>
       <div class="col-author" style="width:${state.columnWidths.author}px;min-width:${state.columnWidths.author}px" title="${escapeHtml(commit.authorName)}">
-        <img class="author-avatar" src="${avatarUrl}" width="14" height="14" alt="" loading="lazy" onerror="this.style.display='none'">
+        <img class="author-avatar" src="${avatarUrl}" width="14" height="14" alt="" loading="lazy" data-author="${escapeHtml(commit.authorName)}" style="border-radius:50%">
         ${highlightText(commit.authorName, searchQ)}
       </div>
       <div class="col-date" style="width:${state.columnWidths.date}px;min-width:${state.columnWidths.date}px">${date}</div>
@@ -739,10 +914,27 @@ function renderBranchTree(): void {
     });
   });
 
+  // Collapse/expand for section headers (top-level group nodes)
+  container.querySelectorAll(".tree-section-header").forEach((el) => {
+    el.addEventListener("click", () => {
+      const isNowCollapsed = el.classList.toggle("collapsed");
+      const toggle = el.querySelector(".tree-toggle");
+      toggle?.classList.toggle("codicon-chevron-right", isNowCollapsed);
+      toggle?.classList.toggle("codicon-chevron-down", !isNowCollapsed);
+      const children = el.nextElementSibling;
+      if (children?.classList.contains("tree-children")) {
+        children.classList.toggle("hidden", isNowCollapsed);
+      }
+    });
+  });
+
   container.querySelectorAll(".tree-toggle").forEach((el) => {
+    // Skip section header toggles — they're handled by the section-header click listener above
+    if ((el as HTMLElement).closest(".tree-section-header")) return;
     el.addEventListener("click", (e) => {
       e.stopPropagation();
       const parent = (el as HTMLElement).closest(".tree-node")!;
+      if (!parent) return;
       const isNowCollapsed = parent.classList.toggle("collapsed");
       el.classList.toggle("codicon-chevron-right", isNowCollapsed);
       el.classList.toggle("codicon-chevron-down", !isNowCollapsed);
@@ -764,10 +956,10 @@ function buildBranchTree(): BranchTreeNode[] {
   const tree: BranchTreeNode[] = [];
   const searchText = state.branchSearchText.toLowerCase();
 
-  // HEAD
+  // HEAD — clicking filters the log to the current branch (like IntelliJ)
   tree.push({
     name: `HEAD (${state.currentBranch})`,
-    fullPath: "__all__",
+    fullPath: "HEAD",
     type: "head",
   });
 
@@ -876,11 +1068,39 @@ function buildGroupedNodes(
   return nodes;
 }
 
+function countLeafNodes(node: BranchTreeNode): number {
+  if (node.type === "group") {
+    return (node.children || []).reduce((sum, c) => sum + countLeafNodes(c), 0);
+  }
+  return 1;
+}
+
 function renderTreeNode(node: BranchTreeNode, depth: number): string {
   const indent = depth * 16;
   const hasChildren = node.children && node.children.length > 0;
   const isCollapsed = !node.expanded && hasChildren;
   const isCurrent = node.branch?.current;
+
+  // Top-level group nodes (Local / Remote / Tags) → IntelliJ-style section headers
+  if (depth === 0 && node.type === "group") {
+    const count = node.children ? countLeafNodes(node) : 0;
+    const countBadge = count > 0 ? `<span class="section-count-badge">${count}</span>` : "";
+    let html = `
+      <div class="tree-section-header ${isCollapsed ? "collapsed" : ""}" data-section="${escapeHtml(node.fullPath)}">
+        <span class="tree-toggle codicon ${isCollapsed ? "codicon-chevron-right" : "codicon-chevron-down"}"></span>
+        <span class="tree-section-title">${escapeHtml(node.name)}</span>
+        ${countBadge}
+      </div>
+    `;
+    if (hasChildren) {
+      html += `<div class="tree-children ${isCollapsed ? "hidden" : ""}">`;
+      for (const child of node.children!) {
+        html += renderTreeNode(child, depth + 1);
+      }
+      html += "</div>";
+    }
+    return html;
+  }
 
   let icon = "";
   switch (node.type) {
@@ -954,7 +1174,7 @@ function renderCommitDetail(): void {
       ${commit.body ? `<div class="detail-body">${escapeHtml(commit.body)}</div>` : ""}
       <div class="detail-info">
         <span class="detail-hash" title="Click to copy" id="copy-hash">${commit.shortHash}</span>
-        <img class="author-avatar detail-avatar" src="${getGravatarUrl(commit.authorEmail, 20)}" width="16" height="16" alt="" loading="lazy" onerror="this.style.display='none'">
+        <img class="author-avatar detail-avatar" src="${getGravatarUrl(commit.authorEmail, 20)}" width="20" height="20" alt="" loading="lazy" data-author="${escapeHtml(commit.authorName)}" style="border-radius:50%;vertical-align:middle">
         <span class="detail-author">${escapeHtml(commit.authorName)} &lt;${escapeHtml(commit.authorEmail)}&gt;</span>
         <span class="detail-date">on ${formatDateFull(commit.authorTimestamp)}</span>
         ${
@@ -1323,6 +1543,10 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
       label: "Revert Commit",
       action: () => vscode.postMessage({ type: "revert-commit", hash }),
     },
+    {
+      label: "Extract Files from This Commit...",
+      action: () => showExtractFilesDialog(hash),
+    },
   );
 
   // HEAD-specific actions
@@ -1354,6 +1578,10 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
     {
       label: "Fixup to This Commit",
       action: () => vscode.postMessage({ type: "fixup-commit", hash }),
+    },
+    {
+      label: "Squash Commit for This...",
+      action: () => vscode.postMessage({ type: "squash-commit", hash }),
     },
     {
       label: "Interactive Rebase from Here...",
@@ -1451,18 +1679,22 @@ function showBranchContextMenu(e: MouseEvent, branchName: string): void {
       },
       { label: "─", action: () => {} },
       {
-        label: "Merge into Current",
-        action: () => {
-          if (confirm(`Merge '${branchName}' into current branch?`)) {
-            vscode.postMessage({ type: "merge-branch", name: branchName });
-          }
-        },
+        label: "Merge into Current...",
+        action: () => showMergeOptionsDialog(branchName),
       },
       {
         label: "Rebase Current onto This",
         action: () => {
           if (confirm(`Rebase current branch onto '${branchName}'?`)) {
             vscode.postMessage({ type: "rebase-onto", name: branchName });
+          }
+        },
+      },
+      {
+        label: "Checkout and Rebase onto Current",
+        action: () => {
+          if (confirm(`Checkout '${branchName}' and rebase it onto current branch?`)) {
+            vscode.postMessage({ type: "checkout-and-rebase", name: branchName });
           }
         },
       },
@@ -1519,18 +1751,22 @@ function showBranchContextMenu(e: MouseEvent, branchName: string): void {
           }),
       },
       {
-        label: "Merge into Current",
-        action: () => {
-          if (confirm(`Merge '${branchName}' into current branch?`)) {
-            vscode.postMessage({ type: "merge-branch", name: branchName });
-          }
-        },
+        label: "Merge into Current...",
+        action: () => showMergeOptionsDialog(branchName),
       },
       {
         label: "Rebase Current onto This",
         action: () => {
           if (confirm(`Rebase current branch onto '${branchName}'?`)) {
             vscode.postMessage({ type: "rebase-onto", name: branchName });
+          }
+        },
+      },
+      {
+        label: "Checkout and Rebase onto Current",
+        action: () => {
+          if (confirm(`Checkout '${branchName}' and rebase it onto current branch?`)) {
+            vscode.postMessage({ type: "checkout-and-rebase", name: branchName });
           }
         },
       },
@@ -1542,6 +1778,18 @@ function showBranchContextMenu(e: MouseEvent, branchName: string): void {
             type: "compare-with-current",
             name: branchName,
           }),
+      },
+      {
+        label: "Update Branch (Fetch + Merge Upstream)",
+        action: () => {
+          vscode.postMessage({ type: "update-branch", name: branchName, strategy: "merge" });
+        },
+      },
+      {
+        label: "Update Branch (Fetch + Rebase Upstream)",
+        action: () => {
+          vscode.postMessage({ type: "update-branch", name: branchName, strategy: "rebase" });
+        },
       },
       {
         label: "Push Branch",
@@ -1615,7 +1863,8 @@ function showContextMenu(
       const el = document.createElement("div");
       el.className = "context-menu-item";
       el.textContent = item.label;
-      el.addEventListener("click", () => {
+      el.addEventListener("mousedown", (e) => {
+        e.stopPropagation(); // prevent document mousedown from removing menu before action runs
         removeContextMenu();
         item.action();
       });
@@ -1717,6 +1966,23 @@ function setupFilterHandlers(): void {
     vscode.postMessage({ type: "refresh" });
   });
 
+  document.getElementById("btn-clear-branch")?.addEventListener("click", () => {
+    state.filter.branch = undefined;
+    vscode.postMessage({ type: "fetch-log", filter: state.filter });
+    render();
+  });
+  document.getElementById("btn-clear-author")?.addEventListener("click", () => {
+    state.filter.author = undefined;
+    vscode.postMessage({ type: "fetch-log", filter: state.filter });
+    render();
+  });
+  document.getElementById("btn-clear-date")?.addEventListener("click", () => {
+    state.filter.dateFrom = undefined;
+    state.filter.dateTo = undefined;
+    vscode.postMessage({ type: "fetch-log", filter: state.filter });
+    render();
+  });
+
   document.getElementById("btn-sort")?.addEventListener("click", () => {
     state.filter.sortOrder =
       state.filter.sortOrder === "date" ? "topo" : "date";
@@ -1763,6 +2029,28 @@ function setupFilterHandlers(): void {
       state.fileHistoryFilePath = "";
       vscode.postMessage({ type: "fetch-log", filter: state.filter });
     });
+
+  // Cherry-pick highlight button
+  document.getElementById("btn-cherry-highlight")?.addEventListener("click", () => {
+    if (state.cherryHighlightEnabled) {
+      // Toggle off
+      state.cherryHighlightEnabled = false;
+      state.cherryHighlightBranch = "";
+      state.cherryPickedHashes = new Set();
+      renderCommitList();
+      render(); // re-render toolbar to update active state
+      return;
+    }
+    // Pick comparison branch
+    const branches = state.branches.filter(
+      (b) => b.name !== state.currentBranch
+    );
+    if (branches.length === 0) {
+      return;
+    }
+    // Show a quick picker via a small inline dropdown modal
+    showCherryBranchPicker(branches.map((b) => b.name));
+  });
 }
 
 function setupBranchSearch(): void {
@@ -2458,13 +2746,26 @@ function highlightText(text: string, query: string): string {
   }
 }
 
-// ── Feature 11: Author Avatars (Gravatar) ──
+// ── Feature 11: Author Avatars (Gravatar + initials fallback) ──
 
 function getGravatarUrl(email: string, size: number = 16): string {
   // Simple hash function for gravatar
   const hash = md5(email.trim().toLowerCase());
-  return `https://www.gravatar.com/avatar/${hash}?s=${size}&d=identicon`;
+  return `https://www.gravatar.com/avatar/${hash}?s=${size}&d=404`;
 }
+
+/** Called from inline onerror on avatar <img> tags. Replaces broken image with colored initials SVG. */
+function handleAvatarError(img: HTMLImageElement, name: string): void {
+  img.onerror = null; // prevent infinite retries
+  const initials = name.split(/\s+/).filter(Boolean).slice(0, 2).map((s) => s[0]).join("").toUpperCase() || "?";
+  const hue = [...name].reduce((h, c) => ((h * 31 + c.charCodeAt(0)) & 0xffff), 0) % 360;
+  const size = img.width || 14;
+  const fontSize = Math.round(size * 0.48);
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}"><circle cx="${size / 2}" cy="${size / 2}" r="${size / 2}" fill="hsl(${hue},42%,44%)"/><text x="50%" y="50%" dominant-baseline="central" text-anchor="middle" fill="white" font-size="${fontSize}px" font-family="sans-serif" font-weight="600">${initials}</text></svg>`;
+  img.src = `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+}
+// Expose to window so inline onerror can access it
+(window as any).handleAvatarError = handleAvatarError;
 
 function md5(str: string): string {
   // RFC 1321 MD5 implementation for Gravatar hashing
@@ -2641,6 +2942,10 @@ function showInteractiveRebaseDialog(): void {
         </div>
       </div>
       <div class="modal-footer">
+        <label style="display:flex;align-items:center;gap:6px;margin-right:auto;font-size:12px;cursor:pointer">
+          <input type="checkbox" id="rebase-autosquash" />
+          Auto-squash (--autosquash)
+        </label>
         <button class="btn btn-primary" id="btn-exec-rebase">Start Rebase</button>
         <button class="btn" id="btn-cancel-rebase">Cancel</button>
       </div>
@@ -2661,10 +2966,14 @@ function showInteractiveRebaseDialog(): void {
   setupRebaseDragReorder();
 
   document.getElementById("btn-exec-rebase")?.addEventListener("click", () => {
+    const autosquash =
+      (document.getElementById("rebase-autosquash") as HTMLInputElement)
+        ?.checked ?? false;
     vscode.postMessage({
       type: "execute-interactive-rebase",
       onto: state.rebaseOnto,
       entries: state.rebaseEntries,
+      autosquash,
     });
     overlay.remove();
   });
@@ -2794,6 +3103,71 @@ function renderTrackingProgress(branch: BranchInfo): string {
     <span class="tracking-behind" style="width:${100 - aheadPct}%"></span>
   </span>
   <span class="tracking-counts">↑${ahead} ↓${behind}</span>`;
+}
+
+// ── Worktree Section (in branch panel) ──
+
+function renderWorktreeSection(count?: number): void {
+  const container = document.getElementById("worktree-section");
+  if (!container) return;
+  container.innerHTML = `
+    <div class="stash-section">
+      <div class="section-header clickable-header" id="worktree-section-header" style="cursor:pointer">
+        <span class="section-title">Worktrees${count !== undefined ? ` (${count})` : ""}</span>
+        <span class="codicon codicon-source-control-view-icon" style="opacity:0.6;font-size:12px"></span>
+      </div>
+    </div>
+  `;
+  document.getElementById("worktree-section-header")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "fetch-worktrees" });
+  });
+}
+
+// ── Submodule Section (in branch panel) ──
+
+function renderSubmoduleSection(count?: number): void {
+  const container = document.getElementById("submodule-section");
+  if (!container) return;
+  container.innerHTML = `
+    <div class="stash-section">
+      <div class="section-header clickable-header" id="submodule-section-header" style="cursor:pointer">
+        <span class="section-title">Submodules${count !== undefined ? ` (${count})` : ""}</span>
+        <span class="codicon codicon-source-control-view-icon" style="opacity:0.6;font-size:12px"></span>
+      </div>
+    </div>
+  `;
+  document.getElementById("submodule-section-header")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "fetch-submodules" });
+  });
+}
+
+// ── Header Buttons ──
+
+function setupHeaderButtons(): void {
+  // Settings gear → GPG config
+  document.querySelector<HTMLButtonElement>('[title="Settings"]')?.addEventListener("click", () => {
+    vscode.postMessage({ type: "fetch-gpg-config" });
+  });
+
+  // Toggle Details panel
+  let detailHidden = false;
+  document.querySelector<HTMLButtonElement>('[title="Toggle Details"]')?.addEventListener("click", () => {
+    const detailPanel = document.getElementById("detail-panel");
+    if (detailPanel) {
+      detailHidden = !detailHidden;
+      detailPanel.style.display = detailHidden ? "none" : "";
+    }
+  });
+
+  // Maximize: toggle a CSS class on the root container
+  document.querySelector<HTMLButtonElement>('[title="Maximize"]')?.addEventListener("click", () => {
+    document.querySelector(".git-log-container")?.classList.toggle("maximized");
+  });
+
+  // Close: notify the extension to hide the panel
+  document.querySelector<HTMLButtonElement>('[title="Close"]')?.addEventListener("click", () => {
+    vscode.postMessage({ type: "close-panel" });
+  });
 }
 
 // ── GPG Config Info Dialog ──
@@ -3027,4 +3401,108 @@ function renderSavedFilters(
       vscode.postMessage({ type: "delete-saved-filter", name });
     });
   });
+}
+
+// ── Merge Options Dialog ──
+
+function showMergeOptionsDialog(branchName: string): void {
+  const overlay = document.createElement("div");
+  overlay.className = "modal-overlay";
+  overlay.innerHTML = `
+    <div class="modal-dialog" style="width:400px">
+      <div class="modal-header">
+        <span>Merge '${escapeHtml(branchName)}' into Current Branch</span>
+        <button class="modal-close" id="btn-close-merge-opts">×</button>
+      </div>
+      <div class="modal-body" style="padding:12px;display:flex;flex-direction:column;gap:10px">
+        <div>
+          <label style="display:block;margin-bottom:4px;font-size:12px">Strategy</label>
+          <select id="merge-strategy" style="width:100%;background:var(--vscode-input-background);color:var(--vscode-input-foreground);border:1px solid var(--vscode-input-border);padding:4px 6px">
+            <option value="default">Default (Fast-forward if possible)</option>
+            <option value="no-ff">No Fast-Forward (--no-ff)</option>
+            <option value="squash">Squash (--squash)</option>
+            <option value="ff-only">Fast-Forward Only (--ff-only)</option>
+          </select>
+        </div>
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:12px">
+          <input type="checkbox" id="merge-no-commit"> No Commit (--no-commit, stage only)
+        </label>
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:12px">
+          <input type="checkbox" id="merge-no-verify"> Skip Hooks (--no-verify)
+        </label>
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:12px">
+          <input type="checkbox" id="merge-allow-unrelated"> Allow Unrelated Histories
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-primary" id="btn-do-merge">Merge</button>
+        <button class="btn" id="btn-cancel-merge-opts">Cancel</button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(overlay);
+
+  const close = () => overlay.remove();
+  document.getElementById("btn-close-merge-opts")?.addEventListener("click", close);
+  document.getElementById("btn-cancel-merge-opts")?.addEventListener("click", close);
+  document.getElementById("btn-do-merge")?.addEventListener("click", () => {
+    const strategy = (document.getElementById("merge-strategy") as HTMLSelectElement).value;
+    const noCommit = (document.getElementById("merge-no-commit") as HTMLInputElement).checked;
+    const noVerify = (document.getElementById("merge-no-verify") as HTMLInputElement).checked;
+    const allowUnrelatedHistories = (document.getElementById("merge-allow-unrelated") as HTMLInputElement).checked;
+    vscode.postMessage({
+      type: "merge-branch-with-strategy",
+      name: branchName,
+      strategy,
+      noCommit,
+      noVerify,
+      allowUnrelatedHistories,
+    });
+    overlay.remove();
+  });
+}
+
+// ── Cherry-Pick Highlight ──
+
+function showCherryBranchPicker(branchNames: string[]): void {
+  const overlay = document.createElement("div");
+  overlay.className = "modal-overlay";
+  overlay.innerHTML = `
+    <div class="modal-dialog" style="width:360px">
+      <div class="modal-header">
+        <span>Highlight Cherry-Picked Commits</span>
+        <button class="modal-close" id="btn-close-cherry-picker">×</button>
+      </div>
+      <div class="modal-body" style="padding:12px">
+        <label style="display:block;margin-bottom:6px;font-size:12px">Compare current branch against:</label>
+        <select id="cherry-branch-select" style="width:100%;background:var(--vscode-input-background);color:var(--vscode-input-foreground);border:1px solid var(--vscode-input-border);padding:4px 6px">
+          ${branchNames.map((b) => `<option value="${escapeHtml(b)}">${escapeHtml(b)}</option>`).join("")}
+        </select>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-primary" id="btn-apply-cherry">Highlight</button>
+        <button class="btn" id="btn-cancel-cherry">Cancel</button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(overlay);
+  const close = () => overlay.remove();
+  document.getElementById("btn-close-cherry-picker")?.addEventListener("click", close);
+  document.getElementById("btn-cancel-cherry")?.addEventListener("click", close);
+  document.getElementById("btn-apply-cherry")?.addEventListener("click", () => {
+    const branch = (document.getElementById("cherry-branch-select") as HTMLSelectElement).value;
+    state.cherryHighlightEnabled = true;
+    state.cherryHighlightBranch = branch;
+    vscode.postMessage({ type: "fetch-cherry-picked", compareBranch: branch });
+    close();
+    render(); // re-render toolbar to show active state
+  });
+}
+
+// ── Extract Files Dialog ──
+
+function showExtractFilesDialog(hash: string): void {
+  // First fetch the file list for this commit
+  vscode.postMessage({ type: "fetch-commit-files-for-extract", hash });
+  // Response handled in message listener: "commit-files-for-extract-loaded"
 }

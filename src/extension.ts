@@ -168,16 +168,22 @@ export function activate(context: vscode.ExtensionContext): void {
       );
     }),
     vscode.commands.registerCommand("intellijGit.showFileHistory", async () => {
-      const editor = vscode.window.activeTextEditor;
-      if (!editor) {
-        return;
+      try {
+        const editor = vscode.window.activeTextEditor;
+        if (!editor) {
+          return;
+        }
+        const filePath = vscode.workspace.asRelativePath(editor.document.uri);
+        await vscode.commands.executeCommand("intellijGit.gitLog.focus");
+        // Small delay to ensure webview is ready
+        setTimeout(() => {
+          gitLogProvider.showFileHistory(filePath);
+        }, 300);
+      } catch (e: any) {
+        vscode.window.showErrorMessage(
+          `Show file history failed: ${e?.message ?? e}`,
+        );
       }
-      const filePath = vscode.workspace.asRelativePath(editor.document.uri);
-      await vscode.commands.executeCommand("intellijGit.gitLog.focus");
-      // Small delay to ensure webview is ready
-      setTimeout(() => {
-        gitLogProvider.showFileHistory(filePath);
-      }, 300);
     }),
     vscode.commands.registerCommand("intellijGit.fetch", async () => {
       try {
@@ -962,6 +968,36 @@ export function activate(context: vscode.ExtensionContext): void {
         }
       },
     ),
+
+    // ── Unshallow repository ──
+    vscode.commands.registerCommand("intellijGit.unshallow", async () => {
+      try {
+        const isShallow = await gitService.isShallow();
+        if (!isShallow) {
+          vscode.window.showInformationMessage("Repository is not shallow — already has full history.");
+          return;
+        }
+        const confirm = await vscode.window.showWarningMessage(
+          "Unshallow this repository? This will fetch the full git history and may download a large amount of data.",
+          { modal: true },
+          "Unshallow",
+        );
+        if (confirm !== "Unshallow") return;
+        await vscode.window.withProgress(
+          {
+            location: vscode.ProgressLocation.Notification,
+            title: "Fetching full history...",
+          },
+          async () => {
+            await gitService.unshallow();
+          },
+        );
+        vscode.window.showInformationMessage("Repository successfully unshallowed");
+        gitLogProvider.refresh();
+      } catch (e: any) {
+        vscode.window.showErrorMessage(`Unshallow failed: ${e.message}`);
+      }
+    }),
   );
 
   // Enable blame if configured

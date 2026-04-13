@@ -12,6 +12,9 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
   private _view?: vscode.WebviewView;
   private _shelfManager: ShelfManager;
   private _changelistManager: ChangelistManager;
+  // Serializes git-mutating operations so parallel messages never race on
+  // `.git/index.lock`. Each enqueued task runs strictly after the previous.
+  private _gitOpChain: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly _extensionUri: vscode.Uri,
@@ -22,6 +25,13 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       _gitService.workspaceRoot,
     );
     this._changelistManager = new ChangelistManager(_gitService.workspaceRoot);
+  }
+
+  private _enqueueGitOp(task: () => Promise<void>): Promise<void> {
+    const next = this._gitOpChain.then(task, task);
+    // Don't let a rejection from one task poison subsequent ones.
+    this._gitOpChain = next.catch(() => {});
+    return next;
   }
 
   resolveWebviewView(
@@ -43,7 +53,16 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
     webviewView.webview.html = this._getHtml(webviewView.webview);
     webviewView.webview.onDidReceiveMessage(
       (msg: WebviewToExtensionMessage) => {
-        this._handleMessage(msg);
+        this._handleMessage(msg).catch((e) => {
+          console.error(
+            "[IntelliJ Git] CommitPanel message handler error:",
+            (msg as any)?.type,
+            e,
+          );
+          vscode.window.showErrorMessage(
+            `Operation failed: ${e?.message ?? e}`,
+          );
+        });
       },
     );
   }
@@ -71,23 +90,45 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       }
 
       case "stage-file":
-        await this._gitService.stageFile(msg.path);
-        await this._refreshState();
+        await this._enqueueGitOp(async () => {
+          await this._gitService.stageFile(msg.path);
+          await this._refreshState();
+        });
         break;
 
       case "unstage-file":
-        await this._gitService.unstageFile(msg.path);
-        await this._refreshState();
+        await this._enqueueGitOp(async () => {
+          await this._gitService.unstageFile(msg.path);
+          await this._refreshState();
+        });
+        break;
+
+      case "stage-files":
+        await this._enqueueGitOp(async () => {
+          await this._gitService.stageFiles(msg.paths);
+          await this._refreshState();
+        });
+        break;
+
+      case "unstage-files":
+        await this._enqueueGitOp(async () => {
+          await this._gitService.unstageFiles(msg.paths);
+          await this._refreshState();
+        });
         break;
 
       case "stage-all":
-        await this._gitService.stageAll();
-        await this._refreshState();
+        await this._enqueueGitOp(async () => {
+          await this._gitService.stageAll();
+          await this._refreshState();
+        });
         break;
 
       case "unstage-all":
-        await this._gitService.unstageAll();
-        await this._refreshState();
+        await this._enqueueGitOp(async () => {
+          await this._gitService.unstageAll();
+          await this._refreshState();
+        });
         break;
 
       case "revert-file": {
@@ -662,6 +703,60 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         break;
       }
 
+      case "fetch-recent-commits": {
+        try {
+          const { commits } = await this._gitService.getLog({
+            maxCount: 20,
+          });
+          this._postMessage({
+            type: "recent-commits-loaded",
+            commits: commits.map((c) => ({
+              hash: c.hash,
+              subject: c.subject,
+              date: c.authorDate,
+            })),
+          });
+        } catch {
+          this._postMessage({ type: "recent-commits-loaded", commits: [] });
+        }
+        break;
+      }
+
+      case "commit-amend-specific": {
+        // msg.targetHash: the commit to amend (non-HEAD)
+        // msg.message: optional new message
+        try {
+          await this._gitService.createAmendFixup(msg.targetHash, msg.message);
+          this._postMessage({ type: "commit-success" });
+          // Suggest running autosquash
+          const choice = await vscode.window.showInformationMessage(
+            `Created "amend!" fixup commit. Run interactive rebase with --autosquash to apply?`,
+            "Run Rebase --autosquash",
+            "Later",
+          );
+          if (choice === "Run Rebase --autosquash") {
+            // Find the parent of the target commit
+            const output = await this._gitService.git([
+              "rev-parse",
+              `${msg.targetHash}^`,
+            ]);
+            const parentHash = output.trim();
+            await this._gitService.executeInteractiveRebase(
+              parentHash,
+              [],
+              true, // autosquash = true
+            );
+            vscode.window.showInformationMessage("Rebase completed");
+          }
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(
+            `Amend specific commit failed: ${e.message}`,
+          );
+        }
+        break;
+      }
+
       // ── Changelist management ──
 
       case "fetch-changelists": {
@@ -673,7 +768,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       }
 
       case "create-changelist": {
-        const cl = this._changelistManager.create(msg.name);
+        this._changelistManager.create(msg.name);
         this._postMessage({
           type: "changelists-loaded",
           changelists: this._changelistManager.getAll(),
@@ -716,6 +811,12 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         });
         break;
       }
+
+      case "fetch-ignored-files": {
+        const files = await this._gitService.getIgnoredFiles();
+        this._postMessage({ type: "ignored-files-loaded", files });
+        break;
+      }
     }
   }
 
@@ -723,6 +824,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
     try {
       const { staged, unstaged } = await this._gitService.getStatus();
       this._postMessage({ type: "staged-files-updated", staged, unstaged });
+      this._updateBadge(staged.length + unstaged.length);
       // Sync changelists with current files
       const allFiles = [
         ...staged.map((f) => f.path),
@@ -737,6 +839,18 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
     } catch (e: any) {
       this._postMessage({ type: "error", message: e.message });
     }
+  }
+
+  private _updateBadge(count: number): void {
+    if (!this._view) return;
+    this._view.badge =
+      count > 0
+        ? {
+            value: count,
+            tooltip:
+              count === 1 ? "1 changed file" : `${count} changed files`,
+          }
+        : undefined;
   }
 
   private _postMessage(msg: ExtensionToWebviewMessage): void {

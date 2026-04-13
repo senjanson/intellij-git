@@ -1,7 +1,22 @@
 import * as path from "path";
 import * as fs from "fs";
+import * as crypto from "crypto";
 import { ShelfEntry, FileChange, ShelfPatchEntry } from "../types";
 import { GitService } from "./GitService";
+
+function isBinaryBuffer(buf: Buffer): boolean {
+  const len = Math.min(buf.length, 8000);
+  for (let i = 0; i < len; i++) {
+    if (buf[i] === 0) return true;
+  }
+  return false;
+}
+
+function atomicWriteJson(filePath: string, data: unknown): void {
+  const tmpPath = `${filePath}.tmp-${crypto.randomBytes(6).toString("hex")}`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf-8");
+  fs.renameSync(tmpPath, filePath);
+}
 
 /**
  * Manages shelf entries — a more flexible alternative to git stash.
@@ -17,13 +32,23 @@ export class ShelfManager {
     this._shelfDir = path.join(workspaceRoot, ".git", "intellij-git", "shelf");
 
     // One-time migration from old location
-    const oldShelfDir = path.join(workspaceRoot, ".intellij-git", "shelf");
+    const oldParentDir = path.join(workspaceRoot, ".intellij-git");
+    const oldShelfDir = path.join(oldParentDir, "shelf");
     if (fs.existsSync(oldShelfDir) && !fs.existsSync(this._shelfDir)) {
       try {
+        // Ensure parent directory exists before rename
+        fs.mkdirSync(path.dirname(this._shelfDir), { recursive: true });
         fs.renameSync(oldShelfDir, this._shelfDir);
       } catch {
         /* ignore */
       }
+    }
+    // Clean up old directory regardless of migration outcome
+    if (fs.existsSync(oldShelfDir)) {
+      try { fs.rmSync(oldShelfDir, { recursive: true }); } catch { /* ignore */ }
+    }
+    if (fs.existsSync(oldParentDir)) {
+      try { fs.rmdirSync(oldParentDir); } catch { /* ignore – not empty yet */ }
     }
 
     this._ensureDir();
@@ -49,9 +74,14 @@ export class ShelfManager {
         if (fileStatus?.status === "untracked") {
           const absPath = path.join(this._gitService.workspaceRoot, filePath);
           if (fs.existsSync(absPath)) {
+            const buf = fs.readFileSync(absPath);
+            const binary = isBinaryBuffer(buf);
             patches[filePath] = {
               kind: "untracked",
-              content: fs.readFileSync(absPath, "utf-8"),
+              encoding: binary ? "base64" : "utf-8",
+              content: binary
+                ? buf.toString("base64")
+                : buf.toString("utf-8"),
             };
           }
         } else {
@@ -82,9 +112,9 @@ export class ShelfManager {
       patches,
     };
 
-    // Save to disk
+    // Save to disk atomically — only proceed to revert if the write succeeds
     const entryPath = path.join(this._shelfDir, `${id}.json`);
-    fs.writeFileSync(entryPath, JSON.stringify(entry, null, 2), "utf-8");
+    atomicWriteJson(entryPath, entry);
 
     // Revert the shelved files in the working tree
     for (const filePath of filePaths) {
@@ -122,9 +152,16 @@ export class ShelfManager {
         if (patch.kind === "untracked") {
           const absPath = path.join(this._gitService.workspaceRoot, filePath);
           fs.mkdirSync(path.dirname(absPath), { recursive: true });
-          fs.writeFileSync(absPath, patch.content, "utf-8");
+          const buf =
+            patch.encoding === "base64"
+              ? Buffer.from(patch.content, "base64")
+              : Buffer.from(patch.content, "utf-8");
+          fs.writeFileSync(absPath, buf);
         } else {
-          const tmpPath = path.join(this._shelfDir, `tmp_${Date.now()}.patch`);
+          const tmpPath = path.join(
+            this._shelfDir,
+            `tmp_${crypto.randomBytes(6).toString("hex")}.patch`,
+          );
           fs.writeFileSync(tmpPath, patch.content, "utf-8");
           try {
             await this._gitService.git(["apply", tmpPath]);
@@ -162,8 +199,11 @@ export class ShelfManager {
           "utf-8",
         );
         entries.push(JSON.parse(content));
-      } catch {
-        // skip corrupt entries
+      } catch (e) {
+        console.warn(
+          `[IntelliJ Git] skipping corrupt shelf entry ${file}:`,
+          e,
+        );
       }
     }
 
@@ -210,7 +250,7 @@ export class ShelfManager {
     entry.name = newName;
     const entryPath = this._safeEntryPath(id);
     if (entryPath) {
-      fs.writeFileSync(entryPath, JSON.stringify(entry, null, 2), "utf-8");
+      atomicWriteJson(entryPath, entry);
     }
   }
 }
