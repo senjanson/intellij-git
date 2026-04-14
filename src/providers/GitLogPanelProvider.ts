@@ -270,7 +270,13 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
         }
         break;
 
-      case "checkout-and-rebase":
+      case "checkout-and-rebase": {
+        const confirmCAR = await vscode.window.showWarningMessage(
+          `Checkout '${msg.name}' and rebase it onto current branch?`,
+          { modal: true },
+          "Checkout & Rebase",
+        );
+        if (confirmCAR !== "Checkout & Rebase") break;
         try {
           await this._gitService.checkoutAndRebase(msg.name);
           vscode.window.showInformationMessage(
@@ -284,6 +290,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
           await this.refresh();
         }
         break;
+      }
 
       case "create-branch":
         try {
@@ -452,7 +459,13 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
         }
         break;
 
-      case "rebase-onto":
+      case "rebase-onto": {
+        const confirmRO = await vscode.window.showWarningMessage(
+          `Rebase current branch onto '${msg.name}'?`,
+          { modal: true },
+          "Rebase",
+        );
+        if (confirmRO !== "Rebase") break;
         try {
           await this._gitService.rebaseOnto(msg.name);
           vscode.window.showInformationMessage(`Rebased onto '${msg.name}'`);
@@ -462,6 +475,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
           await this.refresh();
         }
         break;
+      }
 
       case "push-branch":
         try {
@@ -830,6 +844,23 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
         break;
       }
 
+      case "stash-all-dialog": {
+        const message = await vscode.window.showInputBox({
+          title: "Stash All Changes",
+          prompt: "Stash message (optional)",
+          ignoreFocusOut: true,
+        });
+        if (message === undefined) break;
+        try {
+          await this._gitService.stashPush(message || undefined);
+          vscode.window.showInformationMessage("Changes stashed");
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Stash failed: ${e.message}`);
+        }
+        break;
+      }
+
       case "stash-pop": {
         try {
           await this._gitService.stashPop(msg.index);
@@ -853,6 +884,12 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       }
 
       case "stash-drop": {
+        const confirmSD = await vscode.window.showWarningMessage(
+          "Drop this stash entry? This cannot be undone.",
+          { modal: true },
+          "Drop",
+        );
+        if (confirmSD !== "Drop") break;
         try {
           await this._gitService.stashDrop(msg.index);
           vscode.window.showInformationMessage("Stash dropped");
@@ -1049,6 +1086,12 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       // ── Tags (extended) ──
 
       case "delete-tag": {
+        const confirmDT = await vscode.window.showWarningMessage(
+          `Delete tag '${msg.name}'?`,
+          { modal: true },
+          "Delete",
+        );
+        if (confirmDT !== "Delete") break;
         try {
           await this._gitService.deleteTag(msg.name);
           vscode.window.showInformationMessage(`Deleted tag '${msg.name}'`);
@@ -1977,6 +2020,81 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
               `Remove worktree failed: ${e.message}`,
             );
           }
+        }
+        break;
+      }
+
+      case "close-panel": {
+        // Close the bottom panel that contains the git-log view
+        await vscode.commands.executeCommand("workbench.action.closePanel");
+        break;
+      }
+
+      case "go-to-hash-dialog": {
+        const hash = await vscode.window.showInputBox({
+          title: "Go to Commit",
+          prompt: "Enter commit hash",
+          ignoreFocusOut: true,
+        });
+        if (!hash?.trim()) break;
+        const targetHash = hash.trim();
+        this._postMessage({ type: "select-commit", hash: targetHash });
+        try {
+          const files = await this._gitService.getCommitFiles(targetHash);
+          const { commits } =
+            await this._gitService.getCommitDetail(targetHash);
+          if (commits.length > 0) {
+            this._postMessage({
+              type: "commit-detail-loaded",
+              commit: commits[0],
+              files,
+            });
+          }
+        } catch (e: any) {
+          vscode.window.showErrorMessage(
+            `Commit not found: ${e?.message ?? e}`,
+          );
+        }
+        break;
+      }
+
+      case "save-filter-dialog": {
+        const name = await vscode.window.showInputBox({
+          title: "Save Log Filter",
+          prompt: "Filter name",
+          ignoreFocusOut: true,
+        });
+        if (!name?.trim()) break;
+        this._savedFilters.set(name.trim(), msg.filter);
+        this._persistSavedFilters();
+        this._postMessage({
+          type: "saved-filters-loaded",
+          filters: Array.from(this._savedFilters.entries()).map(
+            ([n, filter]) => ({ name: n, filter }),
+          ),
+        });
+        vscode.window.showInformationMessage(`Saved filter '${name.trim()}'`);
+        break;
+      }
+
+      case "create-branch-dialog": {
+        const branchName = await vscode.window.showInputBox({
+          title: "New Branch",
+          prompt: "Enter new branch name",
+          placeHolder: "branch-name",
+          validateInput: (v) =>
+            v.trim() ? undefined : "Branch name cannot be empty",
+          ignoreFocusOut: true,
+        });
+        if (!branchName?.trim()) break;
+        try {
+          await this._gitService.createBranch(branchName.trim(), "HEAD");
+          vscode.window.showInformationMessage(
+            `Created branch '${branchName.trim()}'`,
+          );
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Create branch failed: ${e.message}`);
         }
         break;
       }

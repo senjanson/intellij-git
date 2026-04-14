@@ -423,18 +423,14 @@ function setupActionToolbarHandlers(): void {
     vscode.postMessage({ type: "quick-push" });
   });
   document.getElementById("btn-new-branch")?.addEventListener("click", () => {
-    const name = prompt("New branch name:");
-    if (name?.trim()) {
-      vscode.postMessage({ type: "create-branch", name: name.trim() });
-    }
+    vscode.postMessage({ type: "create-branch-dialog" });
   });
   document.getElementById("btn-toolbar-merge")?.addEventListener("click", () => {
     const currentBranch = state.currentBranch;
     if (currentBranch) showMergeOptionsDialog(currentBranch);
   });
   document.getElementById("btn-toolbar-stash")?.addEventListener("click", () => {
-    const msg = prompt("Stash message (optional):") ?? "";
-    vscode.postMessage({ type: "stash-push", message: msg });
+    vscode.postMessage({ type: "stash-all-dialog" });
   });
   document.getElementById("btn-toolbar-cherry")?.addEventListener("click", () => {
     if (state.cherryHighlightEnabled) {
@@ -1567,13 +1563,7 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
     },
     {
       label: "Drop Commit",
-      action: () => {
-        if (
-          confirm(`Drop commit ${commit.shortHash}? This rewrites history.`)
-        ) {
-          vscode.postMessage({ type: "drop-commit", hash });
-        }
-      },
+      action: () => vscode.postMessage({ type: "drop-commit", hash }),
     },
     {
       label: "Fixup to This Commit",
@@ -1684,19 +1674,16 @@ function showBranchContextMenu(e: MouseEvent, branchName: string): void {
       },
       {
         label: "Rebase Current onto This",
-        action: () => {
-          if (confirm(`Rebase current branch onto '${branchName}'?`)) {
-            vscode.postMessage({ type: "rebase-onto", name: branchName });
-          }
-        },
+        action: () =>
+          vscode.postMessage({ type: "rebase-onto", name: branchName }),
       },
       {
         label: "Checkout and Rebase onto Current",
-        action: () => {
-          if (confirm(`Checkout '${branchName}' and rebase it onto current branch?`)) {
-            vscode.postMessage({ type: "checkout-and-rebase", name: branchName });
-          }
-        },
+        action: () =>
+          vscode.postMessage({
+            type: "checkout-and-rebase",
+            name: branchName,
+          }),
       },
       { label: "─", action: () => {} },
       {
@@ -1713,15 +1700,11 @@ function showBranchContextMenu(e: MouseEvent, branchName: string): void {
         action: () => {
           const remote = isRemote || "origin";
           const shortName = branchName.replace(/^[^/]+\//, "");
-          if (
-            confirm(`Delete remote branch '${shortName}' from '${remote}'?`)
-          ) {
-            vscode.postMessage({
-              type: "delete-remote-branch",
-              name: shortName,
-              remote,
-            });
-          }
+          vscode.postMessage({
+            type: "delete-remote-branch",
+            name: shortName,
+            remote,
+          });
         },
       },
     );
@@ -1756,19 +1739,16 @@ function showBranchContextMenu(e: MouseEvent, branchName: string): void {
       },
       {
         label: "Rebase Current onto This",
-        action: () => {
-          if (confirm(`Rebase current branch onto '${branchName}'?`)) {
-            vscode.postMessage({ type: "rebase-onto", name: branchName });
-          }
-        },
+        action: () =>
+          vscode.postMessage({ type: "rebase-onto", name: branchName }),
       },
       {
         label: "Checkout and Rebase onto Current",
-        action: () => {
-          if (confirm(`Checkout '${branchName}' and rebase it onto current branch?`)) {
-            vscode.postMessage({ type: "checkout-and-rebase", name: branchName });
-          }
-        },
+        action: () =>
+          vscode.postMessage({
+            type: "checkout-and-rebase",
+            name: branchName,
+          }),
       },
       { label: "─", action: () => {} },
       {
@@ -1991,23 +1971,13 @@ function setupFilterHandlers(): void {
   });
 
   document.getElementById("btn-go-to-hash")?.addEventListener("click", () => {
-    const hashInput = prompt("Enter commit hash:");
-    if (hashInput && hashInput.trim()) {
-      state.pendingAction = null;
-      vscode.postMessage({ type: "go-to-hash", hash: hashInput.trim() });
-    }
+    state.pendingAction = null;
+    vscode.postMessage({ type: "go-to-hash-dialog" });
   });
 
   // ── Save / Load Filter ──
   document.getElementById("btn-save-filter")?.addEventListener("click", () => {
-    const name = prompt("Save current filter as:");
-    if (name && name.trim()) {
-      vscode.postMessage({
-        type: "save-log-filter",
-        name: name.trim(),
-        filter: state.filter,
-      });
-    }
+    vscode.postMessage({ type: "save-filter-dialog", filter: state.filter });
   });
 
   document.getElementById("btn-load-filter")?.addEventListener("click", () => {
@@ -2313,10 +2283,7 @@ function renderStashSection(): void {
 
   // Stash push
   document.getElementById("btn-stash-push")?.addEventListener("click", () => {
-    const message = prompt("Stash message (optional):");
-    if (message !== null) {
-      vscode.postMessage({ type: "stash-push", message: message || undefined });
-    }
+    vscode.postMessage({ type: "stash-all-dialog" });
   });
 
   // Stash clear
@@ -2373,11 +2340,7 @@ function showStashContextMenu(e: MouseEvent, index: number): void {
     { label: "─", action: () => {} },
     {
       label: "Drop Stash",
-      action: () => {
-        if (confirm("Drop this stash entry?")) {
-          vscode.postMessage({ type: "stash-drop", index });
-        }
-      },
+      action: () => vscode.postMessage({ type: "stash-drop", index }),
     },
   ];
   showContextMenu(e.clientX, e.clientY, items);
@@ -2411,11 +2374,7 @@ function showTagContextMenu(e: MouseEvent, tagName: string): void {
     { label: "─", action: () => {} },
     {
       label: "Delete Tag",
-      action: () => {
-        if (confirm(`Delete tag '${tagName}'?`)) {
-          vscode.postMessage({ type: "delete-tag", name: tagName });
-        }
-      },
+      action: () => vscode.postMessage({ type: "delete-tag", name: tagName }),
     },
   ];
   showContextMenu(e.clientX, e.clientY, items);
@@ -3164,11 +3123,13 @@ function setupHeaderButtons(): void {
     document.querySelector(".git-log-container")?.classList.toggle("maximized");
   });
 
-  // Close: notify the extension to hide the panel
+  // Close: ask the extension to close the bottom panel area
   document.querySelector<HTMLButtonElement>('[title="Close"]')?.addEventListener("click", () => {
     vscode.postMessage({ type: "close-panel" });
   });
 }
+
+
 
 // ── GPG Config Info Dialog ──
 
@@ -3311,10 +3272,9 @@ function showWorktreesInfo(
   overlay.querySelectorAll(".btn-remove-wt").forEach((btn) => {
     btn.addEventListener("click", () => {
       const wtPath = (btn as HTMLElement).dataset.path!;
-      if (confirm(`Remove worktree at ${wtPath}?`)) {
-        vscode.postMessage({ type: "worktree-remove", path: wtPath });
-        overlay.remove();
-      }
+      // Backend `worktree-remove` already shows a modal confirm
+      vscode.postMessage({ type: "worktree-remove", path: wtPath });
+      overlay.remove();
     });
   });
   document

@@ -302,7 +302,6 @@ export type WebviewToExtensionMessage =
       rightRef?: string;
       title?: string;
     }
-  | { type: "open-file-at-revision"; hash: string; filePath: string }
   | { type: "copy-to-clipboard"; text: string }
   | { type: "cherry-pick"; hash: string }
   | { type: "cherry-pick-multiple"; hashes: string[] }
@@ -526,5 +525,15 @@ export type WebviewToExtensionMessage =
   | { type: "rollback-file-dialog"; path: string }
   | { type: "new-changelist-dialog" }
   | { type: "edit-changelist-dialog"; id: string }
+  | { type: "delete-changelist-dialog"; id: string }
   | { type: "shelve-file-dialog"; filePaths: string[] }
-  | { type: "stash-file-dialog"; filePaths: string[] };
+  | { type: "stash-file-dialog"; filePaths: string[] }
+  | { type: "stash-all-dialog" }
+  | { type: "rename-shelf-dialog"; id: string }
+  | { type: "delete-shelf-dialog"; id: string }
+  | { type: "reveal-file"; path: string }
+  | { type: "close-panel" }
+  // ── Git log dialog actions ──
+  | { type: "go-to-hash-dialog" }
+  | { type: "save-filter-dialog"; filter: LogFilter }
+  | { type: "create-branch-dialog" };

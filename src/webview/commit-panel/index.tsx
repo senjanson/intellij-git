@@ -562,12 +562,8 @@ function renderFileLists(): void {
       const items: { label: string; action: () => void }[] = [
         {
           label: "Rename...",
-          action: () => {
-            const newName = window.prompt("Rename changelist:", cl.name);
-            if (newName && newName.trim() && newName.trim() !== cl.name) {
-              vscode.postMessage({ type: "rename-changelist", id: clId, name: newName.trim() });
-            }
-          },
+          action: () =>
+            vscode.postMessage({ type: "edit-changelist-dialog", id: clId }),
         },
       ];
       if (!isDefault) {
@@ -578,11 +574,8 @@ function renderFileLists(): void {
           },
           {
             label: "Delete",
-            action: () => {
-              if (confirm(`Delete changelist "${cl.name}"? Its files will be moved to the default changelist.`)) {
-                vscode.postMessage({ type: "remove-changelist", id: clId });
-              }
-            },
+            action: () =>
+              vscode.postMessage({ type: "delete-changelist-dialog", id: clId }),
           },
         );
       }
@@ -1024,11 +1017,9 @@ function setupChangesToolbarHandlers(): void {
 
   document.getElementById("btn-toolbar-diff")?.addEventListener("click", () => {
     if (state.hunkFile) {
-      vscode.postMessage({
-        type: "open-file-diff",
-        path: state.hunkFile,
-        staged: state.hunkStaged,
-      });
+      vscode.postMessage(
+        buildCommitPanelDiffMessage(state.hunkFile, state.hunkStaged),
+      );
     }
   });
 
@@ -1039,8 +1030,7 @@ function setupChangesToolbarHandlers(): void {
   document.getElementById("btn-toolbar-shelve")?.addEventListener("click", () => {
     const paths = [...state.staged, ...state.unstaged].map((f) => f.path);
     if (paths.length === 0) return;
-    const name = window.prompt("Shelf name (optional):", "") ?? "";
-    vscode.postMessage({ type: "shelve-files", paths, name });
+    vscode.postMessage({ type: "shelve-file-dialog", filePaths: paths });
   });
 
   document.getElementById("btn-toolbar-view-options")?.addEventListener("click", (e) => {
@@ -1099,26 +1089,19 @@ function showChangelistsPopup(e: MouseEvent): void {
       const action = (item as HTMLElement).dataset.action;
       close();
       if (action === "new") {
-        const name = window.prompt("New changelist name:");
-        if (name?.trim()) {
-          vscode.postMessage({ type: "create-changelist", name: name.trim() });
-        }
+        vscode.postMessage({ type: "new-changelist-dialog" });
       } else if (action === "rename") {
-        const cl = state.changelists.find((c) => c.isDefault) || state.changelists[0];
+        const cl =
+          state.changelists.find((c) => c.isDefault) || state.changelists[0];
         if (!cl) return;
-        const name = window.prompt("Rename changelist:", cl.name);
-        if (name?.trim()) {
-          vscode.postMessage({ type: "rename-changelist", id: cl.id, name: name.trim() });
-        }
+        vscode.postMessage({ type: "edit-changelist-dialog", id: cl.id });
       } else if (action === "remove") {
         const cl = state.changelists.find((c) => !c.isDefault);
         if (!cl) {
           showError("Cannot remove the default changelist.");
           return;
         }
-        if (window.confirm(`Remove changelist "${cl.name}"?`)) {
-          vscode.postMessage({ type: "remove-changelist", id: cl.id });
-        }
+        vscode.postMessage({ type: "delete-changelist-dialog", id: cl.id });
       } else if (action === "set-default") {
         const cl = state.changelists.find((c) => !c.isDefault);
         if (cl) {
@@ -1383,9 +1366,7 @@ function renderShelf(): void {
     el.addEventListener("click", (e) => {
       e.stopPropagation();
       const id = (el as HTMLElement).dataset.id!;
-      if (confirm("Delete this shelf entry?")) {
-        vscode.postMessage({ type: "delete-shelf", id });
-      }
+      vscode.postMessage({ type: "delete-shelf-dialog", id });
     });
   });
 
@@ -1413,17 +1394,10 @@ function renderShelf(): void {
       const de = e as DragEvent;
       const filePath = de.dataTransfer?.getData("text/plain");
       if (filePath) {
-        const name = prompt(
-          "Shelf name:",
-          `Shelf for ${filePath.split("/").pop()}`,
-        );
-        if (name) {
-          vscode.postMessage({
-            type: "shelve-files",
-            filePaths: [filePath],
-            name,
-          });
-        }
+        vscode.postMessage({
+          type: "shelve-file-dialog",
+          filePaths: [filePath],
+        });
       }
     });
   }
@@ -1697,13 +1671,7 @@ function renderStashArea(): void {
   document
     .getElementById("btn-stash-push-cp")
     ?.addEventListener("click", () => {
-      const message = prompt("Stash message (optional):");
-      if (message !== null) {
-        vscode.postMessage({
-          type: "stash-push",
-          message: message || undefined,
-        });
-      }
+      vscode.postMessage({ type: "stash-all-dialog" });
     });
 
   document
@@ -1845,20 +1813,11 @@ function showShelfContextMenu(e: MouseEvent, id: string): void {
     { label: "─", action: () => {} },
     {
       label: "Rename Shelf...",
-      action: () => {
-        const name = prompt("New shelf name:");
-        if (name && name.trim()) {
-          vscode.postMessage({ type: "rename-shelf", id, name: name.trim() });
-        }
-      },
+      action: () => vscode.postMessage({ type: "rename-shelf-dialog", id }),
     },
     {
       label: "Delete Shelf",
-      action: () => {
-        if (confirm("Delete this shelf entry?")) {
-          vscode.postMessage({ type: "delete-shelf", id });
-        }
-      },
+      action: () => vscode.postMessage({ type: "delete-shelf-dialog", id }),
     },
   ];
   showContextMenu(e.clientX, e.clientY, items);
