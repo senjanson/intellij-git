@@ -89,7 +89,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
 
   async refresh(): Promise<void> {
     this._ensureManagersForCurrentRoot();
-    await this._refreshState(true, true);
+    await this._enqueueGitOp(() => this._refreshState(true, true));
   }
 
   private async _handleMessage(msg: WebviewToExtensionMessage): Promise<void> {
@@ -116,29 +116,41 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
 
       case "stage-file":
         await this._enqueueGitOp(async () => {
-          await this._gitService.stageFile(msg.path);
-          await this._refreshState();
+          try {
+            await this._gitService.stageFile(msg.path);
+          } finally {
+            await this._refreshState();
+          }
         });
         break;
 
       case "unstage-file":
         await this._enqueueGitOp(async () => {
-          await this._gitService.unstageFile(msg.path);
-          await this._refreshState();
+          try {
+            await this._gitService.unstageFile(msg.path);
+          } finally {
+            await this._refreshState();
+          }
         });
         break;
 
       case "stage-files":
         await this._enqueueGitOp(async () => {
-          await this._gitService.stageFiles(msg.paths);
-          await this._refreshState();
+          try {
+            await this._gitService.stageFiles(msg.paths);
+          } finally {
+            await this._refreshState();
+          }
         });
         break;
 
       case "unstage-files":
         await this._enqueueGitOp(async () => {
-          await this._gitService.unstageFiles(msg.paths);
-          await this._refreshState();
+          try {
+            await this._gitService.unstageFiles(msg.paths);
+          } finally {
+            await this._refreshState();
+          }
         });
         break;
 

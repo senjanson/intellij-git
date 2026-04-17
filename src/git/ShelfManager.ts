@@ -73,7 +73,10 @@ export class ShelfManager {
     return tmpPath;
   }
 
-  private _restorePatchEntry(filePath: string, patch: ShelfPatchEntry): void {
+  private _restorePatchEntry(
+    filePath: string,
+    patch: Extract<ShelfPatchEntry, { kind: "untracked" }>,
+  ): void {
     const absPath = path.join(this._gitService.workspaceRoot, filePath);
     fs.mkdirSync(path.dirname(absPath), { recursive: true });
     const buf =
@@ -229,14 +232,25 @@ export class ShelfManager {
     }
 
     if (revertFailures.length > 0) {
-      try {
-        await this._rollbackAppliedShelfEntries(entry, revertedPaths);
-      } finally {
-        try {
-          fs.unlinkSync(entryPath);
-        } catch {
-          /* ignore */
+      for (const filePath of [...revertedPaths].reverse()) {
+        const patch = entry.patches[filePath];
+        if (!patch) {
+          continue;
         }
+        try {
+          if (patch.kind === "untracked") {
+            this._restorePatchEntry(filePath, patch);
+          } else {
+            await this._applyPatchEntry(patch, false);
+          }
+        } catch {
+          /* best-effort restore */
+        }
+      }
+      try {
+        fs.unlinkSync(entryPath);
+      } catch {
+        /* ignore */
       }
       throw new Error(
         `Failed to shelve changes for: ${revertFailures.join(", ")}`,

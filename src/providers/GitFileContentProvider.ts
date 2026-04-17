@@ -42,13 +42,8 @@ export class GitFileContentProvider implements vscode.TextDocumentContentProvide
         return await gitService.getFileFromIndex(filePath);
       }
       return await gitService.getFileAtRevision(ref, filePath);
-    } catch (error: any) {
-      const reason = error?.message ?? "Unknown git error";
-      return [
-        `Unable to load '${filePath}' at '${ref}'.`,
-        "",
-        `Reason: ${reason}`,
-      ].join("\n");
+    } catch {
+      return "";
     }
   }
 }

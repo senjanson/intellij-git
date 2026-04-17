@@ -250,6 +250,29 @@ function render(): void {
   setupEventHandlers();
 }
 
+// Move a file between `state.staged` and `state.unstaged` to reflect the
+// user's click intent before the backend round-trip completes. Eliminates
+// visual bouncing when rapid clicks or unrelated refreshes race with the
+// staging operation. The authoritative state still comes from the backend;
+// this just bridges the gap.
+function applyOptimisticStage(filePath: string, shouldStage: boolean): void {
+  if (shouldStage) {
+    const idx = state.unstaged.findIndex((f) => f.path === filePath);
+    if (idx < 0) return;
+    const [file] = state.unstaged.splice(idx, 1);
+    if (!state.staged.some((f) => f.path === filePath)) {
+      state.staged.push({ ...file, staged: true });
+    }
+  } else {
+    const idx = state.staged.findIndex((f) => f.path === filePath);
+    if (idx < 0) return;
+    const [file] = state.staged.splice(idx, 1);
+    if (!state.unstaged.some((f) => f.path === filePath)) {
+      state.unstaged.push({ ...file, staged: false });
+    }
+  }
+}
+
 function renderFileLists(): void {
   const container = document.getElementById("file-lists");
   if (!container) return;
@@ -472,6 +495,7 @@ function renderFileLists(): void {
   // IMPORTANT: send one batched message instead of N parallel messages —
   // parallel `git add`/`git reset` calls race on `.git/index.lock` and fail.
   container.querySelectorAll<HTMLInputElement>(".group-checkbox").forEach((cb) => {
+    cb.addEventListener("mousedown", (e) => e.stopPropagation());
     cb.addEventListener("click", (e) => {
       e.stopPropagation();
       const groupId = cb.dataset.groupId!;
@@ -479,12 +503,19 @@ function renderFileLists(): void {
       const groupFiles = getGroupFiles(groupId);
       const toStage = groupFiles.filter((f) => !f.__staged).map((f) => f.path);
       const toUnstage = groupFiles.filter((f) => f.__staged).map((f) => f.path);
-      if (shouldStage && toStage.length > 0) {
-        vscode.postMessage({ type: "stage-files", paths: toStage });
-      } else if (!shouldStage && toUnstage.length > 0) {
-        vscode.postMessage({ type: "unstage-files", paths: toUnstage });
+      const paths = shouldStage ? toStage : toUnstage;
+      if (paths.length === 0) {
+        cb.indeterminate = false;
+        return;
       }
+      // Optimistic update for all affected files.
+      for (const p of paths) applyOptimisticStage(p, shouldStage);
       cb.indeterminate = false;
+      renderFileLists();
+      vscode.postMessage({
+        type: shouldStage ? "stage-files" : "unstage-files",
+        paths,
+      });
     });
   });
 
@@ -493,33 +524,50 @@ function renderFileLists(): void {
     const filePath = (el as HTMLElement).dataset.path!;
     const isStaged = (el as HTMLElement).dataset.staged === "true";
 
-    el.querySelector<HTMLInputElement>(".file-checkbox")?.addEventListener(
-      "click",
-      (e) => {
+    const checkbox = el.querySelector<HTMLInputElement>(".file-checkbox");
+    if (checkbox) {
+      // Parent has draggable="true" — a mousedown on the checkbox would
+      // otherwise bubble up and arm HTML5 drag detection, which on a slight
+      // pointer jitter fires `dragstart` instead of `click`, silently
+      // swallowing the toggle. Stopping mousedown propagation keeps clicks
+      // reliable.
+      checkbox.addEventListener("mousedown", (e) => e.stopPropagation());
+      checkbox.addEventListener("click", (e) => {
         e.stopPropagation();
-        // Read the checked state AFTER the browser has toggled it — do not
-        // rely on a closure snapshot of data-staged, which would be stale if
-        // the user clicks faster than the backend round-trip.
         const cb = e.currentTarget as HTMLInputElement;
-        if (cb.checked) {
-          vscode.postMessage({ type: "stage-file", path: filePath });
-        } else {
-          vscode.postMessage({ type: "unstage-file", path: filePath });
-        }
-      },
-    );
+        const shouldStage = cb.checked;
+        // Optimistic local state update so the UI reflects the user's
+        // intent immediately and subsequent re-renders (from unrelated
+        // messages) don't visually bounce the checkbox back.
+        applyOptimisticStage(filePath, shouldStage);
+        renderFileLists();
+        vscode.postMessage({
+          type: shouldStage ? "stage-file" : "unstage-file",
+          path: filePath,
+        });
+      });
+    }
 
-    el.querySelector(".file-revert-btn")?.addEventListener("click", (e) => {
-      e.stopPropagation();
-      vscode.postMessage({ type: "revert-file", path: filePath });
-    });
+    const revertBtn = el.querySelector<HTMLButtonElement>(".file-revert-btn");
+    if (revertBtn) {
+      revertBtn.addEventListener("mousedown", (e) => e.stopPropagation());
+      revertBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        vscode.postMessage({ type: "revert-file", path: filePath });
+      });
+    }
 
-    el.addEventListener("click", () => {
+    el.addEventListener("click", (e) => {
+      // Defensive: if the click originated from the checkbox or an action
+      // button, don't open the diff. stopPropagation on those handlers
+      // should already cover this, but belt-and-suspenders.
+      const target = e.target as HTMLElement;
+      if (target.closest(".file-checkbox, .file-revert-btn")) return;
+
       state.selectedFile = { path: filePath, staged: isStaged };
-      // IntelliJ-style: open full two-pane diff in main editor area
       container
         .querySelectorAll(".file-item.hunk-selected")
-        .forEach((e) => e.classList.remove("hunk-selected"));
+        .forEach((node) => node.classList.remove("hunk-selected"));
       (el as HTMLElement).classList.add("hunk-selected");
 
       const file =
@@ -549,9 +597,14 @@ function renderFileLists(): void {
       showFileContextMenu(e as MouseEvent, filePath, isStaged);
     });
 
-    // Drag start for drag-to-shelf / drag-to-changelist
     el.addEventListener("dragstart", (e) => {
       const de = e as DragEvent;
+      const target = de.target as HTMLElement;
+      // Don't start a drag when the pointer is on an interactive control.
+      if (target.closest(".file-checkbox, .file-revert-btn")) {
+        de.preventDefault();
+        return;
+      }
       de.dataTransfer?.setData("text/plain", filePath);
       de.dataTransfer?.setData("application/x-staged", String(isStaged));
       (el as HTMLElement).classList.add("dragging");

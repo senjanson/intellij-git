@@ -421,10 +421,10 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
         break;
       }
 
-      case "checkout-branch":
-        try {
+      case "checkout-branch": {
+        const doCheckout = async (): Promise<string> => {
           const { branches } = await this._gitService.getBranches();
-          const targetBranch = branches.find((branch) => branch.name === msg.name);
+          const targetBranch = branches.find((b) => b.name === msg.name);
           const isRemote = Boolean(targetBranch?.remote);
           let switchedTo = msg.name;
           if (isRemote) {
@@ -437,12 +437,11 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
                 "Overwrite with Remote",
                 "Cancel",
               );
-              if (!choice || choice === "Cancel") break;
+              if (!choice || choice === "Cancel") throw new Error("cancelled");
               if (choice === "Checkout Local Branch") {
                 await this._gitService.checkoutBranch(shortName);
                 switchedTo = shortName;
               } else {
-                // Overwrite: delete local and checkout from remote
                 await this._gitService.deleteBranch(shortName, true);
                 await this._gitService.checkoutRemoteBranch(msg.name, shortName);
                 switchedTo = shortName;
@@ -454,14 +453,50 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
           } else {
             await this._gitService.checkoutBranch(msg.name);
           }
-          vscode.window.showInformationMessage(
-            `Switched to '${switchedTo}'`,
-          );
+          return switchedTo;
+        };
+        try {
+          const switchedTo = await doCheckout();
+          vscode.window.showInformationMessage(`Switched to '${switchedTo}'`);
           await this.refresh();
         } catch (e: any) {
-          vscode.window.showErrorMessage(`Checkout failed: ${e.message}`);
+          if (e.message === "cancelled") break;
+          const isUncommitted =
+            /Please commit your changes or stash them/i.test(e.message) ||
+            /would be overwritten by checkout/i.test(e.message);
+          if (isUncommitted) {
+            const action = await vscode.window.showWarningMessage(
+              `You have local changes that would be overwritten by checkout. What would you like to do?`,
+              { modal: true },
+              "Stash and Checkout",
+              "Discard Changes and Checkout",
+              "Cancel",
+            );
+            if (!action || action === "Cancel") break;
+            try {
+              if (action === "Stash and Checkout") {
+                await this._gitService.stashPush(`Auto stash before checkout to ${msg.name}`);
+                const switchedTo = await doCheckout();
+                await this._gitService.stashPop(0);
+                vscode.window.showInformationMessage(
+                  `Switched to '${switchedTo}' (stash restored)`,
+                );
+              } else {
+                await this._gitService.git(["checkout", "--", "."]);
+                const switchedTo = await doCheckout();
+                vscode.window.showInformationMessage(`Switched to '${switchedTo}'`);
+              }
+              await this.refresh();
+            } catch (e2: any) {
+              vscode.window.showErrorMessage(`Checkout failed: ${e2.message}`);
+              await this.refresh();
+            }
+          } else {
+            vscode.window.showErrorMessage(`Checkout failed: ${e.message}`);
+          }
         }
         break;
+      }
 
       case "checkout-and-rebase": {
         const confirmCAR = await vscode.window.showWarningMessage(
