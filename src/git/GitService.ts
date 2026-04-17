@@ -7,6 +7,7 @@ import {
   CommitInfo,
   BranchInfo,
   TagInfo,
+  WorktreeInfo,
   FileChange,
   BlameInfo,
   LogFilter,
@@ -344,7 +345,7 @@ export class GitService {
     current: string;
   }> {
     const format =
-      "%(refname:short)\t%(objectname:short)\t%(subject)\t%(upstream:short)\t%(upstream:track)";
+      `%(refname:short)${FIELD_SEP}%(objectname:short)${FIELD_SEP}%(subject)${FIELD_SEP}%(upstream:short)${FIELD_SEP}%(upstream:track)`;
 
     const [refOutput, currentOutput, remoteOutput, tagOutput] =
       await Promise.all([
@@ -354,12 +355,12 @@ export class GitService {
         this.git(["rev-parse", "--abbrev-ref", "HEAD"]).catch(() => ""),
         this.git([
           "for-each-ref",
-          "--format=%(refname:short)\t%(objectname:short)",
+          `--format=%(refname:short)${FIELD_SEP}%(objectname:short)`,
           "refs/remotes/",
         ]).catch(() => ""),
         this.git([
           "for-each-ref",
-          "--format=%(refname:short)\t%(objectname)",
+          `--format=%(refname:short)${FIELD_SEP}%(objectname)`,
           "refs/tags/",
         ]).catch(() => ""),
       ]);
@@ -369,7 +370,7 @@ export class GitService {
 
     // Local branches
     for (const line of refOutput.split("\n").filter(Boolean)) {
-      const [name, hash, subject, upstream, track] = line.split("\t");
+      const [name, hash, subject, upstream, track] = line.split(FIELD_SEP);
       let ahead = 0,
         behind = 0;
       if (track) {
@@ -395,7 +396,7 @@ export class GitService {
 
     // Remote branches
     for (const line of remoteOutput.split("\n").filter(Boolean)) {
-      const [name, hash] = line.split("\t");
+      const [name, hash] = line.split(FIELD_SEP);
       if (name.endsWith("/HEAD")) {
         continue;
       }
@@ -413,7 +414,7 @@ export class GitService {
     // Tags
     const tags: TagInfo[] = [];
     for (const line of tagOutput.split("\n").filter(Boolean)) {
-      const [name, hash] = line.split("\t");
+      const [name, hash] = line.split(FIELD_SEP);
       tags.push({ name, hash });
     }
 
@@ -427,6 +428,21 @@ export class GitService {
 
   async checkoutBranch(name: string): Promise<void> {
     await this.git(["checkout", name]);
+  }
+
+  async checkoutRemoteBranch(
+    remoteBranch: string,
+    localName?: string,
+  ): Promise<void> {
+    const targetLocalName =
+      localName || remoteBranch.replace(/^[^/]+\//, "");
+    await this.git([
+      "checkout",
+      "-b",
+      targetLocalName,
+      "--track",
+      remoteBranch,
+    ]);
   }
 
   async createBranch(name: string, from: string): Promise<void> {
@@ -503,6 +519,7 @@ export class GitService {
     branch: string,
     force?: boolean,
     setUpstream?: boolean,
+    remoteBranch?: string,
   ): Promise<string> {
     const args = ["push"];
     if (setUpstream) {
@@ -511,7 +528,11 @@ export class GitService {
     if (force) {
       args.push("--force-with-lease");
     }
-    args.push(remote, branch);
+    const target =
+      remoteBranch && remoteBranch !== branch
+        ? `${branch}:${remoteBranch}`
+        : branch;
+    args.push(remote, target);
     return this.git(args);
   }
 
@@ -525,7 +546,9 @@ export class GitService {
       .split("\n")
       .filter(Boolean)
       .map((line) => line.replace(/^\*?\s+/, "").trim())
-      .filter((line) => !line.includes("HEAD detached"));
+      .filter(
+        (line) => !line.includes("HEAD detached") && !line.includes(" -> "),
+      );
   }
 
   async getCherryPickedCommits(
@@ -534,15 +557,14 @@ export class GitService {
     try {
       const current = await this.getCurrentBranch();
       const output = await this.gitAllowNonZero([
-        "log",
-        "--format=%m %H",
-        "--cherry-mark",
-        `${compareBranch}...${current}`,
+        "cherry",
+        compareBranch,
+        current,
       ]);
       const cherryPicked = new Set<string>();
       for (const line of output.split("\n")) {
         const trimmed = line.trim();
-        if (trimmed.startsWith("= ")) {
+        if (trimmed.startsWith("- ")) {
           cherryPicked.add(trimmed.substring(2).trim());
         }
       }
@@ -657,6 +679,7 @@ export class GitService {
         if (workTreeStatus !== ".") {
           unstaged.push({
             path: newPath,
+            oldPath: origPath,
             status: this._mapStatusChar(workTreeStatus),
             staged: false,
           });
@@ -704,10 +727,11 @@ export class GitService {
       if (!match) {
         continue;
       }
-      const [, statusChar, filePath, oldPath] = match;
+      const [, statusChar, path1, path2] = match;
+      const isRenameLike = statusChar === "R" || statusChar === "C";
       files.push({
-        path: filePath,
-        oldPath: oldPath || undefined,
+        path: isRenameLike ? path2 || path1 : path1,
+        oldPath: isRenameLike ? path1 : undefined,
         status: this._mapStatusChar(statusChar),
         staged,
       });
@@ -767,8 +791,17 @@ export class GitService {
   }
 
   async resetFileToHead(filePath: string): Promise<void> {
+    const existsInHead = await this._fileExistsInHead(filePath);
     await this.gitAllowNonZero(["reset", "HEAD", "--", filePath]);
-    await this.gitAllowNonZero(["checkout", "--", filePath]);
+    if (existsInHead) {
+      await this.gitAllowNonZero(["checkout", "--", filePath]);
+      return;
+    }
+
+    const absPath = path.join(this._workspaceRoot, filePath);
+    if (fs.existsSync(absPath)) {
+      fs.rmSync(absPath, { recursive: true, force: true });
+    }
   }
 
   // ── Commit ──
@@ -1108,6 +1141,19 @@ export class GitService {
 
   async stashPush(message?: string, filePaths?: string[]): Promise<void> {
     const args = ["stash", "push"];
+    const { unstaged } = await this.getStatus();
+    const untrackedPaths = new Set(
+      unstaged
+        .filter((file) => file.status === "untracked")
+        .map((file) => file.path),
+    );
+    const shouldIncludeUntracked =
+      !filePaths || filePaths.length === 0
+        ? untrackedPaths.size > 0
+        : filePaths.some((filePath) => untrackedPaths.has(filePath));
+    if (shouldIncludeUntracked) {
+      args.push("--include-untracked");
+    }
     if (message) {
       args.push("-m", message);
     }
@@ -1333,7 +1379,7 @@ export class GitService {
     const output = await this.git(["remote", "-v"]);
     const remotes = new Map<string, { fetchUrl: string; pushUrl: string }>();
     for (const line of output.split("\n").filter(Boolean)) {
-      const match = line.match(/^(\S+)\s+(\S+)\s+\((\w+)\)$/);
+      const match = line.match(/^(\S+)\s+(.+?)\s+\((fetch|push)\)$/);
       if (match) {
         const [, name, url, type] = match;
         if (!remotes.has(name)) {
@@ -1519,6 +1565,7 @@ export class GitService {
     const format = `${RECORD_SEP}%H${FIELD_SEP}%h${FIELD_SEP}%s${FIELD_SEP}%an${FIELD_SEP}%ae${FIELD_SEP}%aI${FIELD_SEP}%at${FIELD_SEP}%cI${FIELD_SEP}%ct${FIELD_SEP}%P${FIELD_SEP}%D${FIELD_SEP}%G?${FIELD_SEP}%GK${FIELD_SEP}%b`;
     const args = [
       "log",
+      "--no-patch",
       `--format=${format}`,
       `-L${startLine},${endLine}:${filePath}`,
       `--max-count=${maxCount + 1}`,
@@ -1552,10 +1599,11 @@ export class GitService {
     endLine?: number,
   ): Promise<string | null> {
     const remoteUrls = await this.getRemoteUrls();
-    const origin = remoteUrls.find((r) => r.name === "origin");
-    if (!origin) return null;
+    const primaryRemote =
+      remoteUrls.find((r) => r.name === "origin") || remoteUrls[0];
+    if (!primaryRemote) return null;
 
-    let baseUrl = origin.fetchUrl;
+    let baseUrl = primaryRemote.fetchUrl;
     // Convert SSH URL to HTTPS
     const sshMatch = baseUrl.match(/^git@([^:]+):(.+?)(?:\.git)?$/);
     if (sshMatch) {
@@ -1634,24 +1682,38 @@ export class GitService {
 
   // ── Worktree ──
 
-  async worktreeList(): Promise<
-    { path: string; head: string; branch: string }[]
-  > {
+  async worktreeList(): Promise<WorktreeInfo[]> {
     const output = await this.git(["worktree", "list", "--porcelain"]);
-    const entries: { path: string; head: string; branch: string }[] = [];
-    let current: { path: string; head: string; branch: string } = {
+    const entries: WorktreeInfo[] = [];
+    let current: WorktreeInfo = {
       path: "",
       head: "",
       branch: "",
+      isMain: false,
     };
     for (const line of output.split("\n")) {
       if (line.startsWith("worktree ")) {
         if (current.path) entries.push(current);
-        current = { path: line.substring(9), head: "", branch: "" };
+        current = {
+          path: line.substring(9),
+          head: "",
+          branch: "",
+          isMain: entries.length === 0,
+        };
       } else if (line.startsWith("HEAD ")) {
         current.head = line.substring(5);
       } else if (line.startsWith("branch ")) {
         current.branch = line.substring(7).replace("refs/heads/", "");
+      } else if (line === "detached") {
+        current.detached = true;
+      } else if (line.startsWith("locked")) {
+        current.locked = true;
+        const reason = line.substring("locked".length).trim();
+        current.lockedReason = reason || undefined;
+      } else if (line.startsWith("prunable")) {
+        current.prunable = true;
+        const reason = line.substring("prunable".length).trim();
+        current.prunableReason = reason || undefined;
       }
     }
     if (current.path) entries.push(current);
@@ -1705,7 +1767,7 @@ export class GitService {
 
   async stageLines(
     filePath: string,
-    lineNumbers: number[],
+    lineRefs: string[],
     isStaged: boolean,
   ): Promise<void> {
     // Get the diff for this file
@@ -1716,7 +1778,7 @@ export class GitService {
     if (!diff.trim()) return;
 
     // Build a selective patch keeping only the selected line numbers
-    const patch = this._buildSelectivePatch(diff, lineNumbers, isStaged);
+    const patch = this._buildSelectivePatch(diff, lineRefs);
     if (!patch) return;
 
     if (isStaged) {
@@ -1728,14 +1790,15 @@ export class GitService {
 
   private _buildSelectivePatch(
     fullDiff: string,
-    lineNumbers: number[],
-    reverse: boolean,
+    lineRefs: string[],
   ): string | null {
     const lines = fullDiff.split("\n");
-    const lineSet = new Set(lineNumbers);
+    const lineSet = new Set(lineRefs);
     const result: string[] = [];
     let inHunk = false;
     let hunkHeaderIdx = -1;
+    let hunkStartIdx = -1;
+    let hunkIndex = -1;
     let currentNewLine = 0;
     let currentOldLine = 0;
     let hunkOldStart = 0;
@@ -1744,9 +1807,16 @@ export class GitService {
     // Track per-hunk line counts for header rewriting
     let hunkOldCount = 0;
     let hunkNewCount = 0;
+    let hunkSelectedCount = 0;
+    let hasSelectedHunk = false;
 
     const finalizeHunk = () => {
       if (hunkHeaderIdx >= 0) {
+        if (hunkSelectedCount === 0 && hunkStartIdx >= 0) {
+          result.splice(hunkStartIdx);
+          return;
+        }
+        hasSelectedHunk = true;
         // Rewrite the hunk header with correct counts
         result[hunkHeaderIdx] =
           `@@ -${hunkOldStart},${hunkOldCount} +${hunkNewStart},${hunkNewCount} @@`;
@@ -1755,6 +1825,9 @@ export class GitService {
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
+      if (line === "" && i === lines.length - 1) {
+        continue;
+      }
 
       if (
         line.startsWith("diff ") ||
@@ -1772,6 +1845,8 @@ export class GitService {
       if (hunkMatch) {
         if (inHunk) finalizeHunk();
         inHunk = true;
+        hunkIndex++;
+        hunkStartIdx = result.length;
         hunkHeaderIdx = result.length;
         result.push(line); // placeholder, will be rewritten
         currentOldLine = parseInt(hunkMatch[1], 10);
@@ -1780,15 +1855,17 @@ export class GitService {
         hunkNewStart = currentNewLine;
         hunkOldCount = 0;
         hunkNewCount = 0;
+        hunkSelectedCount = 0;
         continue;
       }
 
       if (!inHunk) continue;
 
       if (line.startsWith("+")) {
-        if (lineSet.has(currentNewLine)) {
+        if (lineSet.has(`${hunkIndex}:add:${currentNewLine}`)) {
           result.push(line);
           hunkNewCount++;
+          hunkSelectedCount++;
         } else {
           // Convert to context line
           result.push(" " + line.substring(1));
@@ -1797,9 +1874,10 @@ export class GitService {
         }
         currentNewLine++;
       } else if (line.startsWith("-")) {
-        if (lineSet.has(currentOldLine)) {
+        if (lineSet.has(`${hunkIndex}:del:${currentOldLine}`)) {
           result.push(line);
           hunkOldCount++;
+          hunkSelectedCount++;
         } else {
           // Convert to context line
           result.push(" " + line.substring(1));
@@ -1817,9 +1895,12 @@ export class GitService {
     }
 
     if (inHunk) finalizeHunk();
+    if (!hasSelectedHunk) {
+      return null;
+    }
 
-    const patchText = result.join("\n");
-    return patchText || null;
+    const patchText = `${result.join("\n")}\n`;
+    return patchText.trim() ? patchText : null;
   }
 
   // ── Console log access ──
@@ -1830,14 +1911,18 @@ export class GitService {
 
   // ── Push preview ──
 
-  async getAheadCommits(remote: string, branch: string): Promise<CommitInfo[]> {
+  async getAheadCommits(
+    remote: string,
+    branch: string,
+    remoteBranch?: string,
+  ): Promise<CommitInfo[]> {
+    const targetBranch = remoteBranch || branch;
+    const remoteRef = `${remote}/${targetBranch}`;
     const format = `${RECORD_SEP}%H${FIELD_SEP}%h${FIELD_SEP}%s${FIELD_SEP}%an${FIELD_SEP}%ae${FIELD_SEP}%aI${FIELD_SEP}%at${FIELD_SEP}%cI${FIELD_SEP}%ct${FIELD_SEP}%P${FIELD_SEP}%D${FIELD_SEP}%G?${FIELD_SEP}%GK${FIELD_SEP}%b`;
-    const output = await this.git([
-      "log",
-      `--format=${format}`,
-      `${remote}/${branch}..${branch}`,
-      "--",
-    ]);
+    const revisionRange = (await this._remoteRefExists(remoteRef))
+      ? `${remoteRef}..${branch}`
+      : branch;
+    const output = await this.git(["log", `--format=${format}`, revisionRange, "--"]);
     const records = output.split(RECORD_SEP).filter((r) => r.trim());
     const commits: CommitInfo[] = [];
     for (const record of records) {
@@ -1917,20 +2002,15 @@ export class GitService {
   // ── Compare branches (file tree diff) ──
 
   async compareBranches(from: string, to: string): Promise<FileChange[]> {
-    const output = await this.git(["diff", "--name-status", `${from}...${to}`]);
-    return output
-      .split("\n")
-      .filter(Boolean)
-      .map((line) => {
-        const parts = line.split("\t");
-        const statusChar = parts[0].charAt(0);
-        const filePath = parts.length > 2 ? parts[2] : parts[1]; // rename has old\tnew
-        return {
-          path: filePath,
-          status: this._mapStatusChar(statusChar),
-          staged: false,
-        };
-      });
+    // Two-dot diff (direct tree comparison, not merge-base) with rename detection
+    const output = await this.git([
+      "diff",
+      "--name-status",
+      "-M",
+      from,
+      to,
+    ]);
+    return this._parseNameStatus(output, false);
   }
 
   // ── GPG Signed Commit ──
@@ -2030,7 +2110,7 @@ export class GitService {
         .split("\n")
         .filter(Boolean)
         .map((line) => {
-          const match = line.match(/^[\s+-]?([a-f0-9]+)\s+(\S+)/);
+          const match = line.match(/^[ +\-U]?([a-f0-9]+)\s+(.+?)(?:\s+\(.*\))?$/i);
           if (!match) return null;
           return { hash: match[1], path: match[2], name: match[2] };
         })
@@ -2073,6 +2153,24 @@ export class GitService {
 
   async resetToCommitKeep(hash: string): Promise<void> {
     await this.git(["reset", "--keep", hash]);
+  }
+
+  private async _remoteRefExists(ref: string): Promise<boolean> {
+    try {
+      await this.git(["show-ref", "--verify", `refs/remotes/${ref}`]);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async _fileExistsInHead(filePath: string): Promise<boolean> {
+    try {
+      await this.git(["cat-file", "-e", `HEAD:${filePath}`]);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private _quoteShellArg(arg: string): string {

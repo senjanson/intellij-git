@@ -55,6 +55,18 @@ export interface TagInfo {
   hash: string;
 }
 
+export interface WorktreeInfo {
+  path: string;
+  head: string;
+  branch: string;
+  isMain?: boolean;
+  detached?: boolean;
+  locked?: boolean;
+  lockedReason?: string;
+  prunable?: boolean;
+  prunableReason?: string;
+}
+
 export type FileStatus =
   | "added"
   | "modified"

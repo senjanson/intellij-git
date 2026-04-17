@@ -9,6 +9,7 @@ import {
   OperationState,
   ConsoleEntry,
   RebaseEntry,
+  WorktreeInfo,
 } from "../shared/types";
 
 const vscode = acquireVsCodeApi();
@@ -21,6 +22,7 @@ let state = {
   currentBranch: "",
   selectedCommit: null as CommitInfo | null,
   selectedFiles: [] as FileChange[],
+  requestedCommitDetailHash: null as string | null,
   filter: { sortOrder: "topo" } as LogFilter,
   loading: false,
   hasMore: false,
@@ -32,8 +34,11 @@ let state = {
   fileViewMode: "tree" as "tree" | "flat",
   fileHistoryMode: false,
   fileHistoryFilePath: "",
+  fileHistorySourcePath: "",
+  fileHistoryBlockRange: null as { startLine: number; endLine: number } | null,
   // Additional state for new features
   operationState: { type: "none" } as OperationState,
+  conflictFiles: [] as FileChange[],
   stashes: [] as StashEntry[],
   compareHash: null as string | null, // for compare-two-commits
   selectedCommits: new Set<string>(), // multi-select hashes for batch operations
@@ -51,6 +56,7 @@ let state = {
   pushPreview: null as null | {
     remote: string;
     branch: string;
+    upstream?: string;
     commits: CommitInfo[];
   },
   cherryHighlightEnabled: false,
@@ -98,15 +104,7 @@ window.addEventListener("message", (event) => {
         ? [...state.commits, ...msg.commits]
         : msg.commits;
       state.hasMore = msg.hasMore;
-      if (state.selectedCommit) {
-        const updatedSelected = state.commits.find(
-          (commit) => commit.hash === state.selectedCommit?.hash,
-        );
-        if (updatedSelected) {
-          state.selectedCommit = updatedSelected;
-          state.selectedIndex = state.commits.indexOf(updatedSelected);
-        }
-      }
+      syncSelectionWithCommitList();
       render();
       break;
     case "branches-loaded":
@@ -116,8 +114,12 @@ window.addEventListener("message", (event) => {
       renderBranchTree();
       break;
     case "commit-detail-loaded":
+      if (state.requestedCommitDetailHash !== msg.commit.hash) {
+        break;
+      }
       state.selectedCommit = msg.commit;
       state.selectedFiles = msg.files;
+      state.requestedCommitDetailHash = null;
       renderCommitDetail();
       if (
         state.pendingAction &&
@@ -163,8 +165,11 @@ window.addEventListener("message", (event) => {
     case "file-history-mode":
       state.fileHistoryMode = true;
       state.fileHistoryFilePath = msg.filePath;
+      state.fileHistorySourcePath = msg.historyFilePath || msg.filePath;
+      state.fileHistoryBlockRange = msg.blockRange || null;
       state.commits = msg.commits;
       state.hasMore = false;
+      syncSelectionWithCommitList();
       render();
       break;
     case "select-commit":
@@ -172,6 +177,11 @@ window.addEventListener("message", (event) => {
       break;
     case "operation-state":
       state.operationState = msg.state;
+      if (msg.state.type === "none") {
+        state.conflictFiles = [];
+      } else {
+        vscode.postMessage({ type: "fetch-conflict-files" });
+      }
       renderOperationBanner();
       break;
     case "stash-list-loaded":
@@ -182,6 +192,8 @@ window.addEventListener("message", (event) => {
       showCompareResult(msg.hash1, msg.hash2, msg.files);
       break;
     case "conflict-files-loaded":
+      state.conflictFiles = msg.files;
+      renderOperationBanner();
       showConflictFiles(msg.files);
       break;
     case "console-output":
@@ -202,6 +214,7 @@ window.addEventListener("message", (event) => {
       state.pushPreview = {
         remote: msg.remote,
         branch: msg.branch,
+        upstream: msg.upstream,
         commits: msg.commits,
       };
       showPushDialog();
@@ -218,11 +231,11 @@ window.addEventListener("message", (event) => {
       break;
     case "submodules-loaded":
       renderSubmoduleSection(msg.submodules.length);
-      showSubmodulesInfo(msg.submodules);
+      if (msg.showDialog) showSubmodulesInfo(msg.submodules);
       break;
     case "worktrees-loaded":
       renderWorktreeSection(msg.worktrees.length);
-      showWorktreesInfo(msg.worktrees);
+      if (msg.showDialog) showWorktreesInfo(msg.worktrees);
       break;
     case "bisect-output":
       showBisectOutput(msg.output);
@@ -362,6 +375,12 @@ function render(): void {
   setupTabHandlers();
   setupHeaderButtons();
   if (state.activeTab === "console") renderConsoleTab();
+  if (
+    state.selectedCommit &&
+    state.commits.some((commit) => commit.hash === state.selectedCommit?.hash)
+  ) {
+    renderCommitDetail();
+  }
 }
 
 function renderActionToolbar(): string {
@@ -426,8 +445,7 @@ function setupActionToolbarHandlers(): void {
     vscode.postMessage({ type: "create-branch-dialog" });
   });
   document.getElementById("btn-toolbar-merge")?.addEventListener("click", () => {
-    const currentBranch = state.currentBranch;
-    if (currentBranch) showMergeOptionsDialog(currentBranch);
+    showMergeBranchPicker();
   });
   document.getElementById("btn-toolbar-stash")?.addEventListener("click", () => {
     vscode.postMessage({ type: "stash-all-dialog" });
@@ -442,9 +460,31 @@ function setupActionToolbarHandlers(): void {
     }
   });
   document.getElementById("btn-toolbar-refresh")?.addEventListener("click", () => {
-    vscode.postMessage({ type: "fetch-log", filter: state.filter });
-    vscode.postMessage({ type: "fetch-branches" });
+    if (state.fileHistoryMode) {
+      refreshFileHistoryView();
+      return;
+    }
+    vscode.postMessage({ type: "refresh" });
   });
+}
+
+function refreshFileHistoryView(): void {
+  if (state.fileHistoryBlockRange && state.fileHistorySourcePath) {
+    vscode.postMessage({
+      type: "show-block-history",
+      filePath: state.fileHistorySourcePath,
+      startLine: state.fileHistoryBlockRange.startLine,
+      endLine: state.fileHistoryBlockRange.endLine,
+    });
+    return;
+  }
+
+  if (state.fileHistorySourcePath) {
+    vscode.postMessage({
+      type: "show-file-history",
+      filePath: state.fileHistorySourcePath,
+    });
+  }
 }
 
 function renderFilterToolbar(): string {
@@ -1269,16 +1309,20 @@ function renderCommitDetail(): void {
   container.querySelectorAll(".file-node").forEach((el) => {
     el.addEventListener("click", () => {
       const filePath = (el as HTMLElement).dataset.path!;
+      const file = files.find((candidate) => candidate.path === filePath);
       vscode.postMessage({
         type: "open-diff",
         hash: commit.hash,
         filePath,
+        leftFilePath: file?.oldPath || filePath,
+        rightFilePath: filePath,
       });
     });
     el.addEventListener("contextmenu", (e) => {
       e.preventDefault();
       const filePath = (el as HTMLElement).dataset.path!;
-      showFileContextMenu(e as MouseEvent, commit.hash, filePath);
+      const file = files.find((candidate) => candidate.path === filePath);
+      showFileContextMenu(e as MouseEvent, commit.hash, filePath, file?.oldPath);
     });
   });
 
@@ -1648,7 +1692,10 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
 
 function showBranchContextMenu(e: MouseEvent, branchName: string): void {
   removeContextMenu();
-  const isRemote = state.branches.find((b) => b.name === branchName)?.remote;
+  const branchInfo = state.branches.find((b) => b.name === branchName);
+  const isRemote = branchInfo?.remote;
+  const needsUpstream = !branchInfo?.upstream;
+  const pushRemote = getUpstreamRemote(branchInfo?.upstream) || "origin";
   const items: { label: string; action: () => void }[] = [];
 
   if (isRemote) {
@@ -1777,9 +1824,10 @@ function showBranchContextMenu(e: MouseEvent, branchName: string): void {
           vscode.postMessage({
             type: "push-branch",
             name: branchName,
-            remote: "origin",
+            remote: pushRemote,
             force: false,
-            setUpstream: false,
+            setUpstream: needsUpstream,
+            upstream: branchInfo?.upstream,
           }),
       },
       {
@@ -1787,8 +1835,9 @@ function showBranchContextMenu(e: MouseEvent, branchName: string): void {
         action: () =>
           vscode.postMessage({
             type: "fetch-push-preview",
-            remote: "origin",
+            remote: pushRemote,
             branch: branchName,
+            upstream: branchInfo?.upstream,
           }),
       },
       {
@@ -1806,7 +1855,7 @@ function showBranchContextMenu(e: MouseEvent, branchName: string): void {
           vscode.postMessage({
             type: "set-upstream",
             branch: branchName,
-            upstream: "origin/" + branchName,
+            upstream: `${pushRemote}/${branchName}`,
           }),
       },
       { label: "─", action: () => {} },
@@ -1997,6 +2046,8 @@ function setupFilterHandlers(): void {
     ?.addEventListener("click", () => {
       state.fileHistoryMode = false;
       state.fileHistoryFilePath = "";
+      state.fileHistorySourcePath = "";
+      state.fileHistoryBlockRange = null;
       vscode.postMessage({ type: "fetch-log", filter: state.filter });
     });
 
@@ -2083,13 +2134,57 @@ function setupResize(
 
 // ── Helpers ──
 
+function syncSelectionWithCommitList(): void {
+  const visibleHashes = new Set(state.commits.map((commit) => commit.hash));
+  state.selectedCommits = new Set(
+    Array.from(state.selectedCommits).filter((hash) => visibleHashes.has(hash)),
+  );
+
+  if (!state.selectedCommit) {
+    state.selectedIndex = -1;
+    state.selectedFiles = [];
+    state.requestedCommitDetailHash = null;
+    return;
+  }
+
+  const updatedSelected = state.commits.find(
+    (commit) => commit.hash === state.selectedCommit?.hash,
+  );
+  if (updatedSelected) {
+    state.selectedCommit = updatedSelected;
+    state.selectedIndex = state.commits.indexOf(updatedSelected);
+    return;
+  }
+
+  state.selectedCommit = null;
+  state.selectedFiles = [];
+  state.selectedIndex = -1;
+  state.requestedCommitDetailHash = null;
+}
+
+function getUpstreamRemote(upstream?: string): string | null {
+  if (!upstream) {
+    return null;
+  }
+  const slashIndex = upstream.indexOf("/");
+  if (slashIndex <= 0) {
+    return null;
+  }
+  return upstream.slice(0, slashIndex);
+}
+
 function selectCommit(hash: string): void {
   const commit = state.commits.find((c) => c.hash === hash);
   if (commit) {
     state.selectedCommit = commit;
     state.selectedIndex = state.commits.indexOf(commit);
+    state.requestedCommitDetailHash = hash;
   } else {
     state.selectedIndex = -1;
+    state.selectedCommit = null;
+    state.selectedFiles = [];
+    state.requestedCommitDetailHash = null;
+    return;
   }
   vscode.postMessage({ type: "fetch-commit-detail", hash });
   vscode.postMessage({ type: "fetch-branches-containing", hash });
@@ -2199,6 +2294,7 @@ function renderOperationBanner(): void {
     revert: "Reverting",
   };
   const label = labels[opType] || opType;
+  const hasConflicts = state.conflictFiles.length > 0;
 
   let buttons = "";
   if (opType === "rebase") {
@@ -2213,7 +2309,9 @@ function renderOperationBanner(): void {
       <button class="op-btn op-btn-danger" id="op-abort">Abort</button>
     `;
   } else if (opType === "merge") {
-    buttons = `<button class="op-btn op-btn-danger" id="op-abort">Abort Merge</button>`;
+    buttons = hasConflicts
+      ? `<span class="op-hint">Resolve all conflicts to complete merge</span><button class="op-btn op-btn-danger" id="op-abort">Abort Merge</button>`
+      : `<button class="op-btn" id="op-complete">Complete Merge</button><button class="op-btn op-btn-danger" id="op-abort">Abort Merge</button>`;
   } else if (opType === "revert") {
     buttons = `<button class="op-btn op-btn-danger" id="op-abort">Abort Revert</button>`;
   }
@@ -2230,6 +2328,9 @@ function renderOperationBanner(): void {
   });
   document.getElementById("op-skip")?.addEventListener("click", () => {
     vscode.postMessage({ type: "rebase-skip" });
+  });
+  document.getElementById("op-complete")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "complete-merge" });
   });
   document.getElementById("op-abort")?.addEventListener("click", () => {
     vscode.postMessage({ type: `${opType}-abort` as any });
@@ -2363,13 +2464,26 @@ function showTagContextMenu(e: MouseEvent, tagName: string): void {
         vscode.postMessage({
           type: "push-tag",
           name: tagName,
-          remote: "origin",
+          remote: state.currentBranch
+            ? getUpstreamRemote(
+                state.branches.find((b) => b.name === state.currentBranch)
+                  ?.upstream,
+              ) || "origin"
+            : "origin",
         }),
     },
     {
       label: "Push All Tags",
       action: () =>
-        vscode.postMessage({ type: "push-all-tags", remote: "origin" }),
+        vscode.postMessage({
+          type: "push-all-tags",
+          remote: state.currentBranch
+            ? getUpstreamRemote(
+                state.branches.find((b) => b.name === state.currentBranch)
+                  ?.upstream,
+              ) || "origin"
+            : "origin",
+        }),
     },
     { label: "─", action: () => {} },
     {
@@ -2411,12 +2525,15 @@ function showCompareResult(
   container.querySelectorAll(".file-node").forEach((el) => {
     el.addEventListener("click", () => {
       const filePath = (el as HTMLElement).dataset.path!;
+      const file = files.find((candidate) => candidate.path === filePath);
       vscode.postMessage({
         type: "open-diff",
         leftRef: hash1,
         rightRef: hash2,
         title: `${filePath} (${leftLabel} ↔ ${rightLabel})`,
         filePath,
+        leftFilePath: file?.oldPath || filePath,
+        rightFilePath: filePath,
       });
     });
   });
@@ -2523,12 +2640,20 @@ function showFileContextMenu(
   e: MouseEvent,
   hash: string,
   filePath: string,
+  oldPath?: string,
 ): void {
   removeContextMenu();
   const items = [
     {
       label: "Show Diff",
-      action: () => vscode.postMessage({ type: "open-diff", hash, filePath }),
+      action: () =>
+        vscode.postMessage({
+          type: "open-diff",
+          hash,
+          filePath,
+          leftFilePath: oldPath || filePath,
+          rightFilePath: filePath,
+        }),
     },
     {
       label: "Show Diff with Local",
@@ -2982,7 +3107,10 @@ function setupRebaseDragReorder(): void {
 function showPushDialog(): void {
   if (!state.pushPreview) return;
   removeContextMenu();
-  const { remote, branch, commits } = state.pushPreview;
+  const { remote, branch, upstream, commits } = state.pushPreview;
+  const branchInfo = state.branches.find((b) => b.name === branch);
+  const needsUpstream = !branchInfo?.upstream;
+  const upstreamTarget = upstream || `${remote}/${branch}`;
 
   const overlay = document.createElement("div");
   overlay.className = "modal-overlay";
@@ -2999,6 +3127,8 @@ function showPushDialog(): void {
           <span class="push-value">${escapeHtml(remote)}</span>
           <label>Branch:</label>
           <span class="push-value">${escapeHtml(branch)}</span>
+          <label>Target:</label>
+          <span class="push-value">${escapeHtml(upstreamTarget)}</span>
         </div>
         <div class="push-commits-label">${commits.length} commit(s) to push:</div>
         <div class="push-commit-list">
@@ -3017,6 +3147,9 @@ function showPushDialog(): void {
         <label class="push-option">
           <input type="checkbox" id="push-force"> Force push
         </label>
+        <label class="push-option">
+          <input type="checkbox" id="push-set-upstream" ${needsUpstream ? "checked" : ""}> Set upstream
+        </label>
       </div>
       <div class="modal-footer">
         <button class="btn btn-primary" id="btn-exec-push" ${commits.length === 0 ? "disabled" : ""}>Push</button>
@@ -3030,12 +3163,16 @@ function showPushDialog(): void {
     const force =
       (document.getElementById("push-force") as HTMLInputElement)?.checked ||
       false;
+    const setUpstream =
+      (document.getElementById("push-set-upstream") as HTMLInputElement)
+        ?.checked || false;
     vscode.postMessage({
       type: "execute-push",
       remote,
       branch,
       force,
-      setUpstream: false,
+      setUpstream,
+      upstream,
     });
     overlay.remove();
   });
@@ -3165,7 +3302,11 @@ function showGpgConfigInfo(signCommits: boolean, signingKey: string): void {
     const enabled = (
       document.getElementById("gpg-sign-commits") as HTMLInputElement
     )?.checked;
+    const key = (
+      document.getElementById("gpg-signing-key") as HTMLInputElement
+    )?.value || "";
     vscode.postMessage({ type: "set-gpg-sign-commits", enabled });
+    vscode.postMessage({ type: "set-gpg-signing-key", key });
     overlay.remove();
   });
   document
@@ -3237,7 +3378,7 @@ function showSubmodulesInfo(
 // ── Worktrees Info Dialog ──
 
 function showWorktreesInfo(
-  worktrees: { path: string; head: string; branch: string }[],
+  worktrees: WorktreeInfo[],
 ): void {
   const overlay = document.createElement("div");
   overlay.className = "modal-overlay";
@@ -3250,15 +3391,35 @@ function showWorktreesInfo(
       <div class="modal-body" style="padding:8px;overflow-y:auto;max-height:280px">
         ${worktrees
           .map(
-            (wt) => `
+            (wt) => {
+              const branchLabel = wt.isMain
+                ? "(main worktree)"
+                : wt.branch || (wt.detached ? "(detached)" : "(unknown)");
+              const meta = [
+                wt.locked ? `locked${wt.lockedReason ? `: ${wt.lockedReason}` : ""}` : "",
+                wt.prunable
+                  ? `prunable${wt.prunableReason ? `: ${wt.prunableReason}` : ""}`
+                  : "",
+              ]
+                .filter(Boolean)
+                .join(" | ");
+              const removeDisabled = wt.isMain || wt.locked;
+              const removeTitle = wt.isMain
+                ? "Main worktree cannot be removed here"
+                : wt.locked
+                  ? `Locked worktree${wt.lockedReason ? `: ${wt.lockedReason}` : ""}`
+                  : "Remove";
+              return `
           <div style="padding:4px 8px;border-bottom:1px solid var(--vscode-widget-border);display:flex;justify-content:space-between;align-items:center">
             <div>
-              <div><strong>${wt.branch || "(detached)"}</strong></div>
+              <div><strong>${escapeHtml(branchLabel)}</strong></div>
               <div style="opacity:0.6;font-size:11px">${wt.path}</div>
+              ${meta ? `<div style="opacity:0.75;font-size:11px;margin-top:2px">${escapeHtml(meta)}</div>` : ""}
             </div>
-            <button class="btn btn-remove-wt" data-path="${wt.path}" title="Remove" style="padding:2px 6px">×</button>
+            <button class="btn btn-remove-wt" data-path="${wt.path}" title="${escapeHtml(removeTitle)}" style="padding:2px 6px" ${removeDisabled ? "disabled" : ""}>×</button>
           </div>
-        `,
+        `;
+            },
           )
           .join("")}
       </div>
@@ -3340,8 +3501,8 @@ function renderSavedFilters(
     .map(
       (f) => `
     <div class="saved-filter-item" style="display:flex;justify-content:space-between;align-items:center;padding:2px 4px">
-      <span class="saved-filter-name" data-filter='${JSON.stringify(f.filter)}'>${f.name}</span>
-      <button class="btn-delete-filter" data-name="${f.name}" style="opacity:0.5;cursor:pointer;border:none;background:none;color:inherit">×</button>
+      <span class="saved-filter-name" data-filter="${escapeHtml(encodeURIComponent(JSON.stringify(f.filter)))}">${escapeHtml(f.name)}</span>
+      <button class="btn-delete-filter" data-name="${escapeHtml(f.name)}" style="opacity:0.5;cursor:pointer;border:none;background:none;color:inherit">×</button>
     </div>
   `,
     )
@@ -3349,7 +3510,8 @@ function renderSavedFilters(
 
   container.querySelectorAll(".saved-filter-name").forEach((el) => {
     el.addEventListener("click", () => {
-      const filterData = JSON.parse((el as HTMLElement).dataset.filter || "{}");
+      const encoded = (el as HTMLElement).dataset.filter || "";
+      const filterData = JSON.parse(decodeURIComponent(encoded || "%7B%7D"));
       state.filter = { ...state.filter, ...filterData };
       vscode.postMessage({ type: "fetch-log", filter: state.filter });
       render();
@@ -3420,6 +3582,59 @@ function showMergeOptionsDialog(branchName: string): void {
     });
     overlay.remove();
   });
+}
+
+function showMergeBranchPicker(): void {
+  const mergeCandidates = state.branches
+    .filter((branch) => branch.name !== state.currentBranch)
+    .map((branch) => branch.name);
+
+  if (mergeCandidates.length === 0) {
+    showError("No branch available to merge into the current branch");
+    return;
+  }
+
+  const overlay = document.createElement("div");
+  overlay.className = "modal-overlay";
+  overlay.innerHTML = `
+    <div class="modal-dialog" style="width:380px">
+      <div class="modal-header">
+        <span>Select Branch to Merge</span>
+        <button class="modal-close" id="btn-close-merge-picker">×</button>
+      </div>
+      <div class="modal-body" style="padding:12px">
+        <select id="merge-branch-picker" style="width:100%;background:var(--vscode-input-background);color:var(--vscode-input-foreground);border:1px solid var(--vscode-input-border);padding:4px 6px">
+          ${mergeCandidates
+            .map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`)
+            .join("")}
+        </select>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-primary" id="btn-confirm-merge-picker">Next</button>
+        <button class="btn" id="btn-cancel-merge-picker">Cancel</button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(overlay);
+
+  const close = () => overlay.remove();
+  document
+    .getElementById("btn-close-merge-picker")
+    ?.addEventListener("click", close);
+  document
+    .getElementById("btn-cancel-merge-picker")
+    ?.addEventListener("click", close);
+  document
+    .getElementById("btn-confirm-merge-picker")
+    ?.addEventListener("click", () => {
+      const branchName = (
+        document.getElementById("merge-branch-picker") as HTMLSelectElement
+      )?.value;
+      close();
+      if (branchName) {
+        showMergeOptionsDialog(branchName);
+      }
+    });
 }
 
 // ── Cherry-Pick Highlight ──

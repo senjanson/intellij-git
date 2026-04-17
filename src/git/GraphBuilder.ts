@@ -1,6 +1,7 @@
 import { CommitInfo, GraphColumn } from "../types";
 
 const MAX_COLORS = 8;
+type LaneState = { hash: string | null; color: number | null };
 
 /**
  * Builds IntelliJ-style commit graph topology.
@@ -13,7 +14,7 @@ export class GraphBuilder {
     }
 
     // Active lanes: each lane tracks a commit hash we're expecting to see
-    let lanes: (string | null)[] = [];
+    let lanes: LaneState[] = [];
     let nextColor = 0;
     const laneColors = new Map<string, number>();
 
@@ -22,29 +23,42 @@ export class GraphBuilder {
       const parents = commit.parents;
 
       // Find this commit's lane
-      let commitLane = lanes.indexOf(hash);
+      let commitLane = lanes.findIndex((lane) => lane.hash === hash);
       if (commitLane === -1) {
         // New branch - assign to first empty lane or append
-        const emptyLane = lanes.indexOf(null);
+        const emptyLane = lanes.findIndex((lane) => lane.hash === null);
         commitLane = emptyLane !== -1 ? emptyLane : lanes.length;
+        const color =
+          laneColors.get(hash) ?? (() => {
+            const assigned = nextColor % MAX_COLORS;
+            nextColor++;
+            laneColors.set(hash, assigned);
+            return assigned;
+          })();
         if (commitLane >= lanes.length) {
-          lanes.push(hash);
+          lanes.push({ hash, color });
         } else {
-          lanes[commitLane] = hash;
+          lanes[commitLane] = { hash, color };
         }
       }
 
-      // Assign color if not yet assigned
-      if (!laneColors.has(hash)) {
-        laneColors.set(hash, nextColor % MAX_COLORS);
-        nextColor++;
-      }
-      const commitColor = laneColors.get(hash)!;
+      const commitColor =
+        lanes[commitLane].color ??
+        laneColors.get(hash) ??
+        (() => {
+          const assigned = nextColor % MAX_COLORS;
+          nextColor++;
+          laneColors.set(hash, assigned);
+          lanes[commitLane].color = assigned;
+          return assigned;
+        })();
+      laneColors.set(hash, commitColor);
+      lanes[commitLane].color = commitColor;
 
       // Find all other lanes also pointing to this commit (fork convergence)
       const convergingLanes: number[] = [];
       for (let i = 0; i < lanes.length; i++) {
-        if (i !== commitLane && lanes[i] === hash) {
+        if (i !== commitLane && lanes[i].hash === hash) {
           convergingLanes.push(i);
         }
       }
@@ -56,16 +70,16 @@ export class GraphBuilder {
           columns.push({ type: "commit", color: commitColor });
         } else if (convergingLanes.includes(col)) {
           // Another lane converges to this commit (branch fork point)
-          const convergingColor = laneColors.get(lanes[col]!) ?? commitColor;
+          const convergingColor = lanes[col].color ?? commitColor;
           columns.push({
             type: col < commitLane ? "merge-right" : "merge-left",
             color: convergingColor,
           });
-          lanes[col] = null;
-        } else if (lanes[col] !== null) {
+          lanes[col] = { hash: null, color: null };
+        } else if (lanes[col].hash !== null) {
           columns.push({
             type: "pass-through",
-            color: laneColors.get(lanes[col]!) ?? 0,
+            color: lanes[col].color ?? 0,
           });
         } else {
           columns.push({ type: "empty", color: 0 });
@@ -75,33 +89,32 @@ export class GraphBuilder {
       // Update lanes for parents
       if (parents.length === 0) {
         // Root commit - close this lane
-        lanes[commitLane] = null;
+        lanes[commitLane] = { hash: null, color: null };
       } else {
         // First parent takes over the same lane
         const firstParent = parents[0];
-        lanes[commitLane] = firstParent;
-        if (!laneColors.has(firstParent)) {
-          laneColors.set(firstParent, commitColor); // Inherit color
-        }
+        lanes[commitLane] = { hash: firstParent, color: commitColor };
+        laneColors.set(firstParent, commitColor);
 
         // Additional parents (merge) open new lanes
         for (let p = 1; p < parents.length; p++) {
           const parentHash = parents[p];
-          const existingLane = lanes.indexOf(parentHash);
+          const existingLane = lanes.findIndex((lane) => lane.hash === parentHash);
           if (existingLane === -1) {
             // New lane for this parent
-            const emptyLane = lanes.indexOf(null);
+            const emptyLane = lanes.findIndex((lane) => lane.hash === null);
             const targetLane = emptyLane !== -1 ? emptyLane : lanes.length;
-            if (targetLane >= lanes.length) {
-              lanes.push(parentHash);
-            } else {
-              lanes[targetLane] = parentHash;
-            }
-            if (!laneColors.has(parentHash)) {
-              laneColors.set(parentHash, nextColor % MAX_COLORS);
+            let parentColor = laneColors.get(parentHash);
+            if (parentColor == null) {
+              parentColor = nextColor % MAX_COLORS;
               nextColor++;
+              laneColors.set(parentHash, parentColor);
             }
-            const parentColor = laneColors.get(parentHash)!;
+            if (targetLane >= lanes.length) {
+              lanes.push({ hash: parentHash, color: parentColor });
+            } else {
+              lanes[targetLane] = { hash: parentHash, color: parentColor };
+            }
             const forkType =
               targetLane < commitLane ? "fork-left" : "fork-right";
             // Extend columns if needed
@@ -125,7 +138,7 @@ export class GraphBuilder {
             }
           } else {
             // Parent already has a lane - mark as merge
-            const parentColor = laneColors.get(parentHash) ?? commitColor;
+            const parentColor = lanes[existingLane].color ?? commitColor;
             const mergeType =
               existingLane < commitLane ? "merge-right" : "merge-left";
             if (existingLane < columns.length) {
@@ -136,7 +149,7 @@ export class GraphBuilder {
       }
 
       // Collapse trailing empty lanes
-      while (lanes.length > 0 && lanes[lanes.length - 1] === null) {
+      while (lanes.length > 0 && lanes[lanes.length - 1].hash === null) {
         lanes.pop();
       }
 

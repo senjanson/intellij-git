@@ -39,14 +39,16 @@ let state = {
   stashExpanded: true,
   operationState: { type: "none" } as OperationState,
   // Hunk diff state
+  selectedFile: null as { path: string; staged: boolean } | null,
   hunkFile: null as string | null,
   hunkStaged: false,
+  requestedHunkDiff: null as { path: string; staged: boolean } | null,
   hunkDiff: null as HunkBlock[] | null,
   hunkLoading: false,
   // Feature state
   changelists: [] as Changelist[],
   changelistCollapsed: {} as Record<string, boolean>, // id -> collapsed
-  selectedLines: new Set<number>(), // for line-level staging
+  selectedLines: new Set<string>(), // for line-level staging
   // View options (Stage 3)
   groupByDir: false,
   showIgnored: false,
@@ -79,7 +81,21 @@ window.addEventListener("message", (event) => {
     case "staged-files-updated":
       state.staged = msg.staged;
       state.unstaged = msg.unstaged;
+      if (
+        state.selectedFile &&
+        ![...state.staged, ...state.unstaged].some(
+          (file) => file.path === state.selectedFile?.path,
+        )
+      ) {
+        state.selectedFile = null;
+        state.hunkFile = null;
+        state.hunkStaged = false;
+        state.requestedHunkDiff = null;
+        state.hunkDiff = null;
+        state.hunkLoading = false;
+      }
       renderFileLists();
+      renderHunkDiffPanel();
       break;
     case "recent-commits-loaded":
       state.recentCommits = msg.commits;
@@ -130,9 +146,16 @@ window.addEventListener("message", (event) => {
       break;
     case "file-diff-loaded":
       state.hunkLoading = false;
-      if (msg.filePath === state.hunkFile) {
+      if (
+        state.requestedHunkDiff &&
+        msg.filePath === state.requestedHunkDiff.path &&
+        msg.staged === state.requestedHunkDiff.staged &&
+        msg.filePath === state.hunkFile &&
+        msg.staged === state.hunkStaged
+      ) {
         state.hunkDiff = parseHunks(msg.filePath, msg.diff, msg.staged);
-        state.selectedLines = new Set<number>();
+        state.selectedLines = new Set<string>();
+        state.requestedHunkDiff = null;
         renderHunkDiffPanel();
       }
       break;
@@ -492,6 +515,7 @@ function renderFileLists(): void {
     });
 
     el.addEventListener("click", () => {
+      state.selectedFile = { path: filePath, staged: isStaged };
       // IntelliJ-style: open full two-pane diff in main editor area
       container
         .querySelectorAll(".file-item.hunk-selected")
@@ -681,6 +705,10 @@ function parseHunks(
 
     while (i < lines.length && !lines[i].startsWith("@@")) {
       const line = lines[i];
+      if (line === "" && i === lines.length - 1) {
+        i++;
+        break;
+      }
       // Stop at next file diff header
       if (
         line.startsWith("diff --git") ||
@@ -763,7 +791,10 @@ function renderHunkDiffPanel(): void {
             const lineNum =
               ln.type === "add" ? (ln.newNum ?? "") : (ln.oldNum ?? "");
             const isChangeLine = ln.type === "add" || ln.type === "del";
-            const lineKey = ln.newNum ?? ln.oldNum ?? lineIdx;
+            const lineKey =
+              ln.type === "add"
+                ? `${hunkIdx}:add:${ln.newNum ?? lineIdx}`
+                : `${hunkIdx}:del:${ln.oldNum ?? lineIdx}`;
             const checked = state.selectedLines.has(lineKey);
             const checkbox = isChangeLine
               ? `<input type="checkbox" class="line-checkbox" data-hunk="${hunkIdx}" data-line-key="${lineKey}" ${checked ? "checked" : ""}>`
@@ -838,7 +869,7 @@ function renderHunkDiffPanel(): void {
   // Line checkboxes for line-level staging
   container.querySelectorAll(".line-checkbox").forEach((cb) => {
     cb.addEventListener("change", () => {
-      const key = parseInt((cb as HTMLElement).dataset.lineKey!);
+      const key = (cb as HTMLElement).dataset.lineKey!;
       if ((cb as HTMLInputElement).checked) {
         state.selectedLines.add(key);
       } else {
@@ -857,13 +888,13 @@ function renderHunkDiffPanel(): void {
   // Stage/Unstage selected lines button
   document.getElementById("btn-stage-lines")?.addEventListener("click", () => {
     if (!state.hunkFile || state.selectedLines.size === 0) return;
-    const lineNumbers = Array.from(state.selectedLines);
+    const lineRefs = Array.from(state.selectedLines);
     vscode.postMessage({
       type: isStaged ? "unstage-lines" : "stage-lines",
       filePath: state.hunkFile,
-      lineNumbers,
+      lineRefs,
     });
-    state.selectedLines = new Set<number>();
+    state.selectedLines = new Set<string>();
   });
 
   // Vertical resize for hunk panel
@@ -1004,9 +1035,10 @@ function setupEventHandlers(): void {
 
 function setupChangesToolbarHandlers(): void {
   document.getElementById("btn-toolbar-refresh")?.addEventListener("click", () => {
-    vscode.postMessage({ type: "fetch-status" });
-    vscode.postMessage({ type: "fetch-operation-state" });
-    vscode.postMessage({ type: "fetch-changelists" });
+    vscode.postMessage({ type: "refresh" });
+    if (state.showIgnored) {
+      vscode.postMessage({ type: "fetch-ignored-files" });
+    }
   });
 
   document.getElementById("btn-toolbar-commit")?.addEventListener("click", doCommit);
@@ -1016,11 +1048,19 @@ function setupChangesToolbarHandlers(): void {
   });
 
   document.getElementById("btn-toolbar-diff")?.addEventListener("click", () => {
-    if (state.hunkFile) {
-      vscode.postMessage(
-        buildCommitPanelDiffMessage(state.hunkFile, state.hunkStaged),
-      );
-    }
+    const target = state.selectedFile;
+    if (!target) return;
+    state.hunkFile = target.path;
+    state.hunkStaged = target.staged;
+    state.requestedHunkDiff = { path: target.path, staged: target.staged };
+    state.hunkLoading = true;
+    state.hunkDiff = null;
+    renderHunkDiffPanel();
+    vscode.postMessage({
+      type: "get-file-diff",
+      path: target.path,
+      staged: target.staged,
+    });
   });
 
   document.getElementById("btn-toolbar-changelists")?.addEventListener("click", (e) => {
@@ -1050,9 +1090,12 @@ function setupChangesToolbarHandlers(): void {
 
   document.getElementById("btn-toolbar-collapse-all")?.addEventListener("click", () => {
     for (const cl of state.changelists) {
-      state.changelistCollapsed[cl.id] = true;
+      state.changelistCollapsed[`cl_${cl.id}`] = true;
     }
+    state.changelistCollapsed["__changes__"] = true;
     state.changelistCollapsed["__untracked__"] = true;
+    state.changelistCollapsed["__ignored__"] = true;
+    state.changelistCollapsed["__unassigned__"] = true;
     renderFileLists();
   });
 }
@@ -1524,6 +1567,7 @@ function showFileContextMenu(
         type: "create-patch",
         filePaths: [filePath],
         staged: isStaged,
+        output: "file",
       }),
   });
 
@@ -1534,6 +1578,7 @@ function showFileContextMenu(
         type: "create-patch",
         filePaths: [filePath],
         staged: isStaged,
+        output: "clipboard",
       }),
   });
 
@@ -1780,6 +1825,8 @@ function buildCommitPanelDiffMessage(filePath: string, isStaged: boolean) {
       type: "open-diff" as const,
       filePath,
       leftRef: stagedFile?.status === "added" ? "__empty__" : "HEAD",
+      leftFilePath: stagedFile?.status === "renamed" ? stagedFile.oldPath : filePath,
+      rightFilePath: filePath,
       rightRef: "__index__",
       title: `${filePath} (HEAD ↔ Index)`,
     };
@@ -1788,6 +1835,11 @@ function buildCommitPanelDiffMessage(filePath: string, isStaged: boolean) {
   return {
     type: "open-diff" as const,
     filePath,
+    leftFilePath:
+      !hasStagedVersion && unstagedFile?.oldPath
+        ? unstagedFile.oldPath || filePath
+        : filePath,
+    rightFilePath: filePath,
     leftRef:
       unstagedFile?.status === "untracked"
         ? "__empty__"

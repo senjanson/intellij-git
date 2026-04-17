@@ -5,16 +5,17 @@ import { CommitInfo } from "../types";
 function makeCommit(hash: string, parents: string[]): CommitInfo {
   return {
     hash,
-    parents,
-    message: `Commit ${hash}`,
-    author: "test",
+    shortHash: hash.substring(0, 8),
+    subject: `Commit ${hash}`,
+    body: "",
+    authorName: "test",
     authorEmail: "test@test.com",
+    authorTimestamp: 1704067200,
+    parents,
     authorDate: "2024-01-01",
-    committerDate: "2024-01-01",
-    branches: [],
-    tags: [],
-    remotes: [],
-    isMerge: parents.length > 1,
+    commitDate: "2024-01-01",
+    commitTimestamp: 1704067200,
+    refs: [],
   };
 }
 
@@ -78,10 +79,46 @@ describe("GraphBuilder", () => {
     ];
     const result = GraphBuilder.buildGraph(commits);
     const mergeCommit = result[0];
-    expect(mergeCommit.isMerge).toBe(true);
     // merge commit 列应该包含 fork-right 或 fork-left
     const forkTypes = mergeCommit.graphColumns!.map((c) => c.type);
     expect(forkTypes.some((t) => t === "fork-right" || t === "fork-left")).toBe(true);
+  });
+
+  it("merge 汇合点保持主线颜色，侧线保留自己的颜色", () => {
+    const commits = [
+      makeCommit("M", ["A", "B"]),
+      makeCommit("B", ["R"]),
+      makeCommit("A", ["R"]),
+      makeCommit("R", []),
+    ];
+    const result = GraphBuilder.buildGraph(commits);
+
+    expect(result[0].graphColor).toBe(0);
+    expect(result[1].graphColor).toBe(1);
+    expect(result[2].graphColor).toBe(0);
+    expect(result[3].graphColor).toBe(0);
+    expect(result[3].graphColumns).toEqual([
+      { type: "commit", color: 0 },
+      { type: "merge-left", color: 1 },
+    ]);
+  });
+
+  it("octopus merge 汇合点不会被最后一个分支串色", () => {
+    const commits = [
+      makeCommit("M", ["A", "B", "C"]),
+      makeCommit("C", ["R"]),
+      makeCommit("B", ["R"]),
+      makeCommit("A", ["R"]),
+      makeCommit("R", []),
+    ];
+    const result = GraphBuilder.buildGraph(commits);
+
+    expect(result[4].graphColor).toBe(0);
+    expect(result[4].graphColumns).toEqual([
+      { type: "commit", color: 0 },
+      { type: "merge-left", color: 1 },
+      { type: "merge-left", color: 2 },
+    ]);
   });
 
   it("颜色循环不超出 MAX_COLORS(8)", () => {

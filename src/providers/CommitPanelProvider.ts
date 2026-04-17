@@ -75,9 +75,12 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
   private async _handleMessage(msg: WebviewToExtensionMessage): Promise<void> {
     switch (msg.type) {
       case "webview-ready":
-      case "refresh":
       case "fetch-status":
         await this._loadStatus();
+        break;
+
+      case "refresh":
+        await this.refresh();
         break;
 
       case "fetch-commit-message-template": {
@@ -260,23 +263,21 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       case "open-diff": {
         const leftRef = msg.leftRef || "HEAD";
         const rightRef = msg.rightRef || "__working__";
+        const leftPath = msg.leftFilePath || msg.filePath;
+        const rightPath = msg.rightFilePath || msg.filePath;
         const leftUri = vscode.Uri.from({
           scheme: GitFileContentProvider.scheme,
-          path: msg.filePath.startsWith("/")
-            ? msg.filePath
-            : `/${msg.filePath}`,
+          path: leftPath.startsWith("/") ? leftPath : `/${leftPath}`,
           query: `ref=${encodeURIComponent(leftRef)}`,
         });
         const rightUri =
           rightRef === "__working__"
             ? vscode.Uri.file(
-                path.join(this._gitService.workspaceRoot, msg.filePath),
+                path.join(this._gitService.workspaceRoot, rightPath),
               )
             : vscode.Uri.from({
                 scheme: GitFileContentProvider.scheme,
-                path: msg.filePath.startsWith("/")
-                  ? msg.filePath
-                  : `/${msg.filePath}`,
+                path: rightPath.startsWith("/") ? rightPath : `/${rightPath}`,
                 query: `ref=${encodeURIComponent(rightRef)}`,
               });
         await vscode.commands.executeCommand(
@@ -594,8 +595,21 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
             );
             break;
           }
-          await vscode.env.clipboard.writeText(patch);
-          vscode.window.showInformationMessage("Patch copied to clipboard");
+          if (msg.output === "file") {
+            const uri = await vscode.window.showSaveDialog({
+              defaultUri: vscode.Uri.file(
+                path.join(this._gitService.workspaceRoot, "changes.patch"),
+              ),
+              filters: { Patches: ["patch", "diff"] },
+            });
+            if (uri) {
+              fs.writeFileSync(uri.fsPath, patch, "utf-8");
+              vscode.window.showInformationMessage(`Patch saved to ${uri.fsPath}`);
+            }
+          } else {
+            await vscode.env.clipboard.writeText(patch);
+            vscode.window.showInformationMessage("Patch copied to clipboard");
+          }
         } catch (e: any) {
           vscode.window.showErrorMessage(`Create patch failed: ${e.message}`);
         }
@@ -691,7 +705,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
           try {
             await this._gitService.stageLines(
               msg.filePath,
-              msg.lineNumbers,
+              msg.lineRefs,
               false,
             );
             await this._refreshState();
@@ -716,7 +730,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
           try {
             await this._gitService.stageLines(
               msg.filePath,
-              msg.lineNumbers,
+              msg.lineRefs,
               true,
             );
             await this._refreshState();

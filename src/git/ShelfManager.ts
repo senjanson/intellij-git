@@ -145,6 +145,37 @@ export class ShelfManager {
       throw new Error(`Shelf entry ${id} not found`);
     }
 
+    const preflightFailures: string[] = [];
+    for (const [filePath, patch] of Object.entries(entry.patches)) {
+      try {
+        if (patch.kind === "untracked") {
+          const absPath = path.join(this._gitService.workspaceRoot, filePath);
+          if (fs.existsSync(absPath)) {
+            throw new Error("target file already exists");
+          }
+        } else {
+          const tmpPath = path.join(
+            this._shelfDir,
+            `tmp_check_${crypto.randomBytes(6).toString("hex")}.patch`,
+          );
+          fs.writeFileSync(tmpPath, patch.content, "utf-8");
+          try {
+            await this._gitService.git(["apply", "--check", tmpPath]);
+          } finally {
+            fs.unlinkSync(tmpPath);
+          }
+        }
+      } catch {
+        preflightFailures.push(filePath);
+      }
+    }
+
+    if (preflightFailures.length > 0) {
+      throw new Error(
+        `Failed to apply shelved changes for: ${preflightFailures.join(", ")}`,
+      );
+    }
+
     // Apply patches
     const failures: string[] = [];
     for (const [filePath, patch] of Object.entries(entry.patches)) {

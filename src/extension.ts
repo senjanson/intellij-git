@@ -74,31 +74,46 @@ export function activate(context: vscode.ExtensionContext): void {
   };
 
   if (fs.existsSync(gitDir)) {
-    const gitDirWatcher = fs.watch(
-      gitDir,
-      { recursive: true },
-      (_event, filename) => {
-        if (!filename) {
-          return;
-        }
-        const normalized = filename.replace(/\\/g, "/");
-        if (
-          normalized === "HEAD" ||
-          normalized === "packed-refs" ||
-          normalized === "COMMIT_EDITMSG" ||
-          normalized === "MERGE_HEAD" ||
-          normalized === "REBASE_HEAD" ||
-          normalized === "CHERRY_PICK_HEAD" ||
-          normalized === "REVERT_HEAD" ||
-          normalized.startsWith("refs/") ||
-          normalized.startsWith("rebase-merge/") ||
-          normalized.startsWith("rebase-apply/")
-        ) {
-          debouncedFullRefresh();
-        }
-      },
-    );
-    context.subscriptions.push({ dispose: () => gitDirWatcher.close() });
+    const gitFileFilter = (filename: string | null) => {
+      if (!filename) {
+        return;
+      }
+      const normalized = filename.replace(/\\/g, "/");
+      if (
+        normalized === "HEAD" ||
+        normalized === "packed-refs" ||
+        normalized === "COMMIT_EDITMSG" ||
+        normalized === "MERGE_HEAD" ||
+        normalized === "REBASE_HEAD" ||
+        normalized === "CHERRY_PICK_HEAD" ||
+        normalized === "REVERT_HEAD" ||
+        normalized.startsWith("refs/") ||
+        normalized.startsWith("rebase-merge/") ||
+        normalized.startsWith("rebase-apply/")
+      ) {
+        debouncedFullRefresh();
+      }
+    };
+    try {
+      // recursive is supported on macOS and Windows but not on Linux kernels < 5.1
+      const gitDirWatcher = fs.watch(
+        gitDir,
+        { recursive: true },
+        (_event, filename) => gitFileFilter(filename),
+      );
+      context.subscriptions.push({ dispose: () => gitDirWatcher.close() });
+    } catch {
+      // Fall back to non-recursive watch of the .git root only (Linux)
+      try {
+        const gitDirWatcher = fs.watch(
+          gitDir,
+          (_event, filename) => gitFileFilter(filename),
+        );
+        context.subscriptions.push({ dispose: () => gitDirWatcher.close() });
+      } catch {
+        // fs.watch not available at all — continue without file watching
+      }
+    }
   }
 
   // Watch working tree changes for commit panel status refresh
@@ -176,9 +191,11 @@ export function activate(context: vscode.ExtensionContext): void {
         const filePath = vscode.workspace.asRelativePath(editor.document.uri);
         await vscode.commands.executeCommand("intellijGit.gitLog.focus");
         // Small delay to ensure webview is ready
-        setTimeout(() => {
-          gitLogProvider.showFileHistory(filePath);
-        }, 300);
+        await new Promise<void>((resolve, reject) => {
+          setTimeout(() => {
+            gitLogProvider.showFileHistory(filePath).then(resolve, reject);
+          }, 300);
+        });
       } catch (e: any) {
         vscode.window.showErrorMessage(
           `Show file history failed: ${e?.message ?? e}`,
@@ -248,8 +265,27 @@ export function activate(context: vscode.ExtensionContext): void {
                 break;
               case "Push & Set Upstream": {
                 const branch = await gitService.getCurrentBranch();
-                await gitService.push("origin", branch, false);
-                await gitService.setUpstream(branch, `origin/${branch}`);
+                const remotes = await gitService.getRemotes();
+                if (!remotes.length) {
+                  throw new Error("No git remotes configured");
+                }
+                // Mirror provider logic: honour existing upstream tracking
+                const { branches } = await gitService.getBranches();
+                const branchInfo = branches.find(
+                  (b) => b.name === branch && !b.remote,
+                );
+                const upstreamStr = branchInfo?.upstream;
+                let remote: string;
+                let remoteBranch: string;
+                if (upstreamStr) {
+                  const slash = upstreamStr.indexOf("/");
+                  remote = slash > 0 ? upstreamStr.slice(0, slash) : remotes[0];
+                  remoteBranch = slash > 0 ? upstreamStr.slice(slash + 1) : branch;
+                } else {
+                  remote = remotes[0];
+                  remoteBranch = branch;
+                }
+                await gitService.pushBranch(remote, branch, false, true, remoteBranch);
                 break;
               }
             }
@@ -698,6 +734,7 @@ export function activate(context: vscode.ExtensionContext): void {
           `Bisect started: ${output.trim().substring(0, 100)}`,
         );
         gitLogProvider.refresh();
+        commitPanelProvider.refresh();
       } catch (e: any) {
         vscode.window.showErrorMessage(`Bisect start failed: ${e.message}`);
       }
@@ -708,6 +745,7 @@ export function activate(context: vscode.ExtensionContext): void {
         const output = await gitService.bisectGood();
         vscode.window.showInformationMessage(output.trim().substring(0, 200));
         gitLogProvider.refresh();
+        commitPanelProvider.refresh();
       } catch (e: any) {
         vscode.window.showErrorMessage(`Bisect good failed: ${e.message}`);
       }
@@ -718,6 +756,7 @@ export function activate(context: vscode.ExtensionContext): void {
         const output = await gitService.bisectBad();
         vscode.window.showInformationMessage(output.trim().substring(0, 200));
         gitLogProvider.refresh();
+        commitPanelProvider.refresh();
       } catch (e: any) {
         vscode.window.showErrorMessage(`Bisect bad failed: ${e.message}`);
       }
@@ -728,6 +767,7 @@ export function activate(context: vscode.ExtensionContext): void {
         await gitService.bisectReset();
         vscode.window.showInformationMessage("Bisect session ended");
         gitLogProvider.refresh();
+        commitPanelProvider.refresh();
       } catch (e: any) {
         vscode.window.showErrorMessage(`Bisect reset failed: ${e.message}`);
       }
@@ -746,6 +786,8 @@ export function activate(context: vscode.ExtensionContext): void {
           },
         );
         vscode.window.showInformationMessage("Submodules updated");
+        gitLogProvider.refresh();
+        commitPanelProvider.refresh();
       } catch (e: any) {
         vscode.window.showErrorMessage(`Submodule update failed: ${e.message}`);
       }
@@ -774,6 +816,8 @@ export function activate(context: vscode.ExtensionContext): void {
       try {
         await gitService.worktreeAdd(wtPath, picked.label);
         vscode.window.showInformationMessage(`Added worktree at ${wtPath}`);
+        gitLogProvider.refresh();
+        commitPanelProvider.refresh();
       } catch (e: any) {
         vscode.window.showErrorMessage(`Add worktree failed: ${e.message}`);
       }
@@ -929,14 +973,19 @@ export function activate(context: vscode.ExtensionContext): void {
         const filePath = vscode.workspace.asRelativePath(editor.document.uri);
         const selection = editor.selection;
         const startLine = selection.start.line + 1;
-        const endLine = selection.end.line + 1;
+        const endLine =
+          selection.end.character === 0 && !selection.isSingleLine
+            ? selection.end.line
+            : selection.end.line + 1;
         await vscode.commands.executeCommand("intellijGit.gitLog.focus");
         setTimeout(() => {
           gitLogProvider.postToWebview({
             type: "file-history-mode",
             filePath: `${filePath} (L${startLine}-L${endLine})`,
+            historyFilePath: filePath,
+            blockRange: { startLine, endLine },
             commits: [],
-          } as any);
+          });
           // Trigger actual block history fetch
           gitLogProvider.handleBlockHistory(filePath, startLine, endLine);
         }, 300);

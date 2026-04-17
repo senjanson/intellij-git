@@ -101,8 +101,12 @@ describe("ShelfManager", () => {
 
     const entry = await manager.shelveFiles([filePath], "Untracked");
     expect(entry.patches[filePath].kind).toBe("untracked");
-    expect(entry.patches[filePath].encoding).toBe("utf-8");
-    expect(entry.patches[filePath].content).toBe("hello world");
+    const untrackedPatch = entry.patches[filePath];
+    if (untrackedPatch.kind !== "untracked") {
+      throw new Error("Expected untracked patch entry");
+    }
+    expect(untrackedPatch.encoding).toBe("utf-8");
+    expect(untrackedPatch.content).toBe("hello world");
     // 源文件被删除
     expect(fs.existsSync(absPath)).toBe(false);
   });
@@ -120,8 +124,12 @@ describe("ShelfManager", () => {
     });
 
     const entry = await manager.shelveFiles([filePath], "Binary");
-    expect(entry.patches[filePath].encoding).toBe("base64");
-    expect(entry.patches[filePath].content).toBe(buf.toString("base64"));
+    const binaryPatch = entry.patches[filePath];
+    if (binaryPatch.kind !== "untracked") {
+      throw new Error("Expected untracked patch entry");
+    }
+    expect(binaryPatch.encoding).toBe("base64");
+    expect(binaryPatch.content).toBe(buf.toString("base64"));
   });
 
   // ── unshelve ─────────────────────────────────────────────
@@ -163,6 +171,25 @@ describe("ShelfManager", () => {
     // 文件恢复
     expect(fs.existsSync(absPath)).toBe(true);
     expect(fs.readFileSync(absPath, "utf-8")).toBe("original content");
+  });
+
+  it("unshelve 预检查失败时不会覆盖已存在的 untracked 文件", async () => {
+    const filePath = "conflict.txt";
+    const absPath = path.join(workspaceRoot, filePath);
+    fs.writeFileSync(absPath, "original content", "utf-8");
+
+    gitService.getStatus.mockResolvedValue({
+      staged: [],
+      unstaged: [{ path: filePath, status: "untracked", staged: false } as FileChange],
+    });
+    const entry = await manager.shelveFiles([filePath], "Conflict");
+
+    fs.writeFileSync(absPath, "existing content", "utf-8");
+
+    await expect(manager.unshelve(entry.id, false)).rejects.toThrow(
+      "Failed to apply shelved changes",
+    );
+    expect(fs.readFileSync(absPath, "utf-8")).toBe("existing content");
   });
 
   it("unshelve 不存在的 id 抛出错误", async () => {

@@ -16,6 +16,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
   private _view?: vscode.WebviewView;
   private _currentFilter: LogFilter = {};
   private _savedFilters: Map<string, LogFilter> = new Map();
+  private _fileHistoryMode = false;
 
   constructor(
     private readonly _extensionUri: vscode.Uri,
@@ -59,6 +60,48 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  private async _resolveRemote(preferred?: string): Promise<string> {
+    const remotes = await this._gitService.getRemotes();
+    if (preferred && remotes.includes(preferred)) {
+      return preferred;
+    }
+    return remotes[0] || preferred || "origin";
+  }
+
+  private _parseUpstreamRef(
+    upstream?: string,
+  ): { remote: string; branch: string } | null {
+    if (!upstream) {
+      return null;
+    }
+    const slashIndex = upstream.indexOf("/");
+    if (slashIndex <= 0 || slashIndex === upstream.length - 1) {
+      return null;
+    }
+    return {
+      remote: upstream.slice(0, slashIndex),
+      branch: upstream.slice(slashIndex + 1),
+    };
+  }
+
+  private async _resolvePushTarget(
+    localBranch: string,
+    preferredRemote?: string,
+    upstream?: string,
+  ): Promise<{ remote: string; remoteBranch: string }> {
+    const upstreamRef = this._parseUpstreamRef(upstream);
+    const remote = await this._resolveRemote(
+      preferredRemote || upstreamRef?.remote,
+    );
+    return {
+      remote,
+      remoteBranch:
+        upstreamRef && upstreamRef.remote === remote
+          ? upstreamRef.branch
+          : localBranch,
+    };
+  }
+
   resolveWebviewView(
     webviewView: vscode.WebviewView,
     _context: vscode.WebviewViewResolveContext,
@@ -94,9 +137,13 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
 
   async refresh(): Promise<void> {
     await Promise.all([
-      this._loadLog(this._currentFilter),
+      // Skip log reload when showing file/block history — the log message would
+      // overwrite state.commits in the webview and corrupt the history view.
+      this._fileHistoryMode ? Promise.resolve() : this._loadLog(this._currentFilter),
       this._loadBranches(),
       this._postStashList(),
+      this._postSubmodules(),
+      this._postWorktrees(),
     ]);
     // Also send operation state
     const opState = this._gitService.getOperationState();
@@ -108,9 +155,15 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
   }
 
   public async showFileHistory(filePath: string): Promise<void> {
+    this._fileHistoryMode = true;
     const { commits } = await this._gitService.getFileLog(filePath);
     GraphBuilder.buildGraph(commits);
-    this._postMessage({ type: "file-history-mode", filePath, commits });
+    this._postMessage({
+      type: "file-history-mode",
+      filePath,
+      historyFilePath: filePath,
+      commits,
+    });
   }
 
   public async selectCommit(hash: string): Promise<void> {
@@ -132,6 +185,8 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       this._postMessage({
         type: "file-history-mode",
         filePath: `${filePath} (L${startLine}-L${endLine})`,
+        historyFilePath: filePath,
+        blockRange: { startLine, endLine },
         commits: result.commits,
       });
     } catch (e: any) {
@@ -146,13 +201,11 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
     switch (msg.type) {
       case "webview-ready":
       case "refresh":
-        await Promise.all([
-          this._loadLog(this._currentFilter),
-          this._loadBranches(),
-        ]);
+        await this.refresh();
         break;
 
       case "fetch-log":
+        this._fileHistoryMode = false;
         this._currentFilter = msg.filter;
         await this._loadLog(msg.filter);
         break;
@@ -207,18 +260,16 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
           rightRef = msg.hash;
           leftRef = commit?.parents[0] || "__empty__";
         }
+        const leftPath = msg.leftFilePath || msg.filePath;
+        const rightPath = msg.rightFilePath || msg.filePath;
         const leftUri = vscode.Uri.from({
           scheme: GitFileContentProvider.scheme,
-          path: msg.filePath.startsWith("/")
-            ? msg.filePath
-            : `/${msg.filePath}`,
+          path: leftPath.startsWith("/") ? leftPath : `/${leftPath}`,
           query: `ref=${encodeURIComponent(leftRef)}`,
         });
         const rightUri = vscode.Uri.from({
           scheme: GitFileContentProvider.scheme,
-          path: msg.filePath.startsWith("/")
-            ? msg.filePath
-            : `/${msg.filePath}`,
+          path: rightPath.startsWith("/") ? rightPath : `/${rightPath}`,
           query: `ref=${encodeURIComponent(rightRef)}`,
         });
         const title =
@@ -235,8 +286,10 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
 
       case "checkout-branch":
         try {
-          // If checking out a remote branch, check for local name conflict
-          const isRemote = msg.name.includes("/");
+          const { branches } = await this._gitService.getBranches();
+          const targetBranch = branches.find((branch) => branch.name === msg.name);
+          const isRemote = Boolean(targetBranch?.remote);
+          let switchedTo = msg.name;
           if (isRemote) {
             const shortName = msg.name.replace(/^[^/]+\//, "");
             const localBranches = await this._gitService.getLocalBranchNames();
@@ -250,19 +303,22 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
               if (!choice || choice === "Cancel") break;
               if (choice === "Checkout Local Branch") {
                 await this._gitService.checkoutBranch(shortName);
+                switchedTo = shortName;
               } else {
                 // Overwrite: delete local and checkout from remote
                 await this._gitService.deleteBranch(shortName, true);
-                await this._gitService.checkoutBranch(msg.name);
+                await this._gitService.checkoutRemoteBranch(msg.name, shortName);
+                switchedTo = shortName;
               }
             } else {
-              await this._gitService.checkoutBranch(msg.name);
+              await this._gitService.checkoutRemoteBranch(msg.name, shortName);
+              switchedTo = shortName;
             }
           } else {
             await this._gitService.checkoutBranch(msg.name);
           }
           vscode.window.showInformationMessage(
-            `Switched to branch '${msg.name}'`,
+            `Switched to '${switchedTo}'`,
           );
           await this.refresh();
         } catch (e: any) {
@@ -479,14 +535,20 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
 
       case "push-branch":
         try {
-          await this._gitService.pushBranch(
+          const { remote, remoteBranch } = await this._resolvePushTarget(
+            msg.name,
             msg.remote,
+            msg.upstream,
+          );
+          await this._gitService.pushBranch(
+            remote,
             msg.name,
             msg.force,
             msg.setUpstream,
+            remoteBranch,
           );
           vscode.window.showInformationMessage(
-            `Pushed '${msg.name}' to '${msg.remote}'`,
+            `Pushed '${msg.name}' to '${remote}/${remoteBranch}'`,
           );
           await this.refresh();
         } catch (e: any) {
@@ -502,9 +564,17 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
             );
             if (choice === "Fetch & Reset to Remote") {
               try {
-                await this._gitService.resetBranchToRemote(msg.remote, msg.name);
+                const { remote, remoteBranch } = await this._resolvePushTarget(
+                  msg.name,
+                  msg.remote,
+                  msg.upstream,
+                );
+                await this._gitService.resetBranchToRemote(
+                  remote,
+                  remoteBranch,
+                );
                 vscode.window.showInformationMessage(
-                  `Reset '${msg.name}' to '${msg.remote}/${msg.name}'`,
+                  `Reset '${msg.name}' to '${remote}/${remoteBranch}'`,
                 );
                 await this.refresh();
               } catch (resetErr: any) {
@@ -521,9 +591,13 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
 
       case "set-upstream":
         try {
-          await this._gitService.setUpstream(msg.branch, msg.upstream);
+          const [preferredRemote, ...rest] = msg.upstream.split("/");
+          const resolvedRemote = await this._resolveRemote(preferredRemote);
+          const upstreamBranch = rest.join("/") || msg.branch;
+          const resolvedUpstream = `${resolvedRemote}/${upstreamBranch}`;
+          await this._gitService.setUpstream(msg.branch, resolvedUpstream);
           vscode.window.showInformationMessage(
-            `Set upstream of '${msg.branch}' to '${msg.upstream}'`,
+            `Set upstream of '${msg.branch}' to '${resolvedUpstream}'`,
           );
           await this.refresh();
         } catch (e: any) {
@@ -678,17 +752,13 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       }
 
       case "open-file-readonly": {
-        const uri = vscode.Uri.parse(
-          `intellij-git:${msg.filePath}?ref=${msg.hash}`,
-        );
+        const uri = GitFileContentProvider.createUri(msg.filePath, msg.hash);
         await vscode.commands.executeCommand("vscode.open", uri);
         break;
       }
 
       case "diff-with-local": {
-        const leftUri = vscode.Uri.parse(
-          `intellij-git:${msg.filePath}?ref=${msg.hash}`,
-        );
+        const leftUri = GitFileContentProvider.createUri(msg.filePath, msg.hash);
         const absPath = path.join(this._gitService.workspaceRoot, msg.filePath);
         const rightUri = vscode.Uri.file(absPath);
         const title = `${msg.filePath} (${msg.hash.substring(0, 8)} ↔ Local)`;
@@ -1104,9 +1174,10 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
 
       case "push-tag": {
         try {
-          await this._gitService.pushTag(msg.name, msg.remote);
+          const remote = await this._resolveRemote(msg.remote);
+          await this._gitService.pushTag(msg.name, remote);
           vscode.window.showInformationMessage(
-            `Pushed tag '${msg.name}' to '${msg.remote}'`,
+            `Pushed tag '${msg.name}' to '${remote}'`,
           );
         } catch (e: any) {
           vscode.window.showErrorMessage(`Push tag failed: ${e.message}`);
@@ -1116,9 +1187,10 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
 
       case "push-all-tags": {
         try {
-          await this._gitService.pushAllTags(msg.remote);
+          const remote = await this._resolveRemote(msg.remote);
+          await this._gitService.pushAllTags(remote);
           vscode.window.showInformationMessage(
-            `Pushed all tags to '${msg.remote}'`,
+            `Pushed all tags to '${remote}'`,
           );
         } catch (e: any) {
           vscode.window.showErrorMessage(`Push tags failed: ${e.message}`);
@@ -1175,13 +1247,31 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
         try {
           const currentBranch = await this._gitService.getCurrentBranch();
           if (!currentBranch) { vscode.window.showErrorMessage("No current branch"); break; }
-          const remotes = await this._gitService.getRemotes();
-          const remote = remotes[0] ?? "origin";
+          const { branches } = await this._gitService.getBranches();
+          const currentBranchInfo = branches.find(
+            (branch) => branch.name === currentBranch && !branch.remote,
+          );
+          const { remote, remoteBranch } = await this._resolvePushTarget(
+            currentBranch,
+            currentBranchInfo?.upstream?.split("/")[0],
+            currentBranchInfo?.upstream,
+          );
+          const setUpstream = !currentBranchInfo?.upstream;
           await vscode.window.withProgress(
             { location: vscode.ProgressLocation.Notification, title: `Pushing '${currentBranch}'...` },
-            async () => { await this._gitService.pushBranch(remote, currentBranch, false, true); }
+            async () => {
+              await this._gitService.pushBranch(
+                remote,
+                currentBranch,
+                false,
+                setUpstream,
+                remoteBranch,
+              );
+            }
           );
-          vscode.window.showInformationMessage(`Pushed '${currentBranch}' to '${remote}'`);
+          vscode.window.showInformationMessage(
+            `Pushed '${currentBranch}' to '${remote}/${remoteBranch}'`,
+          );
           await this.refresh();
         } catch (e: any) {
           vscode.window.showErrorMessage(`Push failed: ${e.message}`);
@@ -1276,11 +1366,13 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
           });
           // Also open the first file's diff
           if (files.length > 0) {
-            const leftUri = vscode.Uri.parse(
-              `intellij-git:${files[0].path}?ref=${msg.hash1}`,
+            const leftUri = GitFileContentProvider.createUri(
+              files[0].oldPath || files[0].path,
+              msg.hash1,
             );
-            const rightUri = vscode.Uri.parse(
-              `intellij-git:${files[0].path}?ref=${msg.hash2}`,
+            const rightUri = GitFileContentProvider.createUri(
+              files[0].path,
+              msg.hash2,
             );
             await vscode.commands.executeCommand(
               "vscode.diff",
@@ -1371,9 +1463,10 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
 
       case "push-up-to-commit": {
         try {
-          await this._gitService.pushUpToCommit(msg.hash, msg.remote);
+          const remote = await this._resolveRemote(msg.remote);
+          await this._gitService.pushUpToCommit(msg.hash, remote);
           vscode.window.showInformationMessage(
-            `Pushed up to ${msg.hash.substring(0, 8)}`,
+            `Pushed up to ${msg.hash.substring(0, 8)} on '${remote}'`,
           );
           await this.refresh();
         } catch (e: any) {
@@ -1522,7 +1615,12 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
           GraphBuilder.buildGraph(commits);
           this._postMessage({
             type: "file-history-mode",
-            filePath: `${msg.filePath}:${msg.startLine}-${msg.endLine}`,
+            filePath: `${msg.filePath} (L${msg.startLine}-L${msg.endLine})`,
+            historyFilePath: msg.filePath,
+            blockRange: {
+              startLine: msg.startLine,
+              endLine: msg.endLine,
+            },
             commits,
           });
         } catch (e: any) {
@@ -1618,14 +1716,25 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
 
       case "fetch-push-preview": {
         try {
-          const commits = await this._gitService.getAheadCommits(
-            msg.remote,
+          const { remote, remoteBranch } = await this._resolvePushTarget(
             msg.branch,
+            msg.remote,
+            msg.upstream,
+          );
+          const commits = await this._gitService.getAheadCommits(
+            remote,
+            msg.branch,
+            remoteBranch,
           );
           this._postMessage({
             type: "push-preview-loaded",
-            remote: msg.remote,
+            remote,
             branch: msg.branch,
+            upstream:
+              msg.upstream ||
+              (remoteBranch !== msg.branch
+                ? `${remote}/${remoteBranch}`
+                : undefined),
             commits,
           });
         } catch (e: any) {
@@ -1636,14 +1745,20 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
 
       case "execute-push": {
         try {
-          await this._gitService.pushBranch(
+          const { remote, remoteBranch } = await this._resolvePushTarget(
+            msg.branch,
             msg.remote,
+            msg.upstream,
+          );
+          await this._gitService.pushBranch(
+            remote,
             msg.branch,
             msg.force,
             msg.setUpstream,
+            remoteBranch,
           );
           vscode.window.showInformationMessage(
-            `Pushed '${msg.branch}' to '${msg.remote}'`,
+            `Pushed '${msg.branch}' to '${remote}/${remoteBranch}'`,
           );
           await this.refresh();
         } catch (e: any) {
@@ -1822,6 +1937,18 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
         break;
       }
 
+      case "set-gpg-signing-key": {
+        try {
+          await this._gitService.setGpgSigningKey(msg.key.trim());
+          vscode.window.showInformationMessage("GPG signing key updated");
+        } catch (e: any) {
+          vscode.window.showErrorMessage(
+            `Set GPG signing key failed: ${e.message}`,
+          );
+        }
+        break;
+      }
+
       // ── Clone ──
 
       case "clone-repo": {
@@ -1927,12 +2054,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       // ── Submodules ──
 
       case "fetch-submodules": {
-        try {
-          const submodules = await this._gitService.submoduleList();
-          this._postMessage({ type: "submodules-loaded", submodules });
-        } catch {
-          this._postMessage({ type: "submodules-loaded", submodules: [] });
-        }
+        await this._postSubmodules(true);
         break;
       }
 
@@ -1961,6 +2083,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
             },
           );
           vscode.window.showInformationMessage("Submodules updated");
+          await this.refresh();
         } catch (e: any) {
           vscode.window.showErrorMessage(
             `Submodule update failed: ${e.message}`,
@@ -1973,6 +2096,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
         try {
           await this._gitService.submoduleSync();
           vscode.window.showInformationMessage("Submodules synced");
+          await this.refresh();
         } catch (e: any) {
           vscode.window.showErrorMessage(`Submodule sync failed: ${e.message}`);
         }
@@ -1982,12 +2106,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       // ── Worktrees ──
 
       case "fetch-worktrees": {
-        try {
-          const worktrees = await this._gitService.worktreeList();
-          this._postMessage({ type: "worktrees-loaded", worktrees });
-        } catch {
-          this._postMessage({ type: "worktrees-loaded", worktrees: [] });
-        }
+        await this._postWorktrees(true);
         break;
       }
 
@@ -2193,6 +2312,32 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       this._postMessage({ type: "stash-list-loaded", entries });
     } catch {
       this._postMessage({ type: "stash-list-loaded", entries: [] });
+    }
+  }
+
+  private async _postSubmodules(showDialog = false): Promise<void> {
+    try {
+      const submodules = await this._gitService.submoduleList();
+      this._postMessage({ type: "submodules-loaded", submodules, showDialog });
+    } catch {
+      this._postMessage({
+        type: "submodules-loaded",
+        submodules: [],
+        showDialog,
+      });
+    }
+  }
+
+  private async _postWorktrees(showDialog = false): Promise<void> {
+    try {
+      const worktrees = await this._gitService.worktreeList();
+      this._postMessage({ type: "worktrees-loaded", worktrees, showDialog });
+    } catch {
+      this._postMessage({
+        type: "worktrees-loaded",
+        worktrees: [],
+        showDialog,
+      });
     }
   }
 

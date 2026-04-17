@@ -5,3 +5,5 @@ dist/
 doc/
 .vscode/
 intellij/
+.tmp-test-repos/
+.tmp-block-history-Kcq2yz/

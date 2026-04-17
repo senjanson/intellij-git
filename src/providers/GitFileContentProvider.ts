@@ -7,6 +7,14 @@ import { GitService } from '../git/GitService';
 export class GitFileContentProvider implements vscode.TextDocumentContentProvider {
   static readonly scheme = 'intellij-git';
 
+  static createUri(filePath: string, ref: string): vscode.Uri {
+    return vscode.Uri.from({
+      scheme: GitFileContentProvider.scheme,
+      path: filePath.startsWith("/") ? filePath : `/${filePath}`,
+      query: `ref=${encodeURIComponent(ref)}`,
+    });
+  }
+
   constructor(private readonly _gitService: GitService) {}
 
   async provideTextDocumentContent(uri: vscode.Uri): Promise<string> {

@@ -60,6 +60,18 @@ export interface TagInfo {
   hash: string;
 }
 
+export interface WorktreeInfo {
+  path: string;
+  head: string;
+  branch: string;
+  isMain?: boolean;
+  detached?: boolean;
+  locked?: boolean;
+  lockedReason?: string;
+  prunable?: boolean;
+  prunableReason?: string;
+}
+
 export interface BranchTreeNode {
   name: string;
   fullPath: string;
@@ -167,7 +179,13 @@ export type ExtensionToWebviewMessage =
   | { type: "authors-loaded"; authors: string[] }
   | { type: "branches-containing-loaded"; hash: string; branches: string[] }
   | { type: "shelves-loaded"; shelves: ShelfEntry[] }
-  | { type: "file-history-mode"; filePath: string; commits: CommitInfo[] }
+  | {
+      type: "file-history-mode";
+      filePath: string;
+      commits: CommitInfo[];
+      historyFilePath?: string;
+      blockRange?: { startLine: number; endLine: number };
+    }
   | { type: "select-commit"; hash: string }
   | { type: "commit-message-template"; template: string }
   | { type: "stash-list-loaded"; entries: GitStashEntry[] }
@@ -216,6 +234,7 @@ export type ExtensionToWebviewMessage =
       type: "push-preview-loaded";
       remote: string;
       branch: string;
+      upstream?: string;
       commits: CommitInfo[];
     }
   // ── Commit Diff (detail panel) ──
@@ -230,11 +249,13 @@ export type ExtensionToWebviewMessage =
   | {
       type: "submodules-loaded";
       submodules: { path: string; hash: string; name: string }[];
+      showDialog?: boolean;
     }
   // ── Worktrees ──
   | {
       type: "worktrees-loaded";
-      worktrees: { path: string; head: string; branch: string }[];
+      worktrees: WorktreeInfo[];
+      showDialog?: boolean;
     }
   // ── Bisect ──
   | { type: "bisect-output"; output: string }
@@ -298,6 +319,8 @@ export type WebviewToExtensionMessage =
       type: "open-diff";
       hash?: string;
       filePath: string;
+      leftFilePath?: string;
+      rightFilePath?: string;
       leftRef?: string;
       rightRef?: string;
       title?: string;
@@ -322,6 +345,7 @@ export type WebviewToExtensionMessage =
       remote: string;
       force: boolean;
       setUpstream: boolean;
+      upstream?: string;
     }
   | { type: "set-upstream"; branch: string; upstream: string }
   | { type: "update-branch"; name: string; strategy?: "merge" | "rebase" }
@@ -389,7 +413,12 @@ export type WebviewToExtensionMessage =
   | { type: "fetch-conflict-files" }
   | { type: "cleanup-merged-branches" }
   | { type: "push-up-to-commit"; hash: string; remote: string }
-  | { type: "create-patch"; filePaths?: string[]; staged?: boolean }
+  | {
+      type: "create-patch";
+      filePaths?: string[];
+      staged?: boolean;
+      output?: "file" | "clipboard";
+    }
   | { type: "create-patch-from-commit"; hash: string }
   | { type: "open-in-browser"; filePath?: string; hash?: string }
   | { type: "copy-web-link"; filePath?: string; hash?: string }
@@ -407,8 +436,8 @@ export type WebviewToExtensionMessage =
   | { type: "stage-hunk"; path: string; patch: string }
   | { type: "unstage-hunk"; path: string; patch: string }
   // ── Line-level staging ──
-  | { type: "stage-lines"; filePath: string; lineNumbers: number[] }
-  | { type: "unstage-lines"; filePath: string; lineNumbers: number[] }
+  | { type: "stage-lines"; filePath: string; lineRefs: string[] }
+  | { type: "unstage-lines"; filePath: string; lineRefs: string[] }
   // ── Changelist ──
   | { type: "fetch-changelists" }
   | { type: "create-changelist"; name: string }
@@ -427,13 +456,19 @@ export type WebviewToExtensionMessage =
       autosquash?: boolean;
     }
   // ── Push Dialog ──
-  | { type: "fetch-push-preview"; remote: string; branch: string }
+  | {
+      type: "fetch-push-preview";
+      remote: string;
+      branch: string;
+      upstream?: string;
+    }
   | {
       type: "execute-push";
       remote: string;
       branch: string;
       force: boolean;
       setUpstream: boolean;
+      upstream?: string;
     }
   // ── Compare branches ──
   | { type: "compare-branches"; from: string; to: string }
@@ -471,6 +506,7 @@ export type WebviewToExtensionMessage =
     }
   | { type: "fetch-gpg-config" }
   | { type: "set-gpg-sign-commits"; enabled: boolean }
+  | { type: "set-gpg-signing-key"; key: string }
   // ── Clone ──
   | {
       type: "clone-repo";
