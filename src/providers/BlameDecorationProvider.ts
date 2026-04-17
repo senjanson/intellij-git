@@ -1,5 +1,5 @@
 import * as vscode from "vscode";
-import { GitService } from "../git/GitService";
+import { GitServiceManager } from "../git/GitServiceManager";
 import { BlameInfo } from "../types";
 
 const BLAME_DECORATION_TYPE = vscode.window.createTextEditorDecorationType({
@@ -24,7 +24,7 @@ export class BlameDecorationProvider {
   private _disposables: vscode.Disposable[] = [];
   private _cachedBlames = new Map<string, BlameInfo[]>();
 
-  constructor(private readonly _gitService: GitService) {}
+  constructor(private readonly _gitServiceManager: GitServiceManager) {}
 
   get enabled(): boolean {
     return this._enabled;
@@ -96,7 +96,10 @@ export class BlameDecorationProvider {
     try {
       let blames = this._cachedBlames.get(fsPath);
       if (!blames) {
-        blames = await this._gitService.getBlame(fsPath);
+        const gitService = this._gitServiceManager.getGitService(
+          editor.document.uri,
+        );
+        blames = await gitService.getBlame(fsPath);
         this._cachedBlames.set(fsPath, blames);
       }
 
@@ -148,7 +151,8 @@ export class BlameDecorationProvider {
       }
 
       editor.setDecorations(BLAME_DECORATION_TYPE, decorations);
-    } catch {
+    } catch (error) {
+      console.warn("[IntelliJ Git] Failed to load blame annotations:", error);
       // File might not be tracked
       editor.setDecorations(BLAME_DECORATION_TYPE, []);
     }

@@ -60,6 +60,83 @@ export class ShelfManager {
     }
   }
 
+  private _entryPath(id: string): string {
+    return path.join(this._shelfDir, `${id}.json`);
+  }
+
+  private _writePatchToTempFile(content: string, prefix: string): string {
+    const tmpPath = path.join(
+      this._shelfDir,
+      `${prefix}_${crypto.randomBytes(6).toString("hex")}.patch`,
+    );
+    fs.writeFileSync(tmpPath, content, "utf-8");
+    return tmpPath;
+  }
+
+  private _restorePatchEntry(filePath: string, patch: ShelfPatchEntry): void {
+    const absPath = path.join(this._gitService.workspaceRoot, filePath);
+    fs.mkdirSync(path.dirname(absPath), { recursive: true });
+    const buf =
+      patch.encoding === "base64"
+        ? Buffer.from(patch.content, "base64")
+        : Buffer.from(patch.content, "utf-8");
+    fs.writeFileSync(absPath, buf);
+  }
+
+  private _removeRestoredUntrackedFile(filePath: string): void {
+    const absPath = path.join(this._gitService.workspaceRoot, filePath);
+    if (fs.existsSync(absPath)) {
+      fs.rmSync(absPath, { force: true, recursive: true });
+    }
+  }
+
+  private async _applyPatchEntry(
+    patch: ShelfPatchEntry,
+    reverse = false,
+  ): Promise<void> {
+    const tmpPath = this._writePatchToTempFile(
+      patch.content,
+      reverse ? "tmp_reverse" : "tmp_apply",
+    );
+    try {
+      const args = reverse ? ["apply", "-R", tmpPath] : ["apply", tmpPath];
+      await this._gitService.git(args);
+    } finally {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  private async _rollbackAppliedShelfEntries(
+    entry: ShelfEntry,
+    appliedPaths: string[],
+  ): Promise<void> {
+    const rollbackFailures: string[] = [];
+    for (const filePath of [...appliedPaths].reverse()) {
+      const patch = entry.patches[filePath];
+      if (!patch) {
+        continue;
+      }
+      try {
+        if (patch.kind === "untracked") {
+          this._removeRestoredUntrackedFile(filePath);
+        } else {
+          await this._applyPatchEntry(patch, true);
+        }
+      } catch {
+        rollbackFailures.push(filePath);
+      }
+    }
+    if (rollbackFailures.length > 0) {
+      throw new Error(
+        `Failed to rollback partially applied shelf changes for: ${rollbackFailures.join(", ")}`,
+      );
+    }
+  }
+
   async shelveFiles(filePaths: string[], name: string): Promise<ShelfEntry> {
     const id = `shelf_${Date.now()}`;
     const patches: Record<string, ShelfPatchEntry> = {};
@@ -68,6 +145,7 @@ export class ShelfManager {
       [...status.staged, ...status.unstaged].map((file) => [file.path, file]),
     );
 
+    const captureFailures: string[] = [];
     for (const filePath of filePaths) {
       try {
         const fileStatus = statusByPath.get(filePath);
@@ -94,11 +172,22 @@ export class ShelfManager {
           }
         }
       } catch {
-        // skip files that fail
+        captureFailures.push(filePath);
       }
     }
 
-    const files: FileChange[] = filePaths.map((p) => ({
+    if (captureFailures.length > 0) {
+      throw new Error(
+        `Failed to capture shelved changes for: ${captureFailures.join(", ")}`,
+      );
+    }
+
+    const capturedPaths = Object.keys(patches);
+    if (capturedPaths.length === 0) {
+      throw new Error("No changes could be shelved");
+    }
+
+    const files: FileChange[] = capturedPaths.map((p) => ({
       path: p,
       status: "modified" as const,
       staged: false,
@@ -113,11 +202,13 @@ export class ShelfManager {
     };
 
     // Save to disk atomically — only proceed to revert if the write succeeds
-    const entryPath = path.join(this._shelfDir, `${id}.json`);
+    const entryPath = this._entryPath(id);
     atomicWriteJson(entryPath, entry);
 
     // Revert the shelved files in the working tree
-    for (const filePath of filePaths) {
+    const revertedPaths: string[] = [];
+    const revertFailures: string[] = [];
+    for (const filePath of capturedPaths) {
       try {
         const patchEntry = patches[filePath];
         if (!patchEntry) {
@@ -131,9 +222,25 @@ export class ShelfManager {
         } else {
           await this._gitService.resetFileToHead(filePath);
         }
+        revertedPaths.push(filePath);
       } catch {
-        // best-effort cleanup only
+        revertFailures.push(filePath);
       }
+    }
+
+    if (revertFailures.length > 0) {
+      try {
+        await this._rollbackAppliedShelfEntries(entry, revertedPaths);
+      } finally {
+        try {
+          fs.unlinkSync(entryPath);
+        } catch {
+          /* ignore */
+        }
+      }
+      throw new Error(
+        `Failed to shelve changes for: ${revertFailures.join(", ")}`,
+      );
     }
 
     return entry;
@@ -178,34 +285,23 @@ export class ShelfManager {
 
     // Apply patches
     const failures: string[] = [];
+    const appliedPaths: string[] = [];
     for (const [filePath, patch] of Object.entries(entry.patches)) {
       try {
         if (patch.kind === "untracked") {
-          const absPath = path.join(this._gitService.workspaceRoot, filePath);
-          fs.mkdirSync(path.dirname(absPath), { recursive: true });
-          const buf =
-            patch.encoding === "base64"
-              ? Buffer.from(patch.content, "base64")
-              : Buffer.from(patch.content, "utf-8");
-          fs.writeFileSync(absPath, buf);
+          this._restorePatchEntry(filePath, patch);
         } else {
-          const tmpPath = path.join(
-            this._shelfDir,
-            `tmp_${crypto.randomBytes(6).toString("hex")}.patch`,
-          );
-          fs.writeFileSync(tmpPath, patch.content, "utf-8");
-          try {
-            await this._gitService.git(["apply", tmpPath]);
-          } finally {
-            fs.unlinkSync(tmpPath);
-          }
+          await this._applyPatchEntry(patch);
         }
-      } catch (e) {
+        appliedPaths.push(filePath);
+      } catch {
         failures.push(filePath);
+        break;
       }
     }
 
     if (failures.length > 0) {
+      await this._rollbackAppliedShelfEntries(entry, appliedPaths);
       throw new Error(
         `Failed to apply shelved changes for: ${failures.join(", ")}`,
       );

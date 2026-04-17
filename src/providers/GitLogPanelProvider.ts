@@ -17,15 +17,128 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
   private _currentFilter: LogFilter = {};
   private _savedFilters: Map<string, LogFilter> = new Map();
   private _fileHistoryMode = false;
+  private _activeWorkspaceRoot?: string;
+  private _webviewReady = false;
+  private _deferredMessages: ExtensionToWebviewMessage[] = [];
+  private _gitOpChain: Promise<void> = Promise.resolve();
+  private readonly _serializedMessageTypes = new Set<
+    WebviewToExtensionMessage["type"]
+  >([
+    "checkout-branch",
+    "checkout-and-rebase",
+    "create-branch",
+    "delete-branch",
+    "cherry-pick",
+    "cherry-pick-multiple",
+    "revert-commit",
+    "extract-changes-from-commit",
+    "reset-to-commit",
+    "create-tag",
+    "rename-branch",
+    "merge-branch",
+    "rebase-onto",
+    "push-branch",
+    "set-upstream",
+    "ignore-file",
+    "stash-push",
+    "stash-pop",
+    "stash-apply",
+    "stash-drop",
+    "stash-clear",
+    "uncommit",
+    "reword-commit",
+    "drop-commit",
+    "fixup-commit",
+    "squash-commit",
+    "cherry-pick-continue",
+    "cherry-pick-abort",
+    "rebase-continue",
+    "rebase-abort",
+    "rebase-skip",
+    "complete-merge",
+    "merge-abort",
+    "revert-abort",
+    "delete-tag",
+    "push-tag",
+    "push-all-tags",
+    "create-annotated-tag",
+    "quick-fetch",
+    "quick-pull",
+    "quick-push",
+    "add-remote",
+    "remove-remote",
+    "rename-remote",
+    "set-remote-url",
+    "accept-theirs",
+    "accept-yours",
+    "cleanup-merged-branches",
+    "push-up-to-commit",
+    "create-patch-from-commit",
+    "execute-interactive-rebase",
+    "execute-push",
+    "merge-branch-with-strategy",
+    "pull-with-options",
+    "reset-to-commit-with-mode",
+    "set-gpg-sign-commits",
+    "set-gpg-signing-key",
+    "clone-repo",
+    "bisect-start",
+    "bisect-bad",
+    "bisect-good",
+    "bisect-reset",
+    "submodule-add",
+    "submodule-update",
+    "submodule-sync",
+    "worktree-add",
+    "worktree-remove",
+    "apply-patch-file",
+    "commit-amend-specific",
+    "delete-remote-branch",
+  ]);
 
   constructor(
     private readonly _extensionUri: vscode.Uri,
     private readonly _gitService: GitService,
   ) {
+    this._syncWorkspaceRootState();
+  }
+
+  private _syncWorkspaceRootState(): void {
+    const workspaceRoot = this._gitService.workspaceRoot;
+    if (workspaceRoot === this._activeWorkspaceRoot) {
+      return;
+    }
+    this._activeWorkspaceRoot = workspaceRoot;
+    this._currentFilter = {};
+    this._fileHistoryMode = false;
+    this._savedFilters = new Map();
     this._loadSavedFilters();
   }
 
+  private _enqueueGitOp(task: () => Promise<void>): Promise<void> {
+    const next = this._gitOpChain.then(task, task);
+    this._gitOpChain = next.catch(() => {});
+    return next;
+  }
+
+  private _shouldSerializeMessage(
+    type: WebviewToExtensionMessage["type"],
+  ): boolean {
+    return this._serializedMessageTypes.has(type);
+  }
+
+  private _flushDeferredMessages(): void {
+    if (!this._view || !this._webviewReady || this._deferredMessages.length === 0) {
+      return;
+    }
+    const messages = this._deferredMessages.splice(0);
+    for (const message of messages) {
+      void this._view.webview.postMessage(message);
+    }
+  }
+
   private _getSavedFiltersPath(): string {
+    this._syncWorkspaceRootState();
     return path.join(
       this._gitService.workspaceRoot,
       ".git",
@@ -108,6 +221,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
     _token: vscode.CancellationToken,
   ): void {
     this._view = webviewView;
+    this._webviewReady = false;
 
     webviewView.webview.options = {
       enableScripts: true,
@@ -136,6 +250,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
   }
 
   async refresh(): Promise<void> {
+    this._syncWorkspaceRootState();
     await Promise.all([
       // Skip log reload when showing file/block history — the log message would
       // overwrite state.commits in the webview and corrupt the history view.
@@ -151,10 +266,12 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
   }
 
   public postToWebview(msg: ExtensionToWebviewMessage): void {
+    this._syncWorkspaceRootState();
     this._postMessage(msg);
   }
 
   public async showFileHistory(filePath: string): Promise<void> {
+    this._syncWorkspaceRootState();
     this._fileHistoryMode = true;
     const { commits } = await this._gitService.getFileLog(filePath);
     GraphBuilder.buildGraph(commits);
@@ -167,6 +284,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
   }
 
   public async selectCommit(hash: string): Promise<void> {
+    this._syncWorkspaceRootState();
     this._postMessage({ type: "select-commit", hash });
   }
 
@@ -175,6 +293,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
     startLine: number,
     endLine: number,
   ): Promise<void> {
+    this._syncWorkspaceRootState();
     try {
       const result = await this._gitService.getBlockHistory(
         filePath,
@@ -198,9 +317,26 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
   }
 
   private async _handleMessage(msg: WebviewToExtensionMessage): Promise<void> {
+    this._syncWorkspaceRootState();
+    if (this._shouldSerializeMessage(msg.type)) {
+      await this._enqueueGitOp(() => this._handleMessageInner(msg));
+      return;
+    }
+    await this._handleMessageInner(msg);
+  }
+
+  private async _handleMessageInner(
+    msg: WebviewToExtensionMessage,
+  ): Promise<void> {
     switch (msg.type) {
       case "webview-ready":
+        this._webviewReady = true;
+        await this.refresh();
+        this._flushDeferredMessages();
+        break;
+
       case "refresh":
+        this._fileHistoryMode = false;
         await this.refresh();
         break;
 
@@ -249,6 +385,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       }
 
       case "open-diff": {
+        const workspaceRoot = this._gitService.workspaceRoot;
         let leftRef = msg.leftRef;
         let rightRef = msg.rightRef;
         if (!leftRef || !rightRef) {
@@ -262,16 +399,16 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
         }
         const leftPath = msg.leftFilePath || msg.filePath;
         const rightPath = msg.rightFilePath || msg.filePath;
-        const leftUri = vscode.Uri.from({
-          scheme: GitFileContentProvider.scheme,
-          path: leftPath.startsWith("/") ? leftPath : `/${leftPath}`,
-          query: `ref=${encodeURIComponent(leftRef)}`,
-        });
-        const rightUri = vscode.Uri.from({
-          scheme: GitFileContentProvider.scheme,
-          path: rightPath.startsWith("/") ? rightPath : `/${rightPath}`,
-          query: `ref=${encodeURIComponent(rightRef)}`,
-        });
+        const leftUri = GitFileContentProvider.createUri(
+          leftPath,
+          leftRef,
+          workspaceRoot,
+        );
+        const rightUri = GitFileContentProvider.createUri(
+          rightPath,
+          rightRef,
+          workspaceRoot,
+        );
         const title =
           msg.title ||
           `${msg.filePath} (${leftRef === "__empty__" ? "Initial" : leftRef.substring(0, 8)} ↔ ${rightRef.substring(0, 8)})`;
@@ -752,13 +889,21 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       }
 
       case "open-file-readonly": {
-        const uri = GitFileContentProvider.createUri(msg.filePath, msg.hash);
+        const uri = GitFileContentProvider.createUri(
+          msg.filePath,
+          msg.hash,
+          this._gitService.workspaceRoot,
+        );
         await vscode.commands.executeCommand("vscode.open", uri);
         break;
       }
 
       case "diff-with-local": {
-        const leftUri = GitFileContentProvider.createUri(msg.filePath, msg.hash);
+        const leftUri = GitFileContentProvider.createUri(
+          msg.filePath,
+          msg.hash,
+          this._gitService.workspaceRoot,
+        );
         const absPath = path.join(this._gitService.workspaceRoot, msg.filePath);
         const rightUri = vscode.Uri.file(absPath);
         const title = `${msg.filePath} (${msg.hash.substring(0, 8)} ↔ Local)`;
@@ -1369,10 +1514,12 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
             const leftUri = GitFileContentProvider.createUri(
               files[0].oldPath || files[0].path,
               msg.hash1,
+              this._gitService.workspaceRoot,
             );
             const rightUri = GitFileContentProvider.createUri(
               files[0].path,
               msg.hash2,
+              this._gitService.workspaceRoot,
             );
             await vscode.commands.executeCommand(
               "vscode.diff",
@@ -1462,8 +1609,16 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       // ── Push up to commit ──
 
       case "push-up-to-commit": {
+        const remote = await this._resolveRemote(msg.remote);
+        const confirm = await vscode.window.showWarningMessage(
+          `Force push '${remote}' so the current branch points to ${msg.hash.substring(0, 8)}? This rewrites remote history, but will use --force-with-lease for safety.`,
+          { modal: true },
+          "Force Push",
+        );
+        if (confirm !== "Force Push") {
+          break;
+        }
         try {
-          const remote = await this._resolveRemote(msg.remote);
           await this._gitService.pushUpToCommit(msg.hash, remote);
           vscode.window.showInformationMessage(
             `Pushed up to ${msg.hash.substring(0, 8)} on '${remote}'`,
@@ -1763,22 +1918,6 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
           await this.refresh();
         } catch (e: any) {
           vscode.window.showErrorMessage(`Push failed: ${e.message}`);
-        }
-        break;
-      }
-
-      // ── Commit diff detail ──
-
-      case "fetch-commit-diff": {
-        try {
-          const files = await this._gitService.getCommitFiles(msg.hash);
-          this._postMessage({
-            type: "commit-diff-loaded",
-            hash: msg.hash,
-            files,
-          });
-        } catch (e: any) {
-          vscode.window.showErrorMessage(`Commit diff failed: ${e.message}`);
         }
         break;
       }
@@ -2296,14 +2435,30 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
   private async _loadBranches(): Promise<void> {
     try {
       const { branches, tags, current } = await this._gitService.getBranches();
-      this._postMessage({ type: "branches-loaded", branches, tags, current });
+      this._postMessage({
+        type: "branches-loaded",
+        branches,
+        tags,
+        current,
+        workspaceRoot: this._gitService.workspaceRoot,
+      });
     } catch (e: any) {
       this._postMessage({ type: "error", message: e.message });
     }
   }
 
   private _postMessage(msg: ExtensionToWebviewMessage): void {
-    this._view?.webview.postMessage(msg);
+    if (this._view && this._webviewReady) {
+      void this._view.webview.postMessage(msg);
+      return;
+    }
+    if (
+      msg.type === "select-commit" ||
+      msg.type === "file-history-mode" ||
+      msg.type === "error"
+    ) {
+      this._deferredMessages.push(msg);
+    }
   }
 
   private async _postStashList(): Promise<void> {

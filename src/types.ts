@@ -164,6 +164,7 @@ export type ExtensionToWebviewMessage =
       branches: BranchInfo[];
       tags: TagInfo[];
       current: string;
+      workspaceRoot?: string;
     }
   | { type: "commit-detail-loaded"; commit: CommitInfo; files: FileChange[] }
   | {
@@ -237,8 +238,6 @@ export type ExtensionToWebviewMessage =
       upstream?: string;
       commits: CommitInfo[];
     }
-  // ── Commit Diff (detail panel) ──
-  | { type: "commit-diff-loaded"; hash: string; files: FileChange[] }
   // ── GPG Config ──
   | {
       type: "gpg-config-loaded";
@@ -329,7 +328,6 @@ export type WebviewToExtensionMessage =
   | { type: "cherry-pick"; hash: string }
   | { type: "cherry-pick-multiple"; hashes: string[] }
   | { type: "revert-commit"; hash: string }
-  | { type: "extract-changes-from-commit"; hash: string; filePaths: string[] }
   | { type: "reset-to-commit"; hash: string; mode: "soft" | "mixed" | "hard" }
   | { type: "create-tag"; name: string; hash: string }
   | { type: "refresh" }
@@ -472,8 +470,6 @@ export type WebviewToExtensionMessage =
     }
   // ── Compare branches ──
   | { type: "compare-branches"; from: string; to: string }
-  // ── Commit Diff (detail panel) ──
-  | { type: "fetch-commit-diff"; hash: string }
   // ── Merge with strategy ──
   | {
       type: "merge-branch-with-strategy";

@@ -2,29 +2,44 @@ import * as vscode from "vscode";
 import * as fs from "fs";
 import * as path from "path";
 import { GitService } from "./git/GitService";
+import {
+  GitServiceManager,
+  createGitServiceProxy,
+} from "./git/GitServiceManager";
 import { GitLogPanelProvider } from "./providers/GitLogPanelProvider";
 import { CommitPanelProvider } from "./providers/CommitPanelProvider";
 import { BlameDecorationProvider } from "./providers/BlameDecorationProvider";
 import { GitFileContentProvider } from "./providers/GitFileContentProvider";
 import { ShelfManager } from "./git/ShelfManager";
 
+let gitServiceManager: GitServiceManager;
 let gitService: GitService;
 let blameProvider: BlameDecorationProvider;
-let shelfManager: ShelfManager;
 
 export function activate(context: vscode.ExtensionContext): void {
-  const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-  if (!workspaceRoot) {
+  if (!vscode.workspace.workspaceFolders?.length) {
     return;
   }
 
-  gitService = new GitService(workspaceRoot);
-  blameProvider = new BlameDecorationProvider(gitService);
-  shelfManager = new ShelfManager(gitService, workspaceRoot);
+  gitServiceManager = new GitServiceManager();
+  gitServiceManager.setPreferredWorkspaceRootForUri(
+    vscode.window.activeTextEditor?.document.uri,
+  );
+  gitService = createGitServiceProxy(gitServiceManager);
+  blameProvider = new BlameDecorationProvider(gitServiceManager);
   void vscode.commands.executeCommand("setContext", "intellijGitFocus", false);
 
+  const getShelfManager = (): ShelfManager =>
+    new ShelfManager(gitService, gitService.workspaceRoot);
+
+  const getRelativePathForUri = (uri: vscode.Uri): string => {
+    gitServiceManager.setPreferredWorkspaceRootForUri(uri);
+    const workspaceRoot = gitService.workspaceRoot;
+    return path.relative(workspaceRoot, uri.fsPath).replace(/\\/g, "/");
+  };
+
   // Register content provider for viewing files at revisions
-  const contentProvider = new GitFileContentProvider(gitService);
+  const contentProvider = new GitFileContentProvider(gitServiceManager);
   context.subscriptions.push(
     vscode.workspace.registerTextDocumentContentProvider(
       GitFileContentProvider.scheme,
@@ -58,10 +73,6 @@ export function activate(context: vscode.ExtensionContext): void {
     ),
   );
 
-  // Watch .git directory via Node.js fs.watch (recursive) — more reliable than VS Code's
-  // createFileSystemWatcher for .git internals on macOS/Windows.
-  // Mirrors IntelliJ GitRepositoryUpdater: reacts to HEAD, refs/heads, refs/remotes, packed-refs.
-  const gitDir = path.join(workspaceRoot, ".git");
   let refsRefreshTimeout: ReturnType<typeof setTimeout> | undefined;
   const debouncedFullRefresh = () => {
     if (refsRefreshTimeout) {
@@ -73,48 +84,71 @@ export function activate(context: vscode.ExtensionContext): void {
     }, 300);
   };
 
-  if (fs.existsSync(gitDir)) {
-    const gitFileFilter = (filename: string | null) => {
-      if (!filename) {
-        return;
+  const gitWatchDisposables: Array<{ dispose(): void }> = [];
+  const gitFileFilter = (filename: string | null) => {
+    if (!filename) {
+      return;
+    }
+    const normalized = filename.replace(/\\/g, "/");
+    if (
+      normalized === "HEAD" ||
+      normalized === "packed-refs" ||
+      normalized === "COMMIT_EDITMSG" ||
+      normalized === "MERGE_HEAD" ||
+      normalized === "REBASE_HEAD" ||
+      normalized === "CHERRY_PICK_HEAD" ||
+      normalized === "REVERT_HEAD" ||
+      normalized.startsWith("refs/") ||
+      normalized.startsWith("rebase-merge/") ||
+      normalized.startsWith("rebase-apply/")
+    ) {
+      debouncedFullRefresh();
+    }
+  };
+  const installGitDirWatchers = () => {
+    while (gitWatchDisposables.length > 0) {
+      gitWatchDisposables.pop()?.dispose();
+    }
+    for (const workspaceRoot of gitServiceManager.getAllWorkspaceRoots()) {
+      const gitDir = path.join(workspaceRoot, ".git");
+      if (!fs.existsSync(gitDir)) {
+        continue;
       }
-      const normalized = filename.replace(/\\/g, "/");
-      if (
-        normalized === "HEAD" ||
-        normalized === "packed-refs" ||
-        normalized === "COMMIT_EDITMSG" ||
-        normalized === "MERGE_HEAD" ||
-        normalized === "REBASE_HEAD" ||
-        normalized === "CHERRY_PICK_HEAD" ||
-        normalized === "REVERT_HEAD" ||
-        normalized.startsWith("refs/") ||
-        normalized.startsWith("rebase-merge/") ||
-        normalized.startsWith("rebase-apply/")
-      ) {
-        debouncedFullRefresh();
-      }
-    };
-    try {
-      // recursive is supported on macOS and Windows but not on Linux kernels < 5.1
-      const gitDirWatcher = fs.watch(
-        gitDir,
-        { recursive: true },
-        (_event, filename) => gitFileFilter(filename),
-      );
-      context.subscriptions.push({ dispose: () => gitDirWatcher.close() });
-    } catch {
-      // Fall back to non-recursive watch of the .git root only (Linux)
       try {
         const gitDirWatcher = fs.watch(
           gitDir,
+          { recursive: true },
           (_event, filename) => gitFileFilter(filename),
         );
-        context.subscriptions.push({ dispose: () => gitDirWatcher.close() });
+        gitWatchDisposables.push({ dispose: () => gitDirWatcher.close() });
       } catch {
-        // fs.watch not available at all — continue without file watching
+        try {
+          const gitDirWatcher = fs.watch(
+            gitDir,
+            (_event, filename) => gitFileFilter(filename),
+          );
+          gitWatchDisposables.push({ dispose: () => gitDirWatcher.close() });
+        } catch {
+          // fs.watch not available at all — continue without file watching
+        }
       }
     }
-  }
+  };
+  installGitDirWatchers();
+  context.subscriptions.push({
+    dispose: () => {
+      while (gitWatchDisposables.length > 0) {
+        gitWatchDisposables.pop()?.dispose();
+      }
+    },
+  });
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      installGitDirWatchers();
+      gitLogProvider.refresh();
+      commitPanelProvider.refresh();
+    }),
+  );
 
   // Watch working tree changes for commit panel status refresh
   const workingTreeWatcher = vscode.workspace.createFileSystemWatcher("**/*");
@@ -131,6 +165,13 @@ export function activate(context: vscode.ExtensionContext): void {
   workingTreeWatcher.onDidCreate(debouncedStatusRefresh);
   workingTreeWatcher.onDidDelete(debouncedStatusRefresh);
   context.subscriptions.push(workingTreeWatcher);
+  context.subscriptions.push(
+    vscode.window.onDidChangeActiveTextEditor((editor) => {
+      gitServiceManager.setPreferredWorkspaceRootForUri(editor?.document.uri);
+      gitLogProvider.refresh();
+      commitPanelProvider.refresh();
+    }),
+  );
 
   // Register commands
   context.subscriptions.push(
@@ -188,14 +229,9 @@ export function activate(context: vscode.ExtensionContext): void {
         if (!editor) {
           return;
         }
-        const filePath = vscode.workspace.asRelativePath(editor.document.uri);
+        const filePath = getRelativePathForUri(editor.document.uri);
         await vscode.commands.executeCommand("intellijGit.gitLog.focus");
-        // Small delay to ensure webview is ready
-        await new Promise<void>((resolve, reject) => {
-          setTimeout(() => {
-            gitLogProvider.showFileHistory(filePath).then(resolve, reject);
-          }, 300);
-        });
+        await gitLogProvider.showFileHistory(filePath);
       } catch (e: any) {
         vscode.window.showErrorMessage(
           `Show file history failed: ${e?.message ?? e}`,
@@ -300,6 +336,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("intellijGit.shelveChanges", () => {
       void (async () => {
         try {
+          const shelfManager = getShelfManager();
           const { staged, unstaged } = await gitService.getStatus();
           const changes = [...staged, ...unstaged];
           if (changes.length === 0) {
@@ -345,6 +382,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("intellijGit.unshelveChanges", () => {
       void (async () => {
         try {
+          const shelfManager = getShelfManager();
           const entries = shelfManager.getEntries();
           if (entries.length === 0) {
             vscode.window.showInformationMessage("No shelf entries found");
@@ -378,9 +416,7 @@ export function activate(context: vscode.ExtensionContext): void {
       async (args: { hash: string }) => {
         if (!args?.hash) return;
         await vscode.commands.executeCommand("intellijGit.gitLog.focus");
-        setTimeout(() => {
-          gitLogProvider.selectCommit(args.hash);
-        }, 300);
+        await gitLogProvider.selectCommit(args.hash);
       },
     ),
 
@@ -408,8 +444,9 @@ export function activate(context: vscode.ExtensionContext): void {
       });
       if (!url) return;
 
-      const defaultDir = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath
-        ? path.dirname(vscode.workspace.workspaceFolders[0].uri.fsPath)
+      const preferredRoot = gitServiceManager.resolveWorkspaceRoot();
+      const defaultDir = preferredRoot
+        ? path.dirname(preferredRoot)
         : require("os").homedir();
       const repoName =
         url
@@ -970,7 +1007,7 @@ export function activate(context: vscode.ExtensionContext): void {
       async () => {
         const editor = vscode.window.activeTextEditor;
         if (!editor) return;
-        const filePath = vscode.workspace.asRelativePath(editor.document.uri);
+        const filePath = getRelativePathForUri(editor.document.uri);
         const selection = editor.selection;
         const startLine = selection.start.line + 1;
         const endLine =
@@ -978,17 +1015,14 @@ export function activate(context: vscode.ExtensionContext): void {
             ? selection.end.line
             : selection.end.line + 1;
         await vscode.commands.executeCommand("intellijGit.gitLog.focus");
-        setTimeout(() => {
-          gitLogProvider.postToWebview({
-            type: "file-history-mode",
-            filePath: `${filePath} (L${startLine}-L${endLine})`,
-            historyFilePath: filePath,
-            blockRange: { startLine, endLine },
-            commits: [],
-          });
-          // Trigger actual block history fetch
-          gitLogProvider.handleBlockHistory(filePath, startLine, endLine);
-        }, 300);
+        gitLogProvider.postToWebview({
+          type: "file-history-mode",
+          filePath: `${filePath} (L${startLine}-L${endLine})`,
+          historyFilePath: filePath,
+          blockRange: { startLine, endLine },
+          commits: [],
+        });
+        await gitLogProvider.handleBlockHistory(filePath, startLine, endLine);
       },
     ),
 

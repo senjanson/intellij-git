@@ -10,6 +10,7 @@ import {
   ConsoleEntry,
   RebaseEntry,
   WorktreeInfo,
+  RemoteInfo,
 } from "../shared/types";
 
 const vscode = acquireVsCodeApi();
@@ -20,6 +21,7 @@ let state = {
   branches: [] as BranchInfo[],
   tags: [] as TagInfo[],
   currentBranch: "",
+  currentRepositoryName: "",
   selectedCommit: null as CommitInfo | null,
   selectedFiles: [] as FileChange[],
   requestedCommitDetailHash: null as string | null,
@@ -59,6 +61,8 @@ let state = {
     upstream?: string;
     commits: CommitInfo[];
   },
+  remotes: [] as RemoteInfo[],
+  remotesDialogOpen: false,
   cherryHighlightEnabled: false,
   cherryHighlightBranch: "" as string,
   cherryPickedHashes: new Set<string>(),
@@ -111,7 +115,9 @@ window.addEventListener("message", (event) => {
       state.branches = msg.branches;
       state.tags = msg.tags;
       state.currentBranch = msg.current;
+      state.currentRepositoryName = getRepositoryName(msg.workspaceRoot);
       renderBranchTree();
+      render();
       break;
     case "commit-detail-loaded":
       if (state.requestedCommitDetailHash !== msg.commit.hash) {
@@ -219,11 +225,10 @@ window.addEventListener("message", (event) => {
       };
       showPushDialog();
       break;
-    case "commit-diff-loaded":
-      // Update files in detail panel for commit diff
-      if (state.selectedCommit?.hash === msg.hash) {
-        state.selectedFiles = msg.files;
-        renderCommitDetail();
+    case "remotes-loaded":
+      state.remotes = msg.remotes;
+      if (state.remotesDialogOpen) {
+        showRemotesDialog();
       }
       break;
     case "gpg-config-loaded":
@@ -335,7 +340,7 @@ function render(): void {
           <div class="panel-header panel-header-with-title">
             <div class="panel-title-row">
               <span class="panel-title">Refs</span>
-              <span class="panel-subtitle">${escapeHtml(state.currentBranch || "All")}</span>
+              <span class="panel-subtitle">${escapeHtml(getPanelSubtitle())}</span>
             </div>
             <input type="text" class="search-input" id="branch-search"
               placeholder="Filter branches and tags" value="${escapeHtml(state.branchSearchText)}">
@@ -399,6 +404,10 @@ function renderActionToolbar(): string {
           <span class="codicon codicon-arrow-up"></span>
           <span class="action-btn-label">Push</span>
         </button>
+        <button class="action-btn" id="btn-manage-remotes" title="Manage Remotes">
+          <span class="codicon codicon-cloud"></span>
+          <span class="action-btn-label">Remotes</span>
+        </button>
       </div>
       <div class="action-separator"></div>
       <div class="action-group">
@@ -440,6 +449,10 @@ function setupActionToolbarHandlers(): void {
   });
   document.getElementById("btn-quick-push")?.addEventListener("click", () => {
     vscode.postMessage({ type: "quick-push" });
+  });
+  document.getElementById("btn-manage-remotes")?.addEventListener("click", () => {
+    state.remotesDialogOpen = true;
+    vscode.postMessage({ type: "fetch-remotes" });
   });
   document.getElementById("btn-new-branch")?.addEventListener("click", () => {
     vscode.postMessage({ type: "create-branch-dialog" });
@@ -2173,6 +2186,22 @@ function getUpstreamRemote(upstream?: string): string | null {
   return upstream.slice(0, slashIndex);
 }
 
+function getRepositoryName(workspaceRoot?: string): string {
+  if (!workspaceRoot) {
+    return "";
+  }
+  const normalized = workspaceRoot.replace(/[\\/]+$/, "");
+  const parts = normalized.split(/[\\/]/);
+  return parts[parts.length - 1] || normalized;
+}
+
+function getPanelSubtitle(): string {
+  const branch = state.currentBranch || "All";
+  return state.currentRepositoryName
+    ? `${branch} • ${state.currentRepositoryName}`
+    : branch;
+}
+
 function selectCommit(hash: string): void {
   const commit = state.commits.find((c) => c.hash === hash);
   if (commit) {
@@ -3181,6 +3210,102 @@ function showPushDialog(): void {
   });
   document.getElementById("btn-close-push")?.addEventListener("click", () => {
     overlay.remove();
+  });
+}
+
+function closeRemotesDialog(): void {
+  state.remotesDialogOpen = false;
+  document.getElementById("remote-dialog")?.remove();
+}
+
+function showRemotesDialog(): void {
+  removeContextMenu();
+  document.getElementById("remote-dialog")?.remove();
+  const overlay = document.createElement("div");
+  overlay.className = "modal-overlay";
+  overlay.id = "remote-dialog";
+  overlay.innerHTML = `
+    <div class="modal-dialog" style="width:640px;max-width:90vw">
+      <div class="modal-header">
+        <span>Manage Remotes</span>
+        <button class="icon-btn" id="btn-close-remotes"><span class="codicon codicon-close"></span></button>
+      </div>
+      <div class="modal-body">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+          <div style="font-size:12px;opacity:0.75">Configure fetch and push remotes for this repository.</div>
+          <button class="btn btn-primary" id="btn-add-remote">Add Remote</button>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:10px">
+          ${state.remotes.length === 0
+            ? '<div class="empty-state">No remotes configured</div>'
+            : state.remotes
+                .map(
+                  (remote) => `
+              <div class="stash-section" data-remote-name="${escapeHtml(remote.name)}">
+                <div class="section-header" style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px">
+                  <div style="min-width:0;flex:1">
+                    <div style="font-weight:600">${escapeHtml(remote.name)}</div>
+                    <div style="font-size:12px;opacity:0.7;margin-top:4px">Fetch: ${escapeHtml(remote.fetchUrl)}</div>
+                    <div style="font-size:12px;opacity:0.7;margin-top:2px">Push: ${escapeHtml(remote.pushUrl)}</div>
+                  </div>
+                  <div style="display:flex;gap:6px;flex-shrink:0">
+                    <button class="btn remote-rename-btn" data-remote-name="${escapeHtml(remote.name)}">Rename</button>
+                    <button class="btn remote-url-btn" data-remote-name="${escapeHtml(remote.name)}">Change URL</button>
+                    <button class="btn remote-remove-btn" data-remote-name="${escapeHtml(remote.name)}">Remove</button>
+                  </div>
+                </div>
+              </div>
+            `,
+                )
+                .join("")}
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" id="btn-cancel-remotes">Close</button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(overlay);
+
+  document.getElementById("btn-close-remotes")?.addEventListener("click", closeRemotesDialog);
+  document.getElementById("btn-cancel-remotes")?.addEventListener("click", closeRemotesDialog);
+
+  document.getElementById("btn-add-remote")?.addEventListener("click", () => {
+    const name = window.prompt("Remote name", "origin")?.trim();
+    if (!name) return;
+    const url = window.prompt("Remote URL", "https://example.com/repo.git")?.trim();
+    if (!url) return;
+    vscode.postMessage({ type: "add-remote", name, url });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>(".remote-rename-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const oldName = btn.dataset.remoteName || "";
+      if (!oldName) return;
+      const newName = window.prompt("New remote name", oldName)?.trim();
+      if (!newName || newName === oldName) return;
+      vscode.postMessage({ type: "rename-remote", oldName, newName });
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>(".remote-url-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const name = btn.dataset.remoteName || "";
+      const remote = state.remotes.find((item) => item.name === name);
+      if (!remote) return;
+      const url = window.prompt("New remote URL", remote.fetchUrl)?.trim();
+      if (!url || url === remote.fetchUrl) return;
+      vscode.postMessage({ type: "set-remote-url", name, url });
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>(".remote-remove-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const name = btn.dataset.remoteName || "";
+      if (!name) return;
+      if (!window.confirm(`Remove remote "${name}"?`)) return;
+      vscode.postMessage({ type: "remove-remote", name });
+    });
   });
 }
 

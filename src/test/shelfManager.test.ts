@@ -83,8 +83,10 @@ describe("ShelfManager", () => {
       unstaged: [{ path: "empty.ts", status: "modified", staged: false } as FileChange],
     });
     gitService.getShelfPatch.mockResolvedValue(null);
-    const entry = await manager.shelveFiles(["empty.ts"], "Empty");
-    expect(entry.patches["empty.ts"]).toBeUndefined();
+    await expect(manager.shelveFiles(["empty.ts"], "Empty")).rejects.toThrow(
+      "No changes could be shelved",
+    );
+    expect(manager.getEntries()).toHaveLength(0);
     expect(gitService.resetFileToHead).not.toHaveBeenCalled();
   });
 
@@ -130,6 +132,51 @@ describe("ShelfManager", () => {
     }
     expect(binaryPatch.encoding).toBe("base64");
     expect(binaryPatch.content).toBe(buf.toString("base64"));
+  });
+
+  it("shelveFiles 捕获阶段失败时不会写入部分条目", async () => {
+    gitService.getStatus.mockResolvedValue({
+      staged: [],
+      unstaged: [
+        { path: "ok.ts", status: "modified", staged: false } as FileChange,
+        { path: "bad.ts", status: "modified", staged: false } as FileChange,
+      ],
+    });
+    gitService.getShelfPatch.mockImplementation(async (filePath: string) => {
+      if (filePath === "bad.ts") {
+        throw new Error("git diff failed");
+      }
+      return "diff --git a/ok.ts b/ok.ts\n--- a/ok.ts\n+++ b/ok.ts\n@@ -1 +1 @@\n-old\n+new";
+    });
+
+    await expect(manager.shelveFiles(["ok.ts", "bad.ts"], "Atomic")).rejects.toThrow(
+      "Failed to capture shelved changes for: bad.ts",
+    );
+    expect(manager.getEntries()).toHaveLength(0);
+    expect(gitService.resetFileToHead).not.toHaveBeenCalled();
+  });
+
+  it("shelveFiles 回滚工作区失败时会删除刚写入的 shelf 条目", async () => {
+    gitService.getStatus.mockResolvedValue({
+      staged: [],
+      unstaged: [
+        { path: "a.ts", status: "modified", staged: false } as FileChange,
+        { path: "b.ts", status: "modified", staged: false } as FileChange,
+      ],
+    });
+    gitService.resetFileToHead.mockImplementation(async (filePath: string) => {
+      if (filePath === "b.ts") {
+        throw new Error("reset failed");
+      }
+    });
+
+    await expect(manager.shelveFiles(["a.ts", "b.ts"], "Rollback")).rejects.toThrow(
+      "Failed to shelve changes for: b.ts",
+    );
+    expect(manager.getEntries()).toHaveLength(0);
+    expect(gitService.git).toHaveBeenCalledWith(
+      expect.arrayContaining(["apply", expect.stringContaining(".patch")]),
+    );
   });
 
   // ── unshelve ─────────────────────────────────────────────
@@ -190,6 +237,66 @@ describe("ShelfManager", () => {
       "Failed to apply shelved changes",
     );
     expect(fs.readFileSync(absPath, "utf-8")).toBe("existing content");
+  });
+
+  it("unshelve patch 应用失败时会回滚之前已应用的文件", async () => {
+    gitService.getStatus.mockResolvedValue({
+      staged: [],
+      unstaged: [
+        { path: "a.ts", status: "modified", staged: false } as FileChange,
+        { path: "b.ts", status: "modified", staged: false } as FileChange,
+      ],
+    });
+    const entry = await manager.shelveFiles(["a.ts", "b.ts"], "Rollback Apply");
+
+    let applyCalls = 0;
+    gitService.git.mockImplementation(async (args: string[]) => {
+      if (args[0] === "apply" && args[1] === "--check") {
+        return "";
+      }
+      if (args[0] === "apply" && args[1] === "-R") {
+        return "";
+      }
+      if (args[0] === "apply") {
+        applyCalls += 1;
+        if (applyCalls === 2) {
+          throw new Error("apply failed");
+        }
+      }
+      return "";
+    });
+
+    await expect(manager.unshelve(entry.id, false)).rejects.toThrow(
+      "Failed to apply shelved changes for: b.ts",
+    );
+    expect(gitService.git).toHaveBeenCalledWith(
+      expect.arrayContaining(["apply", "-R", expect.stringContaining(".patch")]),
+    );
+    expect(manager.getEntries()).toHaveLength(1);
+  });
+
+  it("unshelve untracked 恢复失败时会删除之前已恢复的文件", async () => {
+    const firstPath = "restore-first.txt";
+    const secondPath = "restore-second.txt";
+    fs.writeFileSync(path.join(workspaceRoot, firstPath), "first", "utf-8");
+    fs.writeFileSync(path.join(workspaceRoot, secondPath), "second", "utf-8");
+
+    gitService.getStatus.mockResolvedValue({
+      staged: [],
+      unstaged: [
+        { path: firstPath, status: "untracked", staged: false } as FileChange,
+        { path: secondPath, status: "untracked", staged: false } as FileChange,
+      ],
+    });
+    const entry = await manager.shelveFiles([firstPath, secondPath], "Untracked rollback");
+
+    fs.mkdirSync(path.join(workspaceRoot, secondPath), { recursive: true });
+
+    await expect(manager.unshelve(entry.id, false)).rejects.toThrow(
+      "Failed to apply shelved changes for: restore-second.txt",
+    );
+    expect(fs.existsSync(path.join(workspaceRoot, firstPath))).toBe(false);
+    expect(manager.getEntries()).toHaveLength(1);
   });
 
   it("unshelve 不存在的 id 抛出错误", async () => {

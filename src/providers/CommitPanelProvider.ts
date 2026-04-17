@@ -11,8 +11,9 @@ import { WebviewToExtensionMessage, ExtensionToWebviewMessage } from "../types";
 export class CommitPanelProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = "intellijGit.commitPanel";
   private _view?: vscode.WebviewView;
-  private _shelfManager: ShelfManager;
-  private _changelistManager: ChangelistManager;
+  private _shelfManager?: ShelfManager;
+  private _changelistManager?: ChangelistManager;
+  private _managerWorkspaceRoot?: string;
   // Serializes git-mutating operations so parallel messages never race on
   // `.git/index.lock`. Each enqueued task runs strictly after the previous.
   private _gitOpChain: Promise<void> = Promise.resolve();
@@ -20,19 +21,37 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
   constructor(
     private readonly _extensionUri: vscode.Uri,
     private readonly _gitService: GitService,
-  ) {
-    this._shelfManager = new ShelfManager(
-      _gitService,
-      _gitService.workspaceRoot,
-    );
-    this._changelistManager = new ChangelistManager(_gitService.workspaceRoot);
-  }
+  ) {}
 
   private _enqueueGitOp(task: () => Promise<void>): Promise<void> {
     const next = this._gitOpChain.then(task, task);
     // Don't let a rejection from one task poison subsequent ones.
     this._gitOpChain = next.catch(() => {});
     return next;
+  }
+
+  private _ensureManagersForCurrentRoot(): void {
+    const workspaceRoot = this._gitService.workspaceRoot;
+    if (
+      workspaceRoot === this._managerWorkspaceRoot &&
+      this._shelfManager &&
+      this._changelistManager
+    ) {
+      return;
+    }
+    this._shelfManager = new ShelfManager(this._gitService, workspaceRoot);
+    this._changelistManager = new ChangelistManager(workspaceRoot);
+    this._managerWorkspaceRoot = workspaceRoot;
+  }
+
+  private _getShelfManager(): ShelfManager {
+    this._ensureManagersForCurrentRoot();
+    return this._shelfManager!;
+  }
+
+  private _getChangelistManager(): ChangelistManager {
+    this._ensureManagersForCurrentRoot();
+    return this._changelistManager!;
   }
 
   resolveWebviewView(
@@ -69,10 +88,12 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
   }
 
   async refresh(): Promise<void> {
+    this._ensureManagersForCurrentRoot();
     await this._refreshState(true, true);
   }
 
   private async _handleMessage(msg: WebviewToExtensionMessage): Promise<void> {
+    this._ensureManagersForCurrentRoot();
     switch (msg.type) {
       case "webview-ready":
       case "fetch-status":
@@ -261,25 +282,26 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         break;
 
       case "open-diff": {
+        const workspaceRoot = this._gitService.workspaceRoot;
         const leftRef = msg.leftRef || "HEAD";
         const rightRef = msg.rightRef || "__working__";
         const leftPath = msg.leftFilePath || msg.filePath;
         const rightPath = msg.rightFilePath || msg.filePath;
-        const leftUri = vscode.Uri.from({
-          scheme: GitFileContentProvider.scheme,
-          path: leftPath.startsWith("/") ? leftPath : `/${leftPath}`,
-          query: `ref=${encodeURIComponent(leftRef)}`,
-        });
+        const leftUri = GitFileContentProvider.createUri(
+          leftPath,
+          leftRef,
+          workspaceRoot,
+        );
         const rightUri =
           rightRef === "__working__"
             ? vscode.Uri.file(
-                path.join(this._gitService.workspaceRoot, rightPath),
+                path.join(workspaceRoot, rightPath),
               )
-            : vscode.Uri.from({
-                scheme: GitFileContentProvider.scheme,
-                path: rightPath.startsWith("/") ? rightPath : `/${rightPath}`,
-                query: `ref=${encodeURIComponent(rightRef)}`,
-              });
+            : GitFileContentProvider.createUri(
+                rightPath,
+                rightRef,
+                workspaceRoot,
+              );
         await vscode.commands.executeCommand(
           "vscode.diff",
           leftUri,
@@ -292,13 +314,13 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       case "fetch-shelves":
         this._postMessage({
           type: "shelves-loaded",
-          shelves: this._shelfManager.getEntries(),
+          shelves: this._getShelfManager().getEntries(),
         });
         break;
 
       case "shelve-files":
         try {
-          await this._shelfManager.shelveFiles(msg.filePaths, msg.name);
+          await this._getShelfManager().shelveFiles(msg.filePaths, msg.name);
           await this._refreshState(true);
           vscode.window.showInformationMessage(
             `Shelved ${msg.filePaths.length} file(s)`,
@@ -310,7 +332,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
 
       case "unshelve":
         try {
-          await this._shelfManager.unshelve(msg.id, true);
+          await this._getShelfManager().unshelve(msg.id, true);
           await this._refreshState(true);
           vscode.window.showInformationMessage("Unshelved successfully");
         } catch (e: any) {
@@ -320,7 +342,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
 
       case "apply-shelf":
         try {
-          await this._shelfManager.unshelve(msg.id, false);
+          await this._getShelfManager().unshelve(msg.id, false);
           await this._refreshState(true);
           vscode.window.showInformationMessage("Shelf applied (kept)");
         } catch (e: any) {
@@ -330,7 +352,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
 
       case "delete-shelf":
         try {
-          this._shelfManager.deleteEntry(msg.id);
+          this._getShelfManager().deleteEntry(msg.id);
           await this._refreshState(true);
         } catch (e: any) {
           vscode.window.showErrorMessage(`Delete shelf failed: ${e.message}`);
@@ -339,7 +361,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
 
       case "rename-shelf":
         try {
-          this._shelfManager.renameEntry(msg.id, msg.name);
+          this._getShelfManager().renameEntry(msg.id, msg.name);
           await this._refreshState(true);
         } catch (e: any) {
           vscode.window.showErrorMessage(`Rename shelf failed: ${e.message}`);
@@ -822,52 +844,52 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       case "fetch-changelists": {
         this._postMessage({
           type: "changelists-loaded",
-          changelists: this._changelistManager.getAll(),
+          changelists: this._getChangelistManager().getAll(),
         });
         break;
       }
 
       case "create-changelist": {
-        this._changelistManager.create(msg.name);
+        this._getChangelistManager().create(msg.name);
         this._postMessage({
           type: "changelists-loaded",
-          changelists: this._changelistManager.getAll(),
+          changelists: this._getChangelistManager().getAll(),
         });
         break;
       }
 
       case "remove-changelist": {
-        this._changelistManager.remove(msg.id);
+        this._getChangelistManager().remove(msg.id);
         this._postMessage({
           type: "changelists-loaded",
-          changelists: this._changelistManager.getAll(),
+          changelists: this._getChangelistManager().getAll(),
         });
         break;
       }
 
       case "rename-changelist": {
-        this._changelistManager.rename(msg.id, msg.name);
+        this._getChangelistManager().rename(msg.id, msg.name);
         this._postMessage({
           type: "changelists-loaded",
-          changelists: this._changelistManager.getAll(),
+          changelists: this._getChangelistManager().getAll(),
         });
         break;
       }
 
       case "move-to-changelist": {
-        this._changelistManager.moveFile(msg.filePath, msg.changelistId);
+        this._getChangelistManager().moveFile(msg.filePath, msg.changelistId);
         this._postMessage({
           type: "changelists-loaded",
-          changelists: this._changelistManager.getAll(),
+          changelists: this._getChangelistManager().getAll(),
         });
         break;
       }
 
       case "set-default-changelist": {
-        this._changelistManager.setDefault(msg.id);
+        this._getChangelistManager().setDefault(msg.id);
         this._postMessage({
           type: "changelists-loaded",
-          changelists: this._changelistManager.getAll(),
+          changelists: this._getChangelistManager().getAll(),
         });
         break;
       }
@@ -981,16 +1003,16 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
           ignoreFocusOut: true,
         });
         if (!name?.trim()) break;
-        this._changelistManager.create(name.trim());
+        this._getChangelistManager().create(name.trim());
         this._postMessage({
           type: "changelists-loaded",
-          changelists: this._changelistManager.getAll(),
+          changelists: this._getChangelistManager().getAll(),
         });
         break;
       }
 
       case "edit-changelist-dialog": {
-        const cl = this._changelistManager.getAll().find((c) => c.id === msg.id);
+        const cl = this._getChangelistManager().getAll().find((c) => c.id === msg.id);
         if (!cl) break;
         const name = await vscode.window.showInputBox({
           title: "Rename Changelist",
@@ -999,10 +1021,10 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
           ignoreFocusOut: true,
         });
         if (!name?.trim() || name.trim() === cl.name) break;
-        this._changelistManager.rename(msg.id, name.trim());
+        this._getChangelistManager().rename(msg.id, name.trim());
         this._postMessage({
           type: "changelists-loaded",
-          changelists: this._changelistManager.getAll(),
+          changelists: this._getChangelistManager().getAll(),
         });
         break;
       }
@@ -1015,7 +1037,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         });
         if (name === undefined) break;
         try {
-          await this._shelfManager.shelveFiles(msg.filePaths, name);
+          await this._getShelfManager().shelveFiles(msg.filePaths, name);
           await this._refreshState(true);
           vscode.window.showInformationMessage(
             `Shelved ${msg.filePaths.length} file(s)`,
@@ -1068,7 +1090,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       }
 
       case "delete-changelist-dialog": {
-        const cl = this._changelistManager
+        const cl = this._getChangelistManager()
           .getAll()
           .find((c) => c.id === msg.id);
         if (!cl) break;
@@ -1084,16 +1106,16 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
           "Delete",
         );
         if (confirm !== "Delete") break;
-        this._changelistManager.remove(msg.id);
+        this._getChangelistManager().remove(msg.id);
         this._postMessage({
           type: "changelists-loaded",
-          changelists: this._changelistManager.getAll(),
+          changelists: this._getChangelistManager().getAll(),
         });
         break;
       }
 
       case "rename-shelf-dialog": {
-        const entries = this._shelfManager.getEntries();
+        const entries = this._getShelfManager().getEntries();
         const entry = entries.find((s) => s.id === msg.id);
         if (!entry) break;
         const name = await vscode.window.showInputBox({
@@ -1104,7 +1126,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         });
         if (!name?.trim() || name.trim() === entry.name) break;
         try {
-          this._shelfManager.renameEntry(msg.id, name.trim());
+          this._getShelfManager().renameEntry(msg.id, name.trim());
           await this._refreshState(true);
         } catch (e: any) {
           vscode.window.showErrorMessage(
@@ -1122,7 +1144,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         );
         if (confirm !== "Delete") break;
         try {
-          this._shelfManager.deleteEntry(msg.id);
+          this._getShelfManager().deleteEntry(msg.id);
           await this._refreshState(true);
         } catch (e: any) {
           vscode.window.showErrorMessage(
@@ -1324,11 +1346,11 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         ...staged.map((f) => f.path),
         ...unstaged.map((f) => f.path),
       ];
-      this._changelistManager.pruneFiles(allFiles);
-      this._changelistManager.assignUntracked(allFiles);
+      this._getChangelistManager().pruneFiles(allFiles);
+      this._getChangelistManager().assignUntracked(allFiles);
       this._postMessage({
         type: "changelists-loaded",
-        changelists: this._changelistManager.getAll(),
+        changelists: this._getChangelistManager().getAll(),
       });
     } catch (e: any) {
       this._postMessage({ type: "error", message: e.message });
@@ -1365,7 +1387,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
     if (includeShelves) {
       this._postMessage({
         type: "shelves-loaded",
-        shelves: this._shelfManager.getEntries(),
+        shelves: this._getShelfManager().getEntries(),
       });
     }
     if (includeStashes) {

@@ -1516,7 +1516,12 @@ export class GitService {
     branch?: string,
   ): Promise<void> {
     const currentBranch = branch || (await this.getCurrentBranch());
-    await this.git(["push", remote, `${hash}:refs/heads/${currentBranch}`]);
+    await this.git([
+      "push",
+      "--force-with-lease",
+      remote,
+      `${hash}:refs/heads/${currentBranch}`,
+    ]);
   }
 
   // ── Patch ──
