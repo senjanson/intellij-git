@@ -532,6 +532,12 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
 
       case "delete-branch":
         try {
+          const confirm = await vscode.window.showWarningMessage(
+            `Delete branch '${msg.name}'?`,
+            { modal: true },
+            "Delete",
+          );
+          if (confirm !== "Delete") break;
           await this._gitService.deleteBranch(msg.name, msg.force);
           vscode.window.showInformationMessage(`Deleted branch '${msg.name}'`);
           await this.refresh();
