@@ -705,6 +705,15 @@ function renderVisible(): void {
       } else if (evt.ctrlKey || evt.metaKey) {
         // Cmd/Ctrl+click: toggle single item in multi-select, start drag mode
         e.preventDefault();
+        // When entering multi-select from a single selection, seed the
+        // anchor commit so the previously-selected row is preserved.
+        if (
+          state.selectedCommits.size === 0 &&
+          state.selectedCommit &&
+          state.selectedCommit.hash !== hash
+        ) {
+          state.selectedCommits.add(state.selectedCommit.hash);
+        }
         if (state.selectedCommits.has(hash)) {
           state.selectedCommits.delete(hash);
         } else {
