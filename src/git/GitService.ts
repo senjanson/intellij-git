@@ -1062,6 +1062,59 @@ export class GitService {
     return output.trim();
   }
 
+  /**
+   * Cheap fetcher for the current branch's ahead/behind vs its upstream.
+   * Avoids re-running for-each-ref over every branch — three small commands.
+   * If there's no upstream configured, returns ahead/behind of 0 and undefined upstream.
+   */
+  async getCurrentBranchSync(): Promise<{
+    branch: string;
+    ahead: number;
+    behind: number;
+    upstream?: string;
+  }> {
+    let branch = "";
+    try {
+      branch = (await this.git(["rev-parse", "--abbrev-ref", "HEAD"])).trim();
+    } catch {
+      return { branch: "", ahead: 0, behind: 0, upstream: undefined };
+    }
+    if (!branch || branch === "HEAD") {
+      return { branch, ahead: 0, behind: 0, upstream: undefined };
+    }
+
+    let upstream: string | undefined;
+    try {
+      const out = (
+        await this.git(["rev-parse", "--abbrev-ref", `${branch}@{upstream}`])
+      ).trim();
+      upstream = out || undefined;
+    } catch {
+      upstream = undefined;
+    }
+    if (!upstream) {
+      return { branch, ahead: 0, behind: 0, upstream: undefined };
+    }
+
+    try {
+      const out = (
+        await this.git([
+          "rev-list",
+          "--left-right",
+          "--count",
+          `${upstream}...HEAD`,
+        ])
+      ).trim();
+      // Format: "<behind>\t<ahead>"
+      const parts = out.split(/\s+/);
+      const behind = parseInt(parts[0] || "0", 10) || 0;
+      const ahead = parseInt(parts[1] || "0", 10) || 0;
+      return { branch, ahead, behind, upstream };
+    } catch {
+      return { branch, ahead: 0, behind: 0, upstream };
+    }
+  }
+
   // ── Single Commit Detail ──
 
   async getCommitDetail(
@@ -2016,6 +2069,42 @@ export class GitService {
       to,
     ]);
     return this._parseNameStatus(output, false);
+  }
+
+  // ── Compare branches (commit ranges, IntelliJ semantics) ──
+  //
+  // IntelliJ's "Compare with 'X'" opens a split log view where:
+  //   - top    = commits reachable from `branch` but not from `otherBranch`  (= otherBranch..branch)
+  //   - bottom = commits reachable from `otherBranch` but not from `branch`  (= branch..otherBranch)
+  // We mirror that by returning two commit lists rather than a file diff.
+  async compareBranchCommits(
+    branch: string,
+    otherBranch: string,
+    maxCount: number = 500,
+  ): Promise<{ onlyInBranch: CommitInfo[]; onlyInOther: CommitInfo[] }> {
+    const fetch = async (range: string): Promise<CommitInfo[]> => {
+      const format = `${RECORD_SEP}%H${FIELD_SEP}%h${FIELD_SEP}%s${FIELD_SEP}%an${FIELD_SEP}%ae${FIELD_SEP}%aI${FIELD_SEP}%at${FIELD_SEP}%cI${FIELD_SEP}%ct${FIELD_SEP}%P${FIELD_SEP}%D${FIELD_SEP}%G?${FIELD_SEP}%GK${FIELD_SEP}%b`;
+      const output = await this.git([
+        "log",
+        `--format=${format}`,
+        "--topo-order",
+        `--max-count=${maxCount}`,
+        range,
+        "--",
+      ]).catch(() => "");
+      const records = output.split(RECORD_SEP).filter((r) => r.trim());
+      const commits: CommitInfo[] = [];
+      for (const record of records) {
+        const c = this._parseLogRecord(record);
+        if (c) commits.push(c);
+      }
+      return commits;
+    };
+    const [onlyInBranch, onlyInOther] = await Promise.all([
+      fetch(`${otherBranch}..${branch}`),
+      fetch(`${branch}..${otherBranch}`),
+    ]);
+    return { onlyInBranch, onlyInOther };
   }
 
   // ── GPG Signed Commit ──

@@ -21,6 +21,12 @@ let state = {
   branches: [] as BranchInfo[],
   tags: [] as TagInfo[],
   currentBranch: "",
+  // Latest ahead/behind for the current branch, refreshed independently of
+  // `branches-loaded` (e.g. after fetch/pull/push and on a periodic poll).
+  // Status bar prefers this when its `branch` matches `currentBranch`.
+  statusBarSync: null as
+    | { branch: string; ahead: number; behind: number; upstream?: string }
+    | null,
   currentRepositoryName: "",
   selectedCommit: null as CommitInfo | null,
   selectedFiles: [] as FileChange[],
@@ -50,7 +56,16 @@ let state = {
     hash: string;
   },
   // Feature state
-  activeTab: "log" as "log" | "console",
+  activeTab: "log" as "log" | "console" | "compare",
+  compare: null as null | {
+    branch: string;
+    otherBranch: string;
+    onlyInBranch: CommitInfo[];
+    onlyInOther: CommitInfo[];
+    selectedHash: string | null;
+    topFilter: string;
+    bottomFilter: string;
+  },
   consoleEntries: [] as ConsoleEntry[],
   columnWidths: { graph: 80, message: 0, author: 120, date: 100 },
   searchHighlight: "",
@@ -76,8 +91,24 @@ let _lastClickedIndex = -1; // for Shift+click range selection
 let _isDragSelecting = false; // for Cmd+drag multi-select
 const ROW_HEIGHT = 22;
 
+// When the bundle is loaded by `CompareBranchesPanel` (an editor-area webview),
+// the host page sets `window.__IG_COMPARE__ = { branch, otherBranch }` before
+// our script runs. We detect that and render only the compare layout — no
+// Refs / Log / status bar / branch tree.
+type CompareInit = { branch: string; otherBranch: string };
+const _compareInit: CompareInit | null =
+  (window as { __IG_COMPARE__?: CompareInit }).__IG_COMPARE__ ?? null;
+const _isComparePanel = _compareInit !== null;
+
 // ── Init ──
 document.addEventListener("DOMContentLoaded", () => {
+  if (_isComparePanel) {
+    // Compare-only init: render shell, ask host for compare data, skip all
+    // the bottom-panel fetches (refs/stash/branch-sync) — they don't apply.
+    render();
+    vscode.postMessage({ type: "webview-ready" });
+    return;
+  }
   render();
   setupFocusTracking();
   // Capturing listener for avatar load failures — error events don't bubble,
@@ -99,6 +130,11 @@ document.addEventListener("DOMContentLoaded", () => {
   vscode.postMessage({ type: "fetch-authors" });
   vscode.postMessage({ type: "fetch-operation-state" });
   vscode.postMessage({ type: "fetch-stash-list" });
+  // Initial status bar ahead/behind, then refresh on a 30s poll while mounted.
+  vscode.postMessage({ type: "fetch-branch-sync" });
+  setInterval(() => {
+    vscode.postMessage({ type: "fetch-branch-sync" });
+  }, 30000);
 });
 
 window.addEventListener("message", (event) => {
@@ -121,7 +157,33 @@ window.addEventListener("message", (event) => {
       recomputeInCurrentBranch();
       renderBranchTree();
       render();
+      // Re-align the status bar's ahead/behind in case branches list and the
+      // fast sync fetcher diverged (e.g. fresh fetch happened in between).
+      vscode.postMessage({ type: "fetch-branch-sync" });
       break;
+    case "branch-sync-loaded": {
+      state.statusBarSync = {
+        branch: msg.branch,
+        ahead: msg.ahead,
+        behind: msg.behind,
+        upstream: msg.upstream,
+      };
+      // Patch the matching entry in state.branches so the Refs panel ↑/↓
+      // tracking bar stays in sync without waiting for branches-loaded.
+      if (msg.branch && msg.branch === state.currentBranch) {
+        const idx = state.branches.findIndex((b) => b.name === msg.branch && !b.remote);
+        if (idx !== -1) {
+          state.branches[idx] = {
+            ...state.branches[idx],
+            ahead: msg.ahead,
+            behind: msg.behind,
+            upstream: msg.upstream ?? state.branches[idx].upstream,
+          };
+        }
+      }
+      updateStatusBar();
+      break;
+    }
     case "commit-detail-loaded":
       if (state.requestedCommitDetailHash !== msg.commit.hash) {
         break;
@@ -199,6 +261,22 @@ window.addEventListener("message", (event) => {
       break;
     case "compare-commits-loaded":
       showCompareResult(msg.hash1, msg.hash2, msg.files);
+      break;
+    case "compare-branch-commits-loaded":
+      state.compare = {
+        branch: msg.branch,
+        otherBranch: msg.otherBranch,
+        onlyInBranch: msg.onlyInBranch,
+        onlyInOther: msg.onlyInOther,
+        selectedHash: state.compare?.selectedHash ?? null,
+        topFilter: state.compare?.topFilter ?? "",
+        bottomFilter: state.compare?.bottomFilter ?? "",
+      };
+      // In compare-panel mode the user already lives in this view; in the
+      // bottom-panel mode we still flip into the compare tab for compatibility
+      // with older callers, but the primary surface is now the editor panel.
+      if (!_isComparePanel) state.activeTab = "compare";
+      render();
       break;
     case "conflict-files-loaded":
       state.conflictFiles = msg.files;
@@ -322,6 +400,13 @@ function render(): void {
   // Clean up any leftover context menus from previous renders
   document.querySelectorAll(".context-menu").forEach((el) => el.remove());
   const root = document.getElementById("root")!;
+
+  // Compare-panel mode: editor-area webview, no Refs / Log / status bar.
+  if (_isComparePanel) {
+    renderCompareOnly(root);
+    return;
+  }
+
   root.innerHTML = `
     <div class="toolwindow-shell">
       <div class="toolwindow-header">
@@ -330,6 +415,15 @@ function render(): void {
           <div class="header-divider"></div>
           <button class="header-subtab ${state.activeTab === "log" ? "active" : ""}" id="tab-log">Log</button>
           <button class="header-subtab ${state.activeTab === "console" ? "active" : ""}" id="tab-console">Console</button>
+          ${
+            state.compare
+              ? `<button class="header-subtab compare-tab ${state.activeTab === "compare" ? "active" : ""}" id="tab-compare" title="${escapeHtml(`Compare: ${state.compare.branch} ↔ ${state.compare.otherBranch}`)}">
+                   <span class="codicon codicon-git-compare"></span>
+                   <span class="compare-tab-label">${escapeHtml(state.compare.branch)} ↔ ${escapeHtml(state.compare.otherBranch)}</span>
+                   <span class="compare-tab-close codicon codicon-close" id="tab-compare-close" title="Close compare"></span>
+                 </button>`
+              : ""
+          }
         </div>
         <div class="toolwindow-actions">
           <button class="icon-btn header-icon-btn" title="Toggle Details">
@@ -362,11 +456,15 @@ function render(): void {
           <div id="submodule-section"></div>
         </div>
         <div class="resize-handle" id="resize-left"></div>
-        <div class="commit-list-panel">
+        ${
+          state.activeTab === "compare" && state.compare
+            ? renderComparePanel(state.compare)
+            : `<div class="commit-list-panel">
           <div id="operation-banner"></div>
           ${renderFilterToolbar()}
           <div class="commit-list" id="commit-list"></div>
-        </div>
+        </div>`
+        }
         <div class="resize-handle" id="resize-right"></div>
         <div class="detail-panel" id="detail-panel">
           <div id="commit-detail" class="commit-detail">
@@ -383,7 +481,11 @@ function render(): void {
 
   setupBranchSearch();
   renderBranchTree();
-  renderCommitList();
+  if (state.activeTab === "compare" && state.compare) {
+    setupCompareHandlers();
+  } else {
+    renderCommitList();
+  }
   setupResizeHandles();
   renderOperationBanner();
   renderStashSection();
@@ -401,11 +503,32 @@ function render(): void {
   }
 }
 
+// Single source of truth for the status bar's ahead/behind counts.
+// Prefers `state.statusBarSync` when it matches the current branch — the
+// dedicated fetcher is refreshed after every remote op and on a 30s poll,
+// so it's fresher than `state.branches[]`.
+function getStatusBarCounts(): { ahead: number; behind: number } {
+  const branchName = state.currentBranch;
+  if (
+    state.statusBarSync &&
+    branchName &&
+    state.statusBarSync.branch === branchName
+  ) {
+    return {
+      ahead: state.statusBarSync.ahead,
+      behind: state.statusBarSync.behind,
+    };
+  }
+  const branchInfo = state.branches.find((b) => b.name === branchName);
+  return {
+    ahead: branchInfo?.ahead || 0,
+    behind: branchInfo?.behind || 0,
+  };
+}
+
 function renderStatusBar(): string {
   const branchName = state.currentBranch || "—";
-  const branchInfo = state.branches.find((b) => b.name === branchName);
-  const ahead = branchInfo?.ahead || 0;
-  const behind = branchInfo?.behind || 0;
+  const { ahead, behind } = getStatusBarCounts();
   const aheadCls = ahead > 0 ? "status-ahead has" : "status-ahead";
   const behindCls = behind > 0 ? "status-behind has" : "status-behind";
   const hash = state.selectedCommit?.shortHash || "";
@@ -1768,7 +1891,17 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
       label: "Drop Commit",
       icon: "✕",
       danger: true,
-      action: () => vscode.postMessage({ type: "drop-commit", hash }),
+      action: async () => {
+        const confirmed = await showDangerConfirmDialog({
+          title: "Drop commit?",
+          primaryLabel: "Drop Commit",
+          message: "This will rebase the current branch and remove",
+          hash,
+          ref: commit.subject,
+        });
+        if (!confirmed) return;
+        vscode.postMessage({ type: "drop-commit", hash });
+      },
     },
     {
       label: "Fixup to This Commit",
@@ -1802,8 +1935,21 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
     {
       label: "Reset Current Branch → Hard",
       danger: true,
-      action: () =>
-        vscode.postMessage({ type: "reset-to-commit", hash, mode: "hard" }),
+      action: async () => {
+        const confirmed = await showDangerConfirmDialog({
+          title: "Reset current branch (hard)?",
+          primaryLabel: "Reset Hard",
+          message: "This will discard all local changes and move HEAD to",
+          hash,
+          ref: commit.subject,
+        });
+        if (!confirmed) return;
+        vscode.postMessage({
+          type: "reset-to-commit-with-mode",
+          hash,
+          mode: "hard",
+        });
+      },
     },
     {
       label: "Reset Current Branch → Keep",
@@ -2061,12 +2207,21 @@ function showBranchContextMenu(e: MouseEvent, branchName: string): void {
         label: "Delete Branch",
         icon: "✕",
         danger: true,
-        action: () =>
+        action: async () => {
+          const confirmed = await showDangerConfirmDialog({
+            title: "Delete branch?",
+            primaryLabel: "Delete Branch",
+            message: "This will permanently delete branch",
+            ref: branchName,
+            secondary: "This action cannot be undone.",
+          });
+          if (!confirmed) return;
           vscode.postMessage({
             type: "delete-branch",
             name: branchName,
-            force: false,
-          }),
+            force: true,
+          });
+        },
       },
     );
   }
@@ -2947,6 +3102,281 @@ function showCompareResult(
   });
 }
 
+// IntelliJ-style "Compare with 'X'" — full tab with split-pane log views.
+// Mirrors GitCompareBranchesUi.kt: top pane = otherBranch..branch, bottom pane
+// = branch..otherBranch. Each pane has its own filter toolbar so the user can
+// search inside one side without affecting the other.
+// Render the compare-only chrome used when this bundle is hosted by
+// CompareBranchesPanel (an editor-area webview). Layout:
+//   [ split commit panes ]   [ detail panel ]
+// No Refs / Log / Console / status bar — IntelliJ shows the same minimal
+// chrome for its compare view, so we mirror that.
+function renderCompareOnly(root: HTMLElement): void {
+  const cmp = state.compare;
+  if (!cmp) {
+    // Pre-data state: render an empty shell so the layout doesn't flash.
+    root.innerHTML = `
+      <div class="toolwindow-shell">
+        <div class="git-log-container">
+          <div class="commit-list-panel cmp-panel">
+            <div class="cmp-summary">
+              Loading comparison
+              ${
+                _compareInit
+                  ? `<span class="cmp-branch-current">${escapeHtml(_compareInit.branch)}</span> ↔ <span class="cmp-branch-other">${escapeHtml(_compareInit.otherBranch)}</span>`
+                  : ""
+              }
+            </div>
+          </div>
+          <div class="resize-handle" id="resize-right"></div>
+          <div class="detail-panel" id="detail-panel">
+            <div id="commit-detail" class="commit-detail">
+              <div class="empty-state">
+                <div class="empty-state-icon codicon codicon-git-commit"></div>
+                <div>Loading…</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+    return;
+  }
+  root.innerHTML = `
+    <div class="toolwindow-shell">
+      <div class="git-log-container">
+        ${renderComparePanel(cmp)}
+        <div class="resize-handle" id="resize-right"></div>
+        <div class="detail-panel" id="detail-panel">
+          <div id="commit-detail" class="commit-detail">
+            <div class="empty-state">
+              <div class="empty-state-icon codicon codicon-git-commit"></div>
+              <div>Select a commit to inspect details</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+  setupCompareHandlers();
+  setupResizeHandles();
+  if (
+    state.selectedCommit &&
+    (cmp.onlyInBranch.some((c) => c.hash === state.selectedCommit?.hash) ||
+      cmp.onlyInOther.some((c) => c.hash === state.selectedCommit?.hash))
+  ) {
+    renderCommitDetail();
+  }
+}
+
+function renderComparePanel(cmp: NonNullable<typeof state.compare>): string {
+  const total = cmp.onlyInBranch.length + cmp.onlyInOther.length;
+  return `
+    <div class="commit-list-panel cmp-panel">
+      <div class="cmp-summary">
+        Comparing
+        <span class="cmp-branch-current">${escapeHtml(cmp.branch)}</span>
+        ↔
+        <span class="cmp-branch-other">${escapeHtml(cmp.otherBranch)}</span>
+        <span class="cmp-summary-count">${total} diverging commit${total === 1 ? "" : "s"}</span>
+      </div>
+      <div class="cmp-split">
+        ${renderComparePane(
+          "top",
+          `Commits that exist in <strong>${escapeHtml(cmp.branch)}</strong> but don&#39;t exist in <strong>${escapeHtml(cmp.otherBranch)}</strong>`,
+          cmp.onlyInBranch,
+          cmp.topFilter,
+          cmp.selectedHash,
+        )}
+        ${renderComparePane(
+          "bottom",
+          `Commits that exist in <strong>${escapeHtml(cmp.otherBranch)}</strong> but don&#39;t exist in <strong>${escapeHtml(cmp.branch)}</strong>`,
+          cmp.onlyInOther,
+          cmp.bottomFilter,
+          cmp.selectedHash,
+        )}
+      </div>
+    </div>
+  `;
+}
+
+function filterCompareCommits(
+  commits: CommitInfo[],
+  filter: string,
+): CommitInfo[] {
+  if (!filter) return commits;
+  const q = filter.toLowerCase();
+  return commits.filter((c) => {
+    return (
+      c.hash.toLowerCase().includes(q) ||
+      c.shortHash.toLowerCase().includes(q) ||
+      c.subject.toLowerCase().includes(q) ||
+      c.authorName.toLowerCase().includes(q)
+    );
+  });
+}
+
+function renderComparePane(
+  paneId: "top" | "bottom",
+  titleHtml: string,
+  commits: CommitInfo[],
+  filter: string,
+  selectedHash: string | null,
+): string {
+  const filtered = filterCompareCommits(commits, filter);
+  return `
+    <div class="cmp-pane" data-pane="${paneId}">
+      <div class="cmp-pane-toolbar">
+        <div class="cmp-filter-group">
+          <input type="text" class="search-input cmp-filter-input"
+            data-pane="${paneId}"
+            placeholder="Text or hash" value="${escapeHtml(filter)}">
+        </div>
+        <div class="cmp-filter-group">
+          <button class="filter-chip-btn" disabled title="Branch filter (n/a)">Branch <span class="codicon codicon-chevron-down"></span></button>
+          <button class="filter-chip-btn" disabled title="User filter (n/a)">User <span class="codicon codicon-chevron-down"></span></button>
+          <button class="filter-chip-btn" disabled title="Date filter (n/a)">Date <span class="codicon codicon-chevron-down"></span></button>
+        </div>
+        <div class="cmp-toolbar-spacer"></div>
+        <button class="icon-btn cmp-pane-refresh" data-pane="${paneId}" title="Refresh comparison">
+          <span class="codicon codicon-refresh"></span>
+        </button>
+      </div>
+      <div class="cmp-pane-header">
+        <span class="cmp-pane-title">${titleHtml}</span>
+        <span class="cmp-pane-count">${filtered.length}${filter ? `/${commits.length}` : ""}</span>
+      </div>
+      ${
+        filtered.length === 0
+          ? `<div class="cmp-pane-empty">${
+              filter
+                ? "No commits match the filter"
+                : "No diverging commits"
+            }</div>`
+          : `
+        <div class="cmp-pane-list-header">
+          <span class="cmp-col-hash">Hash</span>
+          <span class="cmp-col-subject">Subject</span>
+          <span class="cmp-col-author">Author</span>
+          <span class="cmp-col-date">Date</span>
+        </div>
+        <div class="cmp-pane-body" data-pane-body="${paneId}">
+          ${filtered
+            .map((c) => {
+              const date = formatDate(c.authorTimestamp);
+              const isSel = selectedHash === c.hash;
+              return `
+                <div class="cmp-commit-row${isSel ? " selected" : ""}" data-hash="${escapeHtml(c.hash)}" title="${escapeHtml(c.subject)}">
+                  <span class="cmp-col-hash">${escapeHtml(c.shortHash)}</span>
+                  <span class="cmp-col-subject">${escapeHtml(c.subject)}</span>
+                  <span class="cmp-col-author">${escapeHtml(c.authorName)}</span>
+                  <span class="cmp-col-date">${escapeHtml(date)}</span>
+                </div>
+              `;
+            })
+            .join("")}
+        </div>
+      `
+      }
+    </div>
+  `;
+}
+
+function setupCompareHandlers(): void {
+  // Click a commit row → select & populate detail panel.
+  document.querySelectorAll(".cmp-commit-row").forEach((el) => {
+    el.addEventListener("click", () => {
+      const hash = (el as HTMLElement).dataset.hash;
+      if (!hash || !state.compare) return;
+      state.compare.selectedHash = hash;
+      const fromBranch = state.compare.onlyInBranch.find((c) => c.hash === hash);
+      const fromOther = state.compare.onlyInOther.find((c) => c.hash === hash);
+      const commit = fromBranch || fromOther;
+      if (!commit) return;
+
+      state.selectedCommit = commit;
+      state.selectedFiles = [];
+      state.requestedCommitDetailHash = hash;
+      vscode.postMessage({ type: "fetch-commit-detail", hash });
+      vscode.postMessage({ type: "fetch-branches-containing", hash });
+
+      document.querySelectorAll(".cmp-commit-row").forEach((r) => {
+        const h = (r as HTMLElement).dataset.hash;
+        r.classList.toggle("selected", h === hash);
+      });
+      renderCommitDetail();
+    });
+  });
+
+  // Per-pane text/hash filter input — re-render just that pane on each keystroke.
+  document
+    .querySelectorAll<HTMLInputElement>(".cmp-filter-input")
+    .forEach((input) => {
+      input.addEventListener("input", () => {
+        if (!state.compare) return;
+        const pane = input.dataset.pane;
+        const value = input.value;
+        if (pane === "top") state.compare.topFilter = value;
+        else if (pane === "bottom") state.compare.bottomFilter = value;
+        rerenderComparePane(pane === "top" ? "top" : "bottom");
+      });
+    });
+
+  // Per-pane refresh — re-runs the same compare against the same branches.
+  document
+    .querySelectorAll<HTMLButtonElement>(".cmp-pane-refresh")
+    .forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (!state.compare) return;
+        vscode.postMessage({
+          type: "compare-with-current",
+          name: state.compare.otherBranch,
+        });
+      });
+    });
+}
+
+function rerenderComparePane(which: "top" | "bottom"): void {
+  if (!state.compare) return;
+  const cmp = state.compare;
+  const paneEl = document.querySelector(`.cmp-pane[data-pane="${which}"]`);
+  if (!paneEl) return;
+  const html =
+    which === "top"
+      ? renderComparePane(
+          "top",
+          `Commits that exist in <strong>${escapeHtml(cmp.branch)}</strong> but don&#39;t exist in <strong>${escapeHtml(cmp.otherBranch)}</strong>`,
+          cmp.onlyInBranch,
+          cmp.topFilter,
+          cmp.selectedHash,
+        )
+      : renderComparePane(
+          "bottom",
+          `Commits that exist in <strong>${escapeHtml(cmp.otherBranch)}</strong> but don&#39;t exist in <strong>${escapeHtml(cmp.branch)}</strong>`,
+          cmp.onlyInOther,
+          cmp.bottomFilter,
+          cmp.selectedHash,
+        );
+  // Replace just this pane and re-bind handlers; preserve the other pane's
+  // input focus + caret state by leaving its DOM untouched.
+  const tmp = document.createElement("div");
+  tmp.innerHTML = html;
+  const replacement = tmp.firstElementChild as HTMLElement | null;
+  if (replacement) {
+    paneEl.replaceWith(replacement);
+    setupCompareHandlers();
+    // Restore focus & caret to the just-edited input.
+    const input = document.querySelector<HTMLInputElement>(
+      `.cmp-filter-input[data-pane="${which}"]`,
+    );
+    if (input) {
+      input.focus();
+      const len = input.value.length;
+      input.setSelectionRange(len, len);
+    }
+  }
+}
+
 // ── Conflict Files ──
 
 function showConflictFiles(files: FileChange[]): void {
@@ -3080,6 +3510,7 @@ function showFileContextMenu(
     },
     {
       label: "Show History for File",
+      kbd: "⌥⇧H",
       action: () => vscode.postMessage({ type: "show-file-history", filePath }),
     },
     { kind: "separator" },
@@ -3134,6 +3565,20 @@ function setupTabHandlers(): void {
   document.getElementById("tab-console")?.addEventListener("click", () => {
     state.activeTab = "console";
     vscode.postMessage({ type: "fetch-console-log" });
+    render();
+  });
+  document.getElementById("tab-compare")?.addEventListener("click", (e) => {
+    // Don't switch when the click was on the close × inside the tab.
+    if ((e.target as HTMLElement).id === "tab-compare-close") return;
+    state.activeTab = "compare";
+    render();
+  });
+  document.getElementById("tab-compare-close")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    state.compare = null;
+    state.selectedCommit = null;
+    state.selectedFiles = [];
+    if (state.activeTab === "compare") state.activeTab = "log";
     render();
   });
 }
@@ -3413,6 +3858,102 @@ function renderSignatureBadge(commit: CommitInfo): string {
   return `<span class="sig-badge ${cls}" title="${escapeHtml(title)}"><span class="codicon ${icon}"></span></span>`;
 }
 
+// ── Reusable danger-confirm modal ──
+
+interface DangerConfirmOptions {
+  title: string;
+  primaryLabel: string;
+  message: string;
+  hash?: string;
+  ref?: string;
+  /** Override the default secondary line. */
+  secondary?: string;
+}
+
+function showDangerConfirmDialog(
+  opts: DangerConfirmOptions,
+): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    removeContextMenu();
+    const existing = document.getElementById("danger-confirm-dialog");
+    if (existing) existing.remove();
+
+    const shortHash = opts.hash ? opts.hash.substring(0, 8) : "";
+    const hashHtml = shortHash
+      ? `<span class="hash">${escapeHtml(shortHash)}</span>`
+      : "";
+    const refHtml = opts.ref
+      ? `<span class="quote">"${escapeHtml(opts.ref)}"</span>`
+      : "";
+    const secondaryText =
+      opts.secondary ??
+      "This action cannot be undone if the change has been pushed.";
+
+    const overlay = document.createElement("div");
+    overlay.className = "modal-overlay";
+    overlay.id = "danger-confirm-dialog";
+    overlay.innerHTML = `
+      <div class="modal-dialog danger-confirm-dialog">
+        <div class="modal-header">
+          <span>${escapeHtml(opts.title)}</span>
+          <button class="icon-btn modal-close" id="btn-close-danger"><span class="codicon codicon-close"></span></button>
+        </div>
+        <div class="modal-body">
+          <div class="dialog-row">
+            <div class="dialog-danger-icon">!</div>
+            <div class="dialog-danger-text">
+              ${escapeHtml(opts.message)}${hashHtml}${refHtml}
+              <span class="secondary">${escapeHtml(secondaryText)}</span>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn modal-btn-secondary" id="btn-cancel-danger">Cancel</button>
+          <button class="btn btn-primary modal-btn-primary danger" id="btn-confirm-danger">${escapeHtml(opts.primaryLabel)}</button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(overlay);
+
+    let settled = false;
+    const cleanup = (result: boolean) => {
+      if (settled) return;
+      settled = true;
+      document.removeEventListener("keydown", onKey, true);
+      overlay.remove();
+      resolve(result);
+    };
+
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        cleanup(false);
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        e.stopPropagation();
+        cleanup(true);
+      }
+    };
+    document.addEventListener("keydown", onKey, true);
+
+    overlay.addEventListener("click", (e) => {
+      if (e.target === overlay) cleanup(false);
+    });
+    document
+      .getElementById("btn-close-danger")
+      ?.addEventListener("click", () => cleanup(false));
+    document
+      .getElementById("btn-cancel-danger")
+      ?.addEventListener("click", () => cleanup(false));
+    const confirmBtn = document.getElementById(
+      "btn-confirm-danger",
+    ) as HTMLButtonElement | null;
+    confirmBtn?.addEventListener("click", () => cleanup(true));
+    confirmBtn?.focus();
+  });
+}
+
 // ── Feature 6: Interactive Rebase Dialog ──
 
 function showInteractiveRebaseDialog(): void {
@@ -3602,23 +4143,34 @@ function showPushDialog(): void {
   `;
   document.body.appendChild(overlay);
 
-  document.getElementById("btn-exec-push")?.addEventListener("click", () => {
-    const force =
-      (document.getElementById("push-force") as HTMLInputElement)?.checked ||
-      false;
-    const setUpstream =
-      (document.getElementById("push-set-upstream") as HTMLInputElement)
-        ?.checked || false;
-    vscode.postMessage({
-      type: "execute-push",
-      remote,
-      branch,
-      force,
-      setUpstream,
-      upstream,
+  document
+    .getElementById("btn-exec-push")
+    ?.addEventListener("click", async () => {
+      const force =
+        (document.getElementById("push-force") as HTMLInputElement)?.checked ||
+        false;
+      const setUpstream =
+        (document.getElementById("push-set-upstream") as HTMLInputElement)
+          ?.checked || false;
+      if (force) {
+        const confirmed = await showDangerConfirmDialog({
+          title: "Force push?",
+          primaryLabel: "Force Push",
+          message: "This will overwrite the remote branch",
+          ref: `${remote}/${branch}`,
+        });
+        if (!confirmed) return;
+      }
+      vscode.postMessage({
+        type: "execute-push",
+        remote,
+        branch,
+        force,
+        setUpstream,
+        upstream,
+      });
+      overlay.remove();
     });
-    overlay.remove();
-  });
   document.getElementById("btn-cancel-push")?.addEventListener("click", () => {
     overlay.remove();
   });
@@ -3827,9 +4379,7 @@ function updateStatusBar(): void {
   const bar = document.querySelector(".status-bar");
   if (!bar) return;
   const branchName = state.currentBranch || "—";
-  const branchInfo = state.branches.find((b) => b.name === branchName);
-  const ahead = branchInfo?.ahead || 0;
-  const behind = branchInfo?.behind || 0;
+  const { ahead, behind } = getStatusBarCounts();
   const hash = state.selectedCommit?.shortHash || "";
   const commitCount = state.commits.length;
 

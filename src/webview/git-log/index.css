@@ -1192,6 +1192,256 @@ body.vscode-light .commit-row.in-current-branch {
   text-decoration: underline;
 }
 
+/* ── Compare-tab in toolwindow header ────────────────────────── */
+.header-subtab.compare-tab {
+  gap: 6px;
+  padding-right: 6px;
+}
+.header-subtab.compare-tab .codicon-git-compare {
+  font-size: 12px;
+  color: var(--ig-accent);
+}
+.compare-tab-label {
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--ig-font-mono);
+  font-size: 11px;
+  font-weight: 500;
+}
+.compare-tab-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 3px;
+  font-size: 11px;
+  color: var(--ig-fg-dim);
+  cursor: pointer;
+  margin-left: 2px;
+}
+.compare-tab-close:hover {
+  background: var(--ig-hover);
+  color: var(--ig-fg);
+}
+
+/* ── Branch ↔ Branch commit compare (IntelliJ-style split log) ── */
+.cmp-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  background: var(--ig-bg);
+}
+.cmp-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--ig-border-soft);
+  font-size: 11.5px;
+  color: var(--ig-fg);
+  flex-shrink: 0;
+  background: var(--ig-bg);
+}
+.cmp-summary-count {
+  margin-left: auto;
+  color: var(--ig-fg-dim);
+  font-family: var(--ig-font-mono);
+  font-feature-settings: "tnum";
+  font-size: 10.5px;
+}
+.cmp-branch-current,
+.cmp-branch-other {
+  font-family: var(--ig-font-mono);
+  font-size: 11.5px;
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: var(--ig-accent-soft);
+  color: var(--ig-accent);
+}
+.cmp-split {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  min-height: 0;
+}
+.cmp-pane {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+.cmp-pane + .cmp-pane {
+  border-top: 1px solid var(--ig-border);
+}
+.cmp-pane-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 8px;
+  background: var(--ig-bg);
+  border-bottom: 1px solid var(--ig-border-soft);
+  flex-shrink: 0;
+}
+.cmp-filter-group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.cmp-toolbar-spacer {
+  flex: 1;
+}
+.cmp-filter-input {
+  width: 220px;
+  height: 22px;
+  padding: 0 8px;
+  font-size: 11px;
+}
+.filter-chip-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  background: transparent;
+  color: var(--ig-fg-muted);
+  border: 1px solid var(--ig-border);
+  border-radius: 3px;
+  font-family: inherit;
+  font-size: 11px;
+  cursor: not-allowed;
+  opacity: 0.65;
+}
+.filter-chip-btn .codicon {
+  font-size: 10px;
+}
+.cmp-pane-refresh {
+  flex-shrink: 0;
+}
+
+.cmp-pane-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 26px;
+  padding: 0 14px;
+  background: color-mix(in srgb, var(--ig-warn) 8%, var(--ig-bg));
+  border-bottom: 1px solid var(--ig-border-soft);
+  font-size: 11.5px;
+  color: var(--ig-fg);
+  flex-shrink: 0;
+}
+.cmp-pane-header strong {
+  font-family: var(--ig-font-mono);
+  font-weight: 600;
+  color: var(--ig-fg);
+}
+.cmp-pane-title {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cmp-pane-count {
+  font-family: var(--ig-font-mono);
+  font-feature-settings: "tnum";
+  color: var(--ig-fg-muted);
+  font-size: 10.5px;
+  flex-shrink: 0;
+}
+.cmp-pane-list-header {
+  display: flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 14px;
+  background: var(--ig-bg);
+  border-bottom: 1px solid var(--ig-border-soft);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ig-fg-dim);
+  flex-shrink: 0;
+}
+.cmp-pane-body {
+  flex: 1;
+  overflow-y: auto;
+}
+.cmp-pane-empty {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11.5px;
+  color: var(--ig-fg-dim);
+  padding: 10px;
+}
+.cmp-commit-row {
+  display: flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 14px;
+  font-size: 11.5px;
+  cursor: pointer;
+  border-bottom: 1px solid var(--ig-row-divider);
+  color: var(--ig-fg);
+}
+.cmp-commit-row:hover {
+  background: var(--ig-hover);
+}
+.cmp-commit-row.selected {
+  background: var(--ig-sel-bg);
+  color: var(--ig-sel-fg);
+}
+.cmp-commit-row.selected .cmp-col-hash {
+  color: var(--ig-sel-fg);
+}
+.cmp-commit-row.selected .cmp-col-author,
+.cmp-commit-row.selected .cmp-col-date {
+  color: var(--ig-sel-fg);
+  opacity: 0.85;
+}
+.cmp-col-hash {
+  flex-shrink: 0;
+  width: 80px;
+  font-family: var(--ig-font-mono);
+  font-size: 11px;
+  color: var(--ig-accent);
+}
+.cmp-col-subject {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding-right: 8px;
+}
+.cmp-col-author {
+  flex-shrink: 0;
+  width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ig-fg-muted);
+  font-size: 11px;
+}
+.cmp-col-date {
+  flex-shrink: 0;
+  width: 130px;
+  font-family: var(--ig-font-mono);
+  font-feature-settings: "tnum";
+  color: var(--ig-fg-dim);
+  font-size: 10.5px;
+}
+
 /* ── Detail file tree ────────────────────────────────────────── */
 .detail-files {
   flex: 1;
@@ -2124,6 +2374,18 @@ body.vscode-light .modal-dialog {
   background: var(--ig-accent);
   color: #fff;
   border-color: var(--ig-accent);
+}
+
+.modal-btn-primary.danger,
+.btn-primary.danger {
+  background: var(--ig-del);
+  border-color: var(--ig-del);
+}
+
+.modal-btn-primary.danger:hover,
+.btn-primary.danger:hover {
+  background: var(--ig-del);
+  border-color: var(--ig-del);
 }
 
 .modal-btn-secondary {

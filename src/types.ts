@@ -207,6 +207,13 @@ export type ExtensionToWebviewMessage =
       hash2: string;
       files: FileChange[];
     }
+  | {
+      type: "compare-branch-commits-loaded";
+      branch: string;
+      otherBranch: string;
+      onlyInBranch: CommitInfo[];
+      onlyInOther: CommitInfo[];
+    }
   | { type: "merged-branches-loaded"; branches: string[] }
   | { type: "conflict-files-loaded"; files: FileChange[] }
   | {
@@ -277,7 +284,15 @@ export type ExtensionToWebviewMessage =
       commits: Array<{ hash: string; subject: string; date?: string }>;
     }
   // ── Ignored files ──
-  | { type: "ignored-files-loaded"; files: string[] };
+  | { type: "ignored-files-loaded"; files: string[] }
+  // ── Status bar branch sync (ahead/behind) ──
+  | {
+      type: "branch-sync-loaded";
+      branch: string;
+      ahead: number;
+      behind: number;
+      upstream?: string;
+    };
 
 // ── Changelist ──
 
@@ -536,6 +551,8 @@ export type WebviewToExtensionMessage =
   | { type: "quick-fetch" }
   | { type: "quick-pull" }
   | { type: "quick-push" }
+  // ── Status bar branch sync (ahead/behind) ──
+  | { type: "fetch-branch-sync" }
   // ── Cherry-pick highlight ──
   | { type: "fetch-cherry-picked"; compareBranch: string }
   // ── Extract files from commit ──

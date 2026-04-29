@@ -4,6 +4,7 @@ import * as fs from "fs";
 import { GitService } from "../git/GitService";
 import { GraphBuilder } from "../git/GraphBuilder";
 import { GitFileContentProvider } from "./GitFileContentProvider";
+import { CompareBranchesPanel } from "./CompareBranchesPanel";
 import { getNonce } from "../utils/nonce";
 import {
   WebviewToExtensionMessage,
@@ -357,6 +358,10 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
         await this._loadBranches();
         break;
 
+      case "fetch-branch-sync":
+        await this._postBranchSync();
+        break;
+
       case "fetch-commit-detail": {
         const files = await this._gitService.getCommitFiles(msg.hash);
         const { commits } = await this._gitService.getCommitDetail(msg.hash);
@@ -532,12 +537,17 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
 
       case "delete-branch":
         try {
-          const confirm = await vscode.window.showWarningMessage(
-            `Delete branch '${msg.name}'?`,
-            { modal: true },
-            "Delete",
-          );
-          if (confirm !== "Delete") break;
+          // Force-delete is already confirmed in the webview via
+          // showDangerConfirmDialog; only the non-force path keeps the native
+          // prompt.
+          if (!msg.force) {
+            const confirm = await vscode.window.showWarningMessage(
+              `Delete branch '${msg.name}'?`,
+              { modal: true },
+              "Delete",
+            );
+            if (confirm !== "Delete") break;
+          }
           await this._gitService.deleteBranch(msg.name, msg.force);
           vscode.window.showInformationMessage(`Deleted branch '${msg.name}'`);
           await this.refresh();
@@ -729,6 +739,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
             `Pushed '${msg.name}' to '${remote}/${remoteBranch}'`,
           );
           await this.refresh();
+          await this._postBranchSync();
         } catch (e: any) {
           const errMsg: string = e.message ?? "";
           const isForcePushRejected =
@@ -755,6 +766,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
                   `Reset '${msg.name}' to '${remote}/${remoteBranch}'`,
                 );
                 await this.refresh();
+                await this._postBranchSync();
               } catch (resetErr: any) {
                 vscode.window.showErrorMessage(
                   `Reset failed: ${resetErr.message}`,
@@ -807,25 +819,17 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       }
 
       case "compare-with-current":
+        // Open the compare view in the main editor area as a separate webview
+        // panel — mirrors IntelliJ's behaviour where Compare with X opens a
+        // full editor tab rather than living in the bottom Git panel.
         try {
           const current = await this._gitService.getCurrentBranch();
-          // Show diff-tree summary between current and target branch
-          const diffFiles = await this._gitService.getCompareFiles(
+          CompareBranchesPanel.show(
+            this._extensionUri,
+            this._gitService,
             current,
             msg.name,
           );
-          if (diffFiles.length === 0) {
-            vscode.window.showInformationMessage(
-              `No differences between '${current}' and '${msg.name}'`,
-            );
-          } else {
-            this._postMessage({
-              type: "compare-commits-loaded",
-              hash1: current,
-              hash2: msg.name,
-              files: diffFiles,
-            });
-          }
         } catch (e: any) {
           vscode.window.showErrorMessage(`Compare failed: ${e.message}`);
         }
@@ -1211,19 +1215,13 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       }
 
       case "drop-commit": {
-        const confirmDrop = await vscode.window.showWarningMessage(
-          `Drop commit ${msg.hash.substring(0, 8)}? This rewrites history.`,
-          { modal: true },
-          "Drop",
-        );
-        if (confirmDrop === "Drop") {
-          try {
-            await this._gitService.dropCommit(msg.hash);
-            vscode.window.showInformationMessage("Commit dropped");
-            await this.refresh();
-          } catch (e: any) {
-            vscode.window.showErrorMessage(`Drop commit failed: ${e.message}`);
-          }
+        // Confirmation handled in webview via showDangerConfirmDialog.
+        try {
+          await this._gitService.dropCommit(msg.hash);
+          vscode.window.showInformationMessage("Commit dropped");
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Drop commit failed: ${e.message}`);
         }
         break;
       }
@@ -1410,6 +1408,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
             async () => { await this._gitService.fetch(); }
           );
           await this.refresh();
+          await this._postBranchSync();
         } catch (e: any) {
           vscode.window.showErrorMessage(`Fetch failed: ${e.message}`);
         }
@@ -1423,6 +1422,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
             async () => { await this._gitService.pull(); }
           );
           await this.refresh();
+          await this._postBranchSync();
         } catch (e: any) {
           vscode.window.showErrorMessage(`Pull failed: ${e.message}`);
         }
@@ -1459,6 +1459,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
             `Pushed '${currentBranch}' to '${remote}/${remoteBranch}'`,
           );
           await this.refresh();
+          await this._postBranchSync();
         } catch (e: any) {
           vscode.window.showErrorMessage(`Push failed: ${e.message}`);
         }
@@ -2025,6 +2026,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
           );
           vscode.window.showInformationMessage("Pull complete");
           await this.refresh();
+          await this._postBranchSync();
         } catch (e: any) {
           if (e.message && e.message.toLowerCase().includes("conflict")) {
             vscode.window.showWarningMessage(
@@ -2034,6 +2036,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
             vscode.window.showErrorMessage(`Pull failed: ${e.message}`);
           }
           await this.refresh();
+          await this._postBranchSync();
         }
         break;
       }
@@ -2041,25 +2044,28 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       // ── Reset with mode (including keep) ──
 
       case "reset-to-commit-with-mode": {
-        const confirmReset = await vscode.window.showWarningMessage(
-          `Reset to ${msg.hash.substring(0, 8)} (${msg.mode})? ${msg.mode === "hard" ? "This will discard all changes!" : ""}`,
-          { modal: true },
-          "Reset",
-        );
-        if (confirmReset === "Reset") {
-          try {
-            if (msg.mode === "keep") {
-              await this._gitService.resetToCommitKeep(msg.hash);
-            } else {
-              await this._gitService.resetToCommit(msg.hash, msg.mode);
-            }
-            vscode.window.showInformationMessage(
-              `Reset to ${msg.hash.substring(0, 8)} (${msg.mode})`,
-            );
-            await this.refresh();
-          } catch (e: any) {
-            vscode.window.showErrorMessage(`Reset failed: ${e.message}`);
+        // For "hard" mode the webview already shows a danger-confirm modal.
+        // Other modes (keep, etc.) keep the native warning prompt.
+        if (msg.mode !== "hard") {
+          const confirmReset = await vscode.window.showWarningMessage(
+            `Reset to ${msg.hash.substring(0, 8)} (${msg.mode})?`,
+            { modal: true },
+            "Reset",
+          );
+          if (confirmReset !== "Reset") break;
+        }
+        try {
+          if (msg.mode === "keep") {
+            await this._gitService.resetToCommitKeep(msg.hash);
+          } else {
+            await this._gitService.resetToCommit(msg.hash, msg.mode);
           }
+          vscode.window.showInformationMessage(
+            `Reset to ${msg.hash.substring(0, 8)} (${msg.mode})`,
+          );
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Reset failed: ${e.message}`);
         }
         break;
       }
@@ -2485,6 +2491,22 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       });
     } catch (e: any) {
       this._postMessage({ type: "error", message: e.message });
+    }
+  }
+
+  private async _postBranchSync(): Promise<void> {
+    try {
+      const { branch, ahead, behind, upstream } =
+        await this._gitService.getCurrentBranchSync();
+      this._postMessage({
+        type: "branch-sync-loaded",
+        branch,
+        ahead,
+        behind,
+        upstream,
+      });
+    } catch {
+      // Soft-fail: status bar will keep its previous values.
     }
   }
 

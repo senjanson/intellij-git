@@ -1,0 +1,260 @@
+import * as vscode from "vscode";
+import { GitService } from "../git/GitService";
+import { GitFileContentProvider } from "./GitFileContentProvider";
+import { getNonce } from "../utils/nonce";
+
+/**
+ * Editor-area webview panel that mirrors IntelliJ's "Compare with 'X'" view —
+ * a full-width tab opened in the main editor column with a split log of the
+ * commits diverged between two branches. Reuses the bundled git-log webview
+ * assets but switches it into a compare-only chrome via a window flag.
+ */
+export class CompareBranchesPanel {
+  private static readonly _viewType = "intellijGit.compareBranches";
+  private static readonly _panels = new Map<string, CompareBranchesPanel>();
+
+  private readonly _panel: vscode.WebviewPanel;
+  private readonly _disposables: vscode.Disposable[] = [];
+  private _disposed = false;
+
+  static show(
+    extensionUri: vscode.Uri,
+    gitService: GitService,
+    branch: string,
+    otherBranch: string,
+  ): void {
+    const key = CompareBranchesPanel._key(branch, otherBranch);
+    const existing = CompareBranchesPanel._panels.get(key);
+    if (existing) {
+      existing._panel.reveal(vscode.ViewColumn.One);
+      void existing._loadCompareData();
+      return;
+    }
+    new CompareBranchesPanel(extensionUri, gitService, branch, otherBranch);
+  }
+
+  private static _key(branch: string, otherBranch: string): string {
+    return `${branch}↔${otherBranch}`;
+  }
+
+  private constructor(
+    private readonly _extensionUri: vscode.Uri,
+    private readonly _gitService: GitService,
+    private readonly _branch: string,
+    private readonly _otherBranch: string,
+  ) {
+    this._panel = vscode.window.createWebviewPanel(
+      CompareBranchesPanel._viewType,
+      `Compare: ${_branch} ↔ ${_otherBranch}`,
+      vscode.ViewColumn.One,
+      {
+        enableScripts: true,
+        retainContextWhenHidden: true,
+        localResourceRoots: [
+          vscode.Uri.joinPath(_extensionUri, "dist"),
+          vscode.Uri.joinPath(
+            _extensionUri,
+            "node_modules",
+            "@vscode",
+            "codicons",
+            "dist",
+          ),
+        ],
+      },
+    );
+
+    this._panel.webview.html = this._getHtml(this._panel.webview);
+    this._wireMessages();
+
+    this._panel.onDidDispose(() => this._dispose(), null, this._disposables);
+
+    CompareBranchesPanel._panels.set(
+      CompareBranchesPanel._key(this._branch, this._otherBranch),
+      this,
+    );
+  }
+
+  private _wireMessages(): void {
+    this._disposables.push(
+      this._panel.webview.onDidReceiveMessage(async (msg: any) => {
+        switch (msg.type) {
+          case "webview-ready":
+            await this._loadCompareData();
+            break;
+          case "fetch-commit-detail":
+            try {
+              const { commits } = await this._gitService.getCommitDetail(
+                msg.hash,
+              );
+              const commit = commits[0];
+              if (!commit) return;
+              const files = await this._gitService.getCommitFiles(msg.hash);
+              this._post({
+                type: "commit-detail-loaded",
+                commit,
+                files,
+              });
+            } catch (e: any) {
+              vscode.window.showErrorMessage(
+                `Failed to load commit: ${e.message}`,
+              );
+            }
+            break;
+          case "fetch-branches-containing":
+            try {
+              const branches =
+                await this._gitService.getBranchesContaining(msg.hash);
+              this._post({
+                type: "branches-containing-loaded",
+                hash: msg.hash,
+                branches,
+              });
+            } catch {
+              this._post({
+                type: "branches-containing-loaded",
+                hash: msg.hash,
+                branches: [],
+              });
+            }
+            break;
+          case "open-diff": {
+            const workspaceRoot = this._gitService.workspaceRoot;
+            let leftRef = msg.leftRef;
+            let rightRef = msg.rightRef;
+            if (!leftRef || !rightRef) {
+              if (!msg.hash) break;
+              const { commits } = await this._gitService.getCommitDetail(
+                msg.hash,
+              );
+              const commit = commits[0];
+              rightRef = msg.hash;
+              leftRef = commit?.parents[0] || "__empty__";
+            }
+            const leftPath = msg.leftFilePath || msg.filePath;
+            const rightPath = msg.rightFilePath || msg.filePath;
+            const leftUri = GitFileContentProvider.createUri(
+              leftPath,
+              leftRef,
+              workspaceRoot,
+            );
+            const rightUri = GitFileContentProvider.createUri(
+              rightPath,
+              rightRef,
+              workspaceRoot,
+            );
+            const title =
+              msg.title ||
+              `${msg.filePath} (${leftRef === "__empty__" ? "Initial" : leftRef.substring(0, 8)} ↔ ${rightRef.substring(0, 8)})`;
+            await vscode.commands.executeCommand(
+              "vscode.diff",
+              leftUri,
+              rightUri,
+              title,
+            );
+            break;
+          }
+          case "copy-to-clipboard":
+            await vscode.env.clipboard.writeText(msg.text);
+            break;
+          case "compare-with-current":
+            // Refresh button — re-run the compare against same branches.
+            await this._loadCompareData();
+            break;
+        }
+      }),
+    );
+  }
+
+  private async _loadCompareData(): Promise<void> {
+    if (this._disposed) return;
+    try {
+      const { onlyInBranch, onlyInOther } =
+        await this._gitService.compareBranchCommits(
+          this._branch,
+          this._otherBranch,
+        );
+      this._post({
+        type: "compare-branch-commits-loaded",
+        branch: this._branch,
+        otherBranch: this._otherBranch,
+        onlyInBranch,
+        onlyInOther,
+      });
+    } catch (e: any) {
+      vscode.window.showErrorMessage(`Compare failed: ${e.message}`);
+    }
+  }
+
+  private _post(message: unknown): void {
+    if (this._disposed) return;
+    void this._panel.webview.postMessage(message);
+  }
+
+  private _dispose(): void {
+    this._disposed = true;
+    CompareBranchesPanel._panels.delete(
+      CompareBranchesPanel._key(this._branch, this._otherBranch),
+    );
+    while (this._disposables.length) {
+      this._disposables.pop()?.dispose();
+    }
+  }
+
+  private _getHtml(webview: vscode.Webview): string {
+    const nonce = getNonce();
+    const scriptUri = webview.asWebviewUri(
+      vscode.Uri.joinPath(
+        this._extensionUri,
+        "dist",
+        "webview",
+        "git-log",
+        "index.js",
+      ),
+    );
+    const styleUri = webview.asWebviewUri(
+      vscode.Uri.joinPath(
+        this._extensionUri,
+        "dist",
+        "webview",
+        "git-log",
+        "index.css",
+      ),
+    );
+    const codiconsUri = webview.asWebviewUri(
+      vscode.Uri.joinPath(
+        this._extensionUri,
+        "node_modules",
+        "@vscode/codicons",
+        "dist",
+        "codicon.css",
+      ),
+    );
+
+    const initJson = JSON.stringify({
+      branch: this._branch,
+      otherBranch: this._otherBranch,
+    });
+
+    return /* html */ `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy"
+    content="default-src 'none';
+    img-src ${webview.cspSource} data:;
+    style-src ${webview.cspSource} 'unsafe-inline';
+    font-src ${webview.cspSource};
+    script-src 'nonce-${nonce}';">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link href="${codiconsUri}" rel="stylesheet">
+  <link href="${styleUri}" rel="stylesheet">
+  <title>Compare: ${this._branch} ↔ ${this._otherBranch}</title>
+</head>
+<body class="ig-compare-panel">
+  <div id="root"></div>
+  <script nonce="${nonce}">window.__IG_COMPARE__ = ${initJson};</script>
+  <script nonce="${nonce}" src="${scriptUri}"></script>
+</body>
+</html>`;
+  }
+}
