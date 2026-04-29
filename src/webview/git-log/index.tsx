@@ -258,14 +258,24 @@ window.addEventListener("message", (event) => {
             <span>Extract Files from Commit ${escapeHtml(msg.hash.substring(0, 8))}</span>
             <button class="modal-close" id="btn-close-extract">×</button>
           </div>
-          <div class="modal-body" style="padding:8px;overflow-y:auto;max-height:340px">
-            <div style="font-size:11px;opacity:0.7;margin-bottom:8px">Select files to checkout into working tree:</div>
-            ${files.map((f, i) => `
-              <label style="display:flex;align-items:center;gap:8px;padding:3px 4px;cursor:pointer;font-size:12px">
-                <input type="checkbox" class="extract-file-cb" data-index="${i}" checked>
-                <span style="font-family:monospace">${escapeHtml(f)}</span>
-              </label>
-            `).join("")}
+          <div class="modal-body">
+            <div class="dialog-stack">
+              <div>
+                <div class="dialog-section-title">
+                  <span>Files to extract</span>
+                  <span class="accent-count">${files.length}</span>
+                </div>
+                <div class="dialog-hint" style="margin-top:0;margin-bottom:8px">Select files to checkout into working tree from <code>${escapeHtml(msg.hash.substring(0, 8))}</code>.</div>
+                <div class="dialog-list">
+                  ${files.map((f, i) => `
+                    <label class="dialog-list-row" style="cursor:pointer">
+                      <input type="checkbox" class="extract-file-cb" data-index="${i}" checked style="width:13px;height:13px;accent-color:var(--ig-accent);margin:0">
+                      <span class="dialog-list-text" style="font-family:var(--ig-font-mono)">${escapeHtml(f)}</span>
+                    </label>
+                  `).join("")}
+                </div>
+              </div>
+            </div>
           </div>
           <div class="modal-footer">
             <button class="btn btn-primary" id="btn-do-extract">Extract</button>
@@ -697,6 +707,12 @@ function renderVisible(): void {
 
   _contentEl.innerHTML = rows.join("");
 
+  // Re-apply multi-select visual state — renderCommitRow only emits .selected,
+  // so newly-rendered rows would otherwise lose .multi-selected on scroll/drag.
+  if (state.selectedCommits.size > 0) {
+    updateMultiSelectVisuals();
+  }
+
   // Load More click handler
   document.getElementById("btn-load-more")?.addEventListener("click", () => {
     vscode.postMessage({
@@ -940,7 +956,7 @@ function renderCommitRow(
   const searchQ = state.filter.text || "";
 
   // Author avatar
-  const avatarUrl = getGravatarUrl(commit.authorEmail);
+  const avatarUrl = getInitialsAvatarUrl(commit.authorName, 14);
 
   // Branch highlight: subtle background tint when branch filter is active
   const branchColor =
@@ -1260,7 +1276,7 @@ function renderCommitDetail(): void {
       ${commit.body ? `<div class="detail-body">${escapeHtml(commit.body)}</div>` : ""}
       <div class="detail-info">
         <span class="detail-hash" title="Click to copy" id="copy-hash">${commit.shortHash}</span>
-        <img class="author-avatar detail-avatar" src="${getGravatarUrl(commit.authorEmail, 20)}" width="20" height="20" alt="" loading="lazy" data-author="${escapeHtml(commit.authorName)}" style="border-radius:50%;vertical-align:middle">
+        <img class="author-avatar detail-avatar" src="${getInitialsAvatarUrl(commit.authorName, 22)}" width="22" height="22" alt="" data-author="${escapeHtml(commit.authorName)}" style="border-radius:50%;vertical-align:middle">
         <span class="detail-author">${escapeHtml(commit.authorName)} &lt;${escapeHtml(commit.authorEmail)}&gt;</span>
         <span class="detail-date">on ${formatDateFull(commit.authorTimestamp)}</span>
         ${
@@ -1514,13 +1530,14 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
   const multiSelected =
     state.selectedCommits.size > 1 && state.selectedCommits.has(hash);
 
-  const items: { label: string; action: () => void }[] = [];
+  const items: MenuItem[] = [];
 
   // Multi-select operations
   if (multiSelected) {
     items.push(
       {
         label: `Cherry-Pick ${state.selectedCommits.size} Commits`,
+        icon: "⌘",
         action: () => {
           // Sort by commit order (oldest first) to cherry-pick in correct sequence
           const ordered = state.commits
@@ -1533,6 +1550,7 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
       },
       {
         label: `Compare First ↔ Last`,
+        icon: "⇆",
         action: () => {
           const hashes = Array.from(state.selectedCommits);
           vscode.postMessage({
@@ -1542,18 +1560,21 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
           });
         },
       },
-      { label: "─", action: () => {} },
+      { kind: "separator" },
     );
   }
 
   items.push(
+    { kind: "group", label: "Copy" },
     {
       label: "Copy Commit Hash",
+      icon: "⧉",
       action: () =>
         vscode.postMessage({ type: "copy-to-clipboard", text: hash }),
     },
     {
       label: "Copy Revision Number",
+      icon: "⧉",
       action: () =>
         vscode.postMessage({
           type: "copy-to-clipboard",
@@ -1562,12 +1583,15 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
     },
     {
       label: "Copy Commit Message",
+      icon: "⌶",
       action: () =>
         vscode.postMessage({ type: "copy-to-clipboard", text: commit.subject }),
     },
-    { label: "─", action: () => {} },
+    { kind: "separator" },
+    { kind: "group", label: "Compare" },
     {
       label: "Compare with Local",
+      icon: "⇆",
       action: () => {
         if (
           state.selectedCommit?.hash === hash &&
@@ -1593,6 +1617,7 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
   if (state.compareHash && state.compareHash !== hash) {
     items.push({
       label: `Compare with ${state.compareHash.substring(0, 8)}`,
+      icon: "⇆",
       action: () => {
         vscode.postMessage({
           type: "compare-two-commits",
@@ -1605,32 +1630,39 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
   }
   items.push({
     label: "Select for Compare",
+    icon: "⇆",
     action: () => {
       state.compareHash = hash;
     },
   });
 
-  items.push({ label: "─", action: () => {} });
+  items.push({ kind: "separator" });
   items.push(
+    { kind: "group", label: "Branch" },
     {
       label: "Create Branch from Here...",
+      icon: "+",
       action: () =>
         vscode.postMessage({ type: "new-branch-from-commit", from: hash }),
     },
     {
       label: "Checkout This Commit",
+      icon: "↧",
       action: () => vscode.postMessage({ type: "checkout-branch", name: hash }),
     },
   );
 
-  items.push({ label: "─", action: () => {} });
+  items.push({ kind: "separator" });
   items.push(
+    { kind: "group", label: "Apply" },
     {
       label: "Cherry-Pick",
+      icon: "⌘",
       action: () => vscode.postMessage({ type: "cherry-pick", hash }),
     },
     {
       label: "Revert Commit",
+      icon: "↶",
       action: () => vscode.postMessage({ type: "revert-commit", hash }),
     },
     {
@@ -1641,22 +1673,27 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
 
   // HEAD-specific actions
   if (isHead) {
-    items.push({ label: "─", action: () => {} });
+    items.push({ kind: "separator" });
     items.push({
       label: "Uncommit (Undo Last Commit)",
+      icon: "↶",
       action: () => vscode.postMessage({ type: "uncommit" }),
     });
   }
 
   // Rewrite actions
-  items.push({ label: "─", action: () => {} });
+  items.push({ kind: "separator" });
   items.push(
+    { kind: "group", label: "Edit" },
     {
       label: "Reword Commit Message...",
+      icon: "✎",
       action: () => vscode.postMessage({ type: "reword-commit", hash }),
     },
     {
       label: "Drop Commit",
+      icon: "✕",
+      danger: true,
       action: () => vscode.postMessage({ type: "drop-commit", hash }),
     },
     {
@@ -1669,13 +1706,15 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
     },
     {
       label: "Interactive Rebase from Here...",
+      icon: "↻",
       action: () =>
         vscode.postMessage({ type: "fetch-interactive-rebase", onto: hash }),
     },
   );
 
-  items.push({ label: "─", action: () => {} });
+  items.push({ kind: "separator" });
   items.push(
+    { kind: "group", label: "Reset" },
     {
       label: "Reset Current Branch → Soft",
       action: () =>
@@ -1688,6 +1727,7 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
     },
     {
       label: "Reset Current Branch → Hard",
+      danger: true,
       action: () =>
         vscode.postMessage({ type: "reset-to-commit", hash, mode: "hard" }),
     },
@@ -1702,14 +1742,16 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
     },
   );
 
-  items.push({ label: "─", action: () => {} });
+  items.push({ kind: "separator" });
   items.push(
     {
       label: "Create Tag...",
+      icon: "+",
       action: () => vscode.postMessage({ type: "new-tag-at-commit", hash }),
     },
     {
       label: "Push Up To This Commit...",
+      icon: "↑",
       action: () =>
         vscode.postMessage({
           type: "push-up-to-commit",
@@ -1725,19 +1767,24 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
   );
 
   // Browser integration
-  items.push({ label: "─", action: () => {} });
+  items.push({ kind: "separator" });
   items.push(
     {
       label: "Open in Browser",
+      icon: "→",
       action: () => vscode.postMessage({ type: "open-in-browser", hash }),
     },
     {
       label: "Copy Web Link",
+      icon: "⧉",
       action: () => vscode.postMessage({ type: "copy-web-link", hash }),
     },
   );
 
-  showContextMenu(e.clientX, e.clientY, items);
+  showContextMenu(e.clientX, e.clientY, items, {
+    hash: commit.shortHash,
+    subject: commit.subject,
+  });
 }
 
 function showBranchContextMenu(e: MouseEvent, branchName: string): void {
@@ -1746,54 +1793,65 @@ function showBranchContextMenu(e: MouseEvent, branchName: string): void {
   const isRemote = branchInfo?.remote;
   const needsUpstream = !branchInfo?.upstream;
   const pushRemote = getUpstreamRemote(branchInfo?.upstream) || "origin";
-  const items: { label: string; action: () => void }[] = [];
+  const items: MenuItem[] = [];
 
   if (isRemote) {
     // Remote branch context menu
     items.push(
+      { kind: "group", label: "Branch" },
       {
         label: "Checkout (create local branch)",
+        icon: "↧",
         action: () =>
           vscode.postMessage({ type: "checkout-branch", name: branchName }),
       },
       {
         label: `New Branch from '${branchName}'...`,
+        icon: "+",
         action: () =>
           vscode.postMessage({
             type: "new-branch-from-branch",
             from: branchName,
           }),
       },
-      { label: "─", action: () => {} },
+      { kind: "separator" },
+      { kind: "group", label: "Sync" },
       {
         label: "Merge into Current...",
+        icon: "⤳",
         action: () => showMergeOptionsDialog(branchName),
       },
       {
         label: "Rebase Current onto This",
+        icon: "↻",
         action: () =>
           vscode.postMessage({ type: "rebase-onto", name: branchName }),
       },
       {
         label: "Checkout and Rebase onto Current",
+        icon: "↻",
         action: () =>
           vscode.postMessage({
             type: "checkout-and-rebase",
             name: branchName,
           }),
       },
-      { label: "─", action: () => {} },
+      { kind: "separator" },
+      { kind: "group", label: "Compare" },
       {
         label: "Compare with Current",
+        icon: "⇆",
         action: () =>
           vscode.postMessage({
             type: "compare-with-current",
             name: branchName,
           }),
       },
-      { label: "─", action: () => {} },
+      { kind: "separator" },
       {
         label: "Delete Remote Branch",
+        icon: "✕",
+        danger: true,
         action: () => {
           const remote = isRemote || "origin";
           const shortName = branchName.replace(/^[^/]+\//, "");
@@ -1808,51 +1866,50 @@ function showBranchContextMenu(e: MouseEvent, branchName: string): void {
   } else {
     // Local branch context menu
     items.push(
+      { kind: "group", label: "Branch" },
       {
         label: "Checkout",
+        icon: "↧",
         action: () =>
           vscode.postMessage({ type: "checkout-branch", name: branchName }),
       },
       {
         label: `New Branch from '${branchName}'...`,
+        icon: "+",
         action: () =>
           vscode.postMessage({
             type: "new-branch-from-branch",
             from: branchName,
           }),
       },
-      { label: "─", action: () => {} },
       {
         label: "Rename Branch...",
+        icon: "✎",
         action: () =>
           vscode.postMessage({
             type: "rename-branch-dialog",
             name: branchName,
           }),
       },
+      { kind: "separator" },
+      { kind: "group", label: "Sync" },
       {
         label: "Merge into Current...",
+        icon: "⤳",
         action: () => showMergeOptionsDialog(branchName),
       },
       {
         label: "Rebase Current onto This",
+        icon: "↻",
         action: () =>
           vscode.postMessage({ type: "rebase-onto", name: branchName }),
       },
       {
         label: "Checkout and Rebase onto Current",
+        icon: "↻",
         action: () =>
           vscode.postMessage({
             type: "checkout-and-rebase",
-            name: branchName,
-          }),
-      },
-      { label: "─", action: () => {} },
-      {
-        label: "Compare with Current",
-        action: () =>
-          vscode.postMessage({
-            type: "compare-with-current",
             name: branchName,
           }),
       },
@@ -1868,8 +1925,33 @@ function showBranchContextMenu(e: MouseEvent, branchName: string): void {
           vscode.postMessage({ type: "update-branch", name: branchName, strategy: "rebase" });
         },
       },
+      { kind: "separator" },
+      { kind: "group", label: "Compare" },
+      {
+        label: "Compare with Current",
+        icon: "⇆",
+        action: () =>
+          vscode.postMessage({
+            type: "compare-with-current",
+            name: branchName,
+          }),
+      },
+      {
+        label: "Compare File Tree...",
+        icon: "⇆",
+        action: () =>
+          vscode.postMessage({
+            type: "compare-branches",
+            from: state.currentBranch,
+            to: branchName,
+          }),
+      },
+      { kind: "separator" },
+      { kind: "group", label: "Push" },
       {
         label: "Push Branch",
+        icon: "↑",
+        kbd: "⌘⇧K",
         action: () =>
           vscode.postMessage({
             type: "push-branch",
@@ -1882,21 +1964,13 @@ function showBranchContextMenu(e: MouseEvent, branchName: string): void {
       },
       {
         label: "Push with Preview...",
+        icon: "↑",
         action: () =>
           vscode.postMessage({
             type: "fetch-push-preview",
             remote: pushRemote,
             branch: branchName,
             upstream: branchInfo?.upstream,
-          }),
-      },
-      {
-        label: "Compare File Tree...",
-        action: () =>
-          vscode.postMessage({
-            type: "compare-branches",
-            from: state.currentBranch,
-            to: branchName,
           }),
       },
       {
@@ -1908,9 +1982,11 @@ function showBranchContextMenu(e: MouseEvent, branchName: string): void {
             upstream: `${pushRemote}/${branchName}`,
           }),
       },
-      { label: "─", action: () => {} },
+      { kind: "separator" },
       {
         label: "Delete Branch",
+        icon: "✕",
+        danger: true,
         action: () =>
           vscode.postMessage({
             type: "delete-branch",
@@ -1920,43 +1996,220 @@ function showBranchContextMenu(e: MouseEvent, branchName: string): void {
       },
     );
   }
-  showContextMenu(e.clientX, e.clientY, items);
+  const branchGlyph = isRemote ? "⇡" : "⎇";
+  showContextMenu(e.clientX, e.clientY, items, {
+    caption: isRemote ? "Remote Branch" : "Local Branch",
+    branch: `${branchGlyph} ${branchName}`,
+  });
+}
+
+type MenuItem =
+  | {
+      kind?: "item";
+      label: string;
+      icon?: string;
+      kbd?: string;
+      danger?: boolean;
+      submenuArrow?: boolean;
+      action: () => void;
+    }
+  | { kind: "separator" }
+  | { kind: "group"; label: string };
+
+type MenuHeader = {
+  hash?: string;
+  subject?: string;
+  branch?: string;
+  caption?: string;
+};
+
+type LegacyMenuItem = { label: string; action: () => void };
+
+// Map menu/dialog unicode glyphs onto VS Code codicons. Falls back to the
+// raw glyph if no mapping exists.
+const GLYPH_TO_CODICON: Record<string, string> = {
+  "↧": "arrow-circle-down", // checkout
+  "↥": "arrow-circle-up",
+  "↑": "arrow-up", // push
+  "+": "add",
+  "✎": "edit",
+  "✕": "trash",
+  "⤳": "git-merge",
+  "↻": "sync",
+  "⇆": "git-compare",
+  "⌘": "git-pull-request-create", // cherry-pick (closest match)
+  "⧉": "copy",
+  "⌶": "comment",
+  "↶": "discard",
+  "→": "arrow-right",
+  "⌖": "target",
+  "⎇": "git-branch",
+  "⇡": "cloud",
+  "▷": "tag",
+};
+
+function iconToHtml(icon: string | undefined): string {
+  if (!icon) return "";
+  const codicon = GLYPH_TO_CODICON[icon];
+  if (codicon) return `<span class="codicon codicon-${codicon}"></span>`;
+  return escapeHtml(icon);
+}
+
+function glyphPrefixToHtml(value: string): string {
+  const m = value.match(/^([⎇⇡▷↧↥↑↶⌶⧉⇆⌘+✎✕⤳↻→⌖])\s*(.*)$/);
+  if (m && GLYPH_TO_CODICON[m[1]]) {
+    return `<span class="codicon codicon-${GLYPH_TO_CODICON[m[1]]}"></span>${escapeHtml(m[2])}`;
+  }
+  return escapeHtml(value);
 }
 
 function showContextMenu(
   x: number,
   y: number,
-  items: { label: string; action: () => void }[],
+  items: (MenuItem | LegacyMenuItem)[],
+  header?: MenuHeader,
 ): void {
   const menu = document.createElement("div");
   menu.className = "context-menu";
   menu.style.left = `${x}px`;
   menu.style.top = `${y}px`;
 
+  if (header) {
+    const headerEl = document.createElement("div");
+    headerEl.className = "context-menu-header";
+    if (header.hash || header.subject) {
+      if (header.hash) {
+        const badge = document.createElement("span");
+        badge.className = "hash-badge";
+        badge.textContent = header.hash;
+        headerEl.appendChild(badge);
+      }
+      if (header.subject) {
+        const subj = document.createElement("span");
+        subj.className = "header-subject";
+        subj.textContent = header.subject;
+        headerEl.appendChild(subj);
+      }
+    } else if (header.caption || header.branch) {
+      headerEl.classList.add("vertical");
+      if (header.caption) {
+        const cap = document.createElement("div");
+        cap.className = "header-caption";
+        cap.textContent = header.caption;
+        headerEl.appendChild(cap);
+      }
+      if (header.branch) {
+        const br = document.createElement("div");
+        br.className = "header-branch";
+        br.innerHTML = glyphPrefixToHtml(header.branch);
+        headerEl.appendChild(br);
+      }
+    }
+    menu.appendChild(headerEl);
+  }
+
   for (const item of items) {
-    if (item.label === "─") {
+    if ("kind" in item && item.kind === "separator") {
       const sep = document.createElement("div");
       sep.className = "context-menu-separator";
       menu.appendChild(sep);
-    } else {
-      const el = document.createElement("div");
-      el.className = "context-menu-item";
-      el.textContent = item.label;
-      el.addEventListener("mousedown", (e) => {
-        e.stopPropagation(); // prevent document mousedown from removing menu before action runs
-        removeContextMenu();
-        item.action();
-      });
-      menu.appendChild(el);
+      continue;
     }
+    if ("kind" in item && item.kind === "group") {
+      const g = document.createElement("div");
+      g.className = "context-menu-group-title";
+      g.textContent = item.label;
+      menu.appendChild(g);
+      continue;
+    }
+    // Legacy separator sentinel
+    if (!("kind" in item) && (item as LegacyMenuItem).label === "─") {
+      const sep = document.createElement("div");
+      sep.className = "context-menu-separator";
+      menu.appendChild(sep);
+      continue;
+    }
+    // Item (kind === "item" or legacy)
+    const it = item as Extract<MenuItem, { action: () => void }> | LegacyMenuItem;
+    const isExtended = "kind" in it || "icon" in it || "kbd" in it || "danger" in it || "submenuArrow" in it;
+    const danger = isExtended && (it as { danger?: boolean }).danger === true;
+    const icon = isExtended ? (it as { icon?: string }).icon : undefined;
+    const kbd = isExtended ? (it as { kbd?: string }).kbd : undefined;
+    const submenuArrow = isExtended
+      ? (it as { submenuArrow?: boolean }).submenuArrow === true
+      : false;
+
+    const el = document.createElement("div");
+    el.className = "context-menu-item" + (danger ? " danger" : "");
+
+    const iconSpan = document.createElement("span");
+    iconSpan.className = "menu-icon";
+    iconSpan.innerHTML = iconToHtml(icon);
+    el.appendChild(iconSpan);
+
+    const labelSpan = document.createElement("span");
+    labelSpan.className = "menu-label";
+    labelSpan.textContent = it.label;
+    el.appendChild(labelSpan);
+
+    if (kbd) {
+      const kbdSpan = document.createElement("span");
+      kbdSpan.className = "menu-kbd";
+      kbdSpan.textContent = kbd;
+      el.appendChild(kbdSpan);
+    }
+
+    if (submenuArrow) {
+      const arrow = document.createElement("span");
+      arrow.className = "menu-arrow";
+      arrow.textContent = "›";
+      el.appendChild(arrow);
+    }
+
+    el.addEventListener("mousedown", (e) => {
+      e.stopPropagation(); // prevent document mousedown from removing menu before action runs
+      removeContextMenu();
+      it.action();
+    });
+    menu.appendChild(el);
   }
 
   document.body.appendChild(menu);
+  clampContextMenuToViewport(menu, x, y);
   // Use mousedown (not click) so dismissal works even if DOM is rebuilt during the event
   setTimeout(() => {
     document.addEventListener("mousedown", removeContextMenu, { once: true });
     document.addEventListener("keydown", _onContextMenuKeyDown);
   }, 0);
+}
+
+// Reposition the menu so it stays inside the viewport. If it would overflow
+// the bottom, flip upward (anchor bottom at click). If it would overflow the
+// right, flip left. Mirrors how IntelliJ keeps menus on screen.
+function clampContextMenuToViewport(
+  menu: HTMLElement,
+  clickX: number,
+  clickY: number,
+): void {
+  const margin = 4;
+  const vw = document.documentElement.clientWidth;
+  const vh = document.documentElement.clientHeight;
+  const r = menu.getBoundingClientRect();
+  let nx = clickX;
+  let ny = clickY;
+  if (nx + r.width + margin > vw) {
+    nx = Math.max(margin, clickX - r.width);
+  }
+  if (ny + r.height + margin > vh) {
+    // Prefer flipping above the click point; fall back to bottom-clamped.
+    if (clickY - r.height >= margin) {
+      ny = clickY - r.height;
+    } else {
+      ny = Math.max(margin, vh - r.height - margin);
+    }
+  }
+  menu.style.left = `${nx}px`;
+  menu.style.top = `${ny}px`;
 }
 
 function _onContextMenuKeyDown(e: KeyboardEvent): void {
@@ -2496,18 +2749,23 @@ function renderStashSection(): void {
 
 function showStashContextMenu(e: MouseEvent, index: number): void {
   removeContextMenu();
-  const items = [
+  const items: MenuItem[] = [
+    { kind: "group", label: "Apply" },
     {
       label: "Apply Stash",
+      icon: "↧",
       action: () => vscode.postMessage({ type: "stash-apply", index }),
     },
     {
       label: "Pop Stash",
+      icon: "↥",
       action: () => vscode.postMessage({ type: "stash-pop", index }),
     },
-    { label: "─", action: () => {} },
+    { kind: "separator" },
     {
       label: "Drop Stash",
+      icon: "✕",
+      danger: true,
       action: () => vscode.postMessage({ type: "stash-drop", index }),
     },
   ];
@@ -2518,15 +2776,18 @@ function showStashContextMenu(e: MouseEvent, index: number): void {
 
 function showTagContextMenu(e: MouseEvent, tagName: string): void {
   removeContextMenu();
-  const items = [
+  const items: MenuItem[] = [
     {
       label: "Checkout Tag",
+      icon: "↧",
       action: () =>
         vscode.postMessage({ type: "checkout-branch", name: tagName }),
     },
-    { label: "─", action: () => {} },
+    { kind: "separator" },
+    { kind: "group", label: "Push" },
     {
       label: "Push Tag to Remote",
+      icon: "↑",
       action: () =>
         vscode.postMessage({
           type: "push-tag",
@@ -2541,6 +2802,7 @@ function showTagContextMenu(e: MouseEvent, tagName: string): void {
     },
     {
       label: "Push All Tags",
+      icon: "↑",
       action: () =>
         vscode.postMessage({
           type: "push-all-tags",
@@ -2552,13 +2814,18 @@ function showTagContextMenu(e: MouseEvent, tagName: string): void {
             : "origin",
         }),
     },
-    { label: "─", action: () => {} },
+    { kind: "separator" },
     {
       label: "Delete Tag",
+      icon: "✕",
+      danger: true,
       action: () => vscode.postMessage({ type: "delete-tag", name: tagName }),
     },
   ];
-  showContextMenu(e.clientX, e.clientY, items);
+  showContextMenu(e.clientX, e.clientY, items, {
+    caption: "Tag",
+    branch: `⌖ ${tagName}`,
+  });
 }
 
 // ── Compare Result ──
@@ -2710,9 +2977,11 @@ function showFileContextMenu(
   oldPath?: string,
 ): void {
   removeContextMenu();
-  const items = [
+  const items: MenuItem[] = [
+    { kind: "group", label: "Compare" },
     {
       label: "Show Diff",
+      icon: "⇆",
       action: () =>
         vscode.postMessage({
           type: "open-diff",
@@ -2724,11 +2993,14 @@ function showFileContextMenu(
     },
     {
       label: "Show Diff with Local",
+      icon: "⇆",
       action: () =>
         vscode.postMessage({ type: "diff-with-local", hash, filePath }),
     },
+    { kind: "separator" },
     {
       label: "Open in Editor (Read-only)",
+      icon: "→",
       action: () =>
         vscode.postMessage({ type: "open-file-readonly", hash, filePath }),
     },
@@ -2736,9 +3008,11 @@ function showFileContextMenu(
       label: "Show History for File",
       action: () => vscode.postMessage({ type: "show-file-history", filePath }),
     },
-    { label: "─", action: () => {} },
+    { kind: "separator" },
+    { kind: "group", label: "Copy" },
     {
       label: "Copy Path",
+      icon: "⧉",
       action: () =>
         vscode.postMessage({
           type: "copy-file-path",
@@ -2748,6 +3022,7 @@ function showFileContextMenu(
     },
     {
       label: "Copy Relative Path",
+      icon: "⧉",
       action: () =>
         vscode.postMessage({
           type: "copy-file-path",
@@ -2756,7 +3031,10 @@ function showFileContextMenu(
         }),
     },
   ];
-  showContextMenu(e.clientX, e.clientY, items);
+  showContextMenu(e.clientX, e.clientY, items, {
+    caption: "File",
+    branch: filePath,
+  });
 }
 
 function setupFocusTracking(): void {
@@ -2897,25 +3175,30 @@ function highlightText(text: string, query: string): string {
   }
 }
 
-// ── Feature 11: Author Avatars (Gravatar + initials fallback) ──
+// ── Author Avatars (calm letter circles, no Gravatar fetch) ──
 
-function getGravatarUrl(email: string, size: number = 16): string {
-  // Simple hash function for gravatar
-  const hash = md5(email.trim().toLowerCase());
-  return `https://www.gravatar.com/avatar/${hash}?s=${size}&d=404`;
-}
-
-/** Called from inline onerror on avatar <img> tags. Replaces broken image with colored initials SVG. */
-function handleAvatarError(img: HTMLImageElement, name: string): void {
-  img.onerror = null; // prevent infinite retries
-  const initials = name.split(/\s+/).filter(Boolean).slice(0, 2).map((s) => s[0]).join("").toUpperCase() || "?";
-  const hue = [...name].reduce((h, c) => ((h * 31 + c.charCodeAt(0)) & 0xffff), 0) % 360;
-  const size = img.width || 14;
+function getInitialsAvatarUrl(name: string, size: number = 14): string {
+  const initials =
+    name.split(/\s+/).filter(Boolean).slice(0, 2).map((s) => s[0]).join("").toUpperCase() || "?";
+  const hue = [...name].reduce(
+    (h, c) => (h * 31 + c.charCodeAt(0)) & 0xffff,
+    0,
+  ) % 360;
   const fontSize = Math.round(size * 0.48);
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}"><circle cx="${size / 2}" cy="${size / 2}" r="${size / 2}" fill="hsl(${hue},42%,44%)"/><text x="50%" y="50%" dominant-baseline="central" text-anchor="middle" fill="white" font-size="${fontSize}px" font-family="sans-serif" font-weight="600">${initials}</text></svg>`;
-  img.src = `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}"><circle cx="${size / 2}" cy="${size / 2}" r="${size / 2}" fill="hsl(${hue},34%,42%)"/><text x="50%" y="50%" dominant-baseline="central" text-anchor="middle" fill="rgba(255,255,255,0.92)" font-size="${fontSize}px" font-family="-apple-system, system-ui, sans-serif" font-weight="600">${initials}</text></svg>`;
+  return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
 }
-// Expose to window so inline onerror can access it
+
+// Backwards-compat shim. Now returns the local letter avatar — Gravatar
+// fetches were dropped per the redesign (avoids photo noise + network flicker).
+function getGravatarUrl(_email: string, size: number = 16): string {
+  return getInitialsAvatarUrl("?", size);
+}
+
+function handleAvatarError(img: HTMLImageElement, name: string): void {
+  img.onerror = null;
+  img.src = getInitialsAvatarUrl(name, img.width || 14);
+}
 (window as any).handleAvatarError = handleAvatarError;
 
 function md5(str: string): string {
@@ -3070,30 +3353,38 @@ function showInteractiveRebaseDialog(): void {
         <button class="icon-btn" id="btn-close-rebase"><span class="codicon codicon-close"></span></button>
       </div>
       <div class="modal-body">
-        <div class="rebase-entries" id="rebase-entries">
-          ${state.rebaseEntries
-            .map(
-              (e, i) => `
-            <div class="rebase-entry" data-index="${i}" draggable="true">
-              <span class="rebase-drag-handle codicon codicon-gripper"></span>
-              <select class="rebase-action" data-index="${i}">
-                <option value="pick" ${e.action === "pick" ? "selected" : ""}>pick</option>
-                <option value="reword" ${e.action === "reword" ? "selected" : ""}>reword</option>
-                <option value="edit" ${e.action === "edit" ? "selected" : ""}>edit</option>
-                <option value="squash" ${e.action === "squash" ? "selected" : ""}>squash</option>
-                <option value="fixup" ${e.action === "fixup" ? "selected" : ""}>fixup</option>
-                <option value="drop" ${e.action === "drop" ? "selected" : ""}>drop</option>
-              </select>
-              <span class="rebase-hash">${e.hash.substring(0, 8)}</span>
-              <span class="rebase-subject">${escapeHtml(e.subject)}</span>
+        <div class="dialog-stack">
+          <div>
+            <div class="dialog-section-title">
+              <span>Commits to rebase</span>
+              <span class="accent-count">${state.rebaseEntries.length}</span>
             </div>
-          `,
-            )
-            .join("")}
+            <div class="dialog-list rebase-entries" id="rebase-entries">
+              ${state.rebaseEntries
+                .map(
+                  (e, i) => `
+                <div class="rebase-entry" data-index="${i}" draggable="true">
+                  <span class="rebase-drag-handle codicon codicon-gripper"></span>
+                  <select class="rebase-action dialog-input" data-index="${i}" style="width:auto;height:24px;font-family:var(--ig-font-ui);font-size:11.5px;padding:0 6px">
+                    <option value="pick" ${e.action === "pick" ? "selected" : ""}>pick</option>
+                    <option value="reword" ${e.action === "reword" ? "selected" : ""}>reword</option>
+                    <option value="edit" ${e.action === "edit" ? "selected" : ""}>edit</option>
+                    <option value="squash" ${e.action === "squash" ? "selected" : ""}>squash</option>
+                    <option value="fixup" ${e.action === "fixup" ? "selected" : ""}>fixup</option>
+                    <option value="drop" ${e.action === "drop" ? "selected" : ""}>drop</option>
+                  </select>
+                  <span class="rebase-hash">${e.hash.substring(0, 8)}</span>
+                  <span class="rebase-subject">${escapeHtml(e.subject)}</span>
+                </div>
+              `,
+                )
+                .join("")}
+            </div>
+          </div>
         </div>
       </div>
       <div class="modal-footer">
-        <label style="display:flex;align-items:center;gap:6px;margin-right:auto;font-size:12px;cursor:pointer">
+        <label class="dialog-checkbox" style="margin-right:auto;cursor:pointer">
           <input type="checkbox" id="rebase-autosquash" />
           Auto-squash (--autosquash)
         </label>
@@ -3189,34 +3480,45 @@ function showPushDialog(): void {
         <button class="icon-btn" id="btn-close-push"><span class="codicon codicon-close"></span></button>
       </div>
       <div class="modal-body">
-        <div class="push-info">
-          <label>Remote:</label>
-          <span class="push-value">${escapeHtml(remote)}</span>
-          <label>Branch:</label>
-          <span class="push-value">${escapeHtml(branch)}</span>
-          <label>Target:</label>
-          <span class="push-value">${escapeHtml(upstreamTarget)}</span>
-        </div>
-        <div class="push-commits-label">${commits.length} commit(s) to push:</div>
-        <div class="push-commit-list">
-          ${commits
-            .map(
-              (c) => `
-            <div class="push-commit-row">
-              <span class="push-commit-hash">${c.shortHash}</span>
-              <span class="push-commit-subject">${escapeHtml(c.subject)}</span>
+        <div class="dialog-stack">
+          <div class="dialog-cols">
+            <div class="dialog-col">
+              <label class="dialog-label">Local</label>
+              <div class="dialog-display"><span><span class="codicon codicon-git-branch"></span>${escapeHtml(branch)}</span></div>
             </div>
-          `,
-            )
-            .join("")}
-          ${commits.length === 0 ? '<div class="empty-state">No commits to push</div>' : ""}
+            <div class="dialog-arrow"><span class="codicon codicon-arrow-right"></span></div>
+            <div class="dialog-col">
+              <label class="dialog-label">Remote</label>
+              <div class="dialog-display"><span><span class="codicon codicon-cloud"></span>${escapeHtml(upstreamTarget)}</span><span style="color:var(--ig-fg-dim);font-size:10px">${escapeHtml(remote)}</span></div>
+            </div>
+          </div>
+          <div>
+            <div class="dialog-section-title">
+              <span>Commits to push</span>
+              <span class="accent-count">${commits.length}</span>
+            </div>
+            ${commits.length === 0
+              ? '<div class="empty-state" style="padding:14px;border:1px solid var(--ig-border-soft);border-radius:4px">No commits to push</div>'
+              : `<div class="dialog-list">
+                  ${commits
+                    .map(
+                      (c) => `
+                    <div class="dialog-list-row">
+                      <span class="dialog-list-hash">${c.shortHash}</span>
+                      <span class="dialog-list-text">${escapeHtml(c.subject)}</span>
+                    </div>
+                  `,
+                    )
+                    .join("")}
+                </div>`}
+          </div>
+          <label class="dialog-checkbox">
+            <input type="checkbox" id="push-force"> Force push <span style="color:var(--ig-fg-muted);font-size:11px;margin-left:4px">(use with caution)</span>
+          </label>
+          <label class="dialog-checkbox">
+            <input type="checkbox" id="push-set-upstream" ${needsUpstream ? "checked" : ""}> Set upstream
+          </label>
         </div>
-        <label class="push-option">
-          <input type="checkbox" id="push-force"> Force push
-        </label>
-        <label class="push-option">
-          <input type="checkbox" id="push-set-upstream" ${needsUpstream ? "checked" : ""}> Set upstream
-        </label>
       </div>
       <div class="modal-footer">
         <button class="btn btn-primary" id="btn-exec-push" ${commits.length === 0 ? "disabled" : ""}>Push</button>
@@ -3269,33 +3571,39 @@ function showRemotesDialog(): void {
         <button class="icon-btn" id="btn-close-remotes"><span class="codicon codicon-close"></span></button>
       </div>
       <div class="modal-body">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
-          <div style="font-size:12px;opacity:0.75">Configure fetch and push remotes for this repository.</div>
-          <button class="btn btn-primary" id="btn-add-remote">Add Remote</button>
-        </div>
-        <div style="display:flex;flex-direction:column;gap:10px">
-          ${state.remotes.length === 0
-            ? '<div class="empty-state">No remotes configured</div>'
-            : state.remotes
-                .map(
-                  (remote) => `
-              <div class="stash-section" data-remote-name="${escapeHtml(remote.name)}">
-                <div class="section-header" style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px">
-                  <div style="min-width:0;flex:1">
-                    <div style="font-weight:600">${escapeHtml(remote.name)}</div>
-                    <div style="font-size:12px;opacity:0.7;margin-top:4px">Fetch: ${escapeHtml(remote.fetchUrl)}</div>
-                    <div style="font-size:12px;opacity:0.7;margin-top:2px">Push: ${escapeHtml(remote.pushUrl)}</div>
-                  </div>
-                  <div style="display:flex;gap:6px;flex-shrink:0">
-                    <button class="btn remote-rename-btn" data-remote-name="${escapeHtml(remote.name)}">Rename</button>
-                    <button class="btn remote-url-btn" data-remote-name="${escapeHtml(remote.name)}">Change URL</button>
-                    <button class="btn remote-remove-btn" data-remote-name="${escapeHtml(remote.name)}">Remove</button>
-                  </div>
-                </div>
-              </div>
-            `,
-                )
-                .join("")}
+        <div class="dialog-stack">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <div class="dialog-hint" style="margin:0">Configure fetch and push remotes for this repository.</div>
+            <button class="btn btn-primary" id="btn-add-remote">Add Remote</button>
+          </div>
+          <div>
+            <div class="dialog-section-title">
+              <span>Remotes</span>
+              <span class="accent-count">${state.remotes.length}</span>
+            </div>
+            ${state.remotes.length === 0
+              ? '<div class="empty-state" style="padding:14px;border:1px solid var(--ig-border-soft);border-radius:4px">No remotes configured</div>'
+              : `<div class="dialog-list">
+                  ${state.remotes
+                    .map(
+                      (remote) => `
+                    <div class="dialog-list-row" data-remote-name="${escapeHtml(remote.name)}" style="height:auto;padding:10px 12px;align-items:flex-start">
+                      <div style="min-width:0;flex:1;display:flex;flex-direction:column;gap:2px">
+                        <div style="font-weight:600;color:var(--ig-fg)">${escapeHtml(remote.name)}</div>
+                        <div style="font-size:11.5px;color:var(--ig-fg-muted);font-family:var(--ig-font-mono)">Fetch: ${escapeHtml(remote.fetchUrl)}</div>
+                        <div style="font-size:11.5px;color:var(--ig-fg-muted);font-family:var(--ig-font-mono)">Push: ${escapeHtml(remote.pushUrl)}</div>
+                      </div>
+                      <div style="display:flex;gap:6px;flex-shrink:0">
+                        <button class="btn remote-rename-btn" data-remote-name="${escapeHtml(remote.name)}">Rename</button>
+                        <button class="btn remote-url-btn" data-remote-name="${escapeHtml(remote.name)}">Change URL</button>
+                        <button class="btn remote-remove-btn" data-remote-name="${escapeHtml(remote.name)}">Remove</button>
+                      </div>
+                    </div>
+                  `,
+                    )
+                    .join("")}
+                </div>`}
+          </div>
         </div>
       </div>
       <div class="modal-footer">
@@ -3478,15 +3786,16 @@ function showGpgConfigInfo(signCommits: boolean, signingKey: string): void {
         <span>GPG Signing Configuration</span>
         <button class="modal-close" id="btn-close-gpg">×</button>
       </div>
-      <div class="modal-body" style="padding:12px">
-        <div style="margin-bottom:8px">
-          <label>
+      <div class="modal-body">
+        <div class="dialog-stack">
+          <label class="dialog-checkbox">
             <input type="checkbox" id="gpg-sign-commits" ${signCommits ? "checked" : ""}> Sign commits by default
           </label>
-        </div>
-        <div style="margin-bottom:8px">
-          <label>Signing Key:</label>
-          <input type="text" id="gpg-signing-key" value="${signingKey}" style="width:100%;box-sizing:border-box;margin-top:4px;background:var(--vscode-input-background);color:var(--vscode-input-foreground);border:1px solid var(--vscode-input-border);padding:4px 6px" placeholder="GPG key ID">
+          <div>
+            <label class="dialog-label" for="gpg-signing-key">Signing Key</label>
+            <input type="text" id="gpg-signing-key" class="dialog-input" value="${signingKey}" placeholder="GPG key ID">
+            <div class="dialog-hint">Long-form GPG key ID used to sign commits and tags.</div>
+          </div>
         </div>
       </div>
       <div class="modal-footer">
@@ -3529,21 +3838,31 @@ function showSubmodulesInfo(
         <span>Submodules (${submodules.length})</span>
         <button class="modal-close" id="btn-close-submodules">×</button>
       </div>
-      <div class="modal-body" style="padding:8px;overflow-y:auto;max-height:280px">
-        ${
-          submodules.length === 0
-            ? "<p style='padding:8px;opacity:0.7'>No submodules found</p>"
-            : submodules
-                .map(
-                  (s) => `
-            <div style="padding:4px 8px;border-bottom:1px solid var(--vscode-widget-border)">
-              <strong>${s.name}</strong>
-              <span style="opacity:0.6;margin-left:8px">${s.hash.substring(0, 8)}</span>
+      <div class="modal-body">
+        <div class="dialog-stack">
+          <div>
+            <div class="dialog-section-title">
+              <span>Submodules</span>
+              <span class="accent-count">${submodules.length}</span>
             </div>
-          `,
-                )
-                .join("")
-        }
+            ${
+              submodules.length === 0
+                ? '<div class="empty-state" style="padding:14px;border:1px solid var(--ig-border-soft);border-radius:4px">No submodules found</div>'
+                : `<div class="dialog-list">
+                    ${submodules
+                      .map(
+                        (s) => `
+                      <div class="dialog-list-row">
+                        <span class="dialog-list-text">${escapeHtml(s.name)}</span>
+                        <span class="dialog-list-hash">${s.hash.substring(0, 8)}</span>
+                      </div>
+                    `,
+                      )
+                      .join("")}
+                  </div>`
+            }
+          </div>
+        </div>
       </div>
       <div class="modal-footer">
         <button class="btn btn-primary" id="btn-update-submodules">Update All</button>
@@ -3587,40 +3906,50 @@ function showWorktreesInfo(
         <span>Worktrees (${worktrees.length})</span>
         <button class="modal-close" id="btn-close-wt">×</button>
       </div>
-      <div class="modal-body" style="padding:8px;overflow-y:auto;max-height:280px">
-        ${worktrees
-          .map(
-            (wt) => {
-              const branchLabel = wt.isMain
-                ? "(main worktree)"
-                : wt.branch || (wt.detached ? "(detached)" : "(unknown)");
-              const meta = [
-                wt.locked ? `locked${wt.lockedReason ? `: ${wt.lockedReason}` : ""}` : "",
-                wt.prunable
-                  ? `prunable${wt.prunableReason ? `: ${wt.prunableReason}` : ""}`
-                  : "",
-              ]
-                .filter(Boolean)
-                .join(" | ");
-              const removeDisabled = wt.isMain || wt.locked;
-              const removeTitle = wt.isMain
-                ? "Main worktree cannot be removed here"
-                : wt.locked
-                  ? `Locked worktree${wt.lockedReason ? `: ${wt.lockedReason}` : ""}`
-                  : "Remove";
-              return `
-          <div style="padding:4px 8px;border-bottom:1px solid var(--vscode-widget-border);display:flex;justify-content:space-between;align-items:center">
-            <div>
-              <div><strong>${escapeHtml(branchLabel)}</strong></div>
-              <div style="opacity:0.6;font-size:11px">${wt.path}</div>
-              ${meta ? `<div style="opacity:0.75;font-size:11px;margin-top:2px">${escapeHtml(meta)}</div>` : ""}
+      <div class="modal-body">
+        <div class="dialog-stack">
+          <div>
+            <div class="dialog-section-title">
+              <span>Worktrees</span>
+              <span class="accent-count">${worktrees.length}</span>
             </div>
-            <button class="btn btn-remove-wt" data-path="${wt.path}" title="${escapeHtml(removeTitle)}" style="padding:2px 6px" ${removeDisabled ? "disabled" : ""}>×</button>
+            <div class="dialog-list">
+              ${worktrees
+                .map(
+                  (wt) => {
+                    const branchLabel = wt.isMain
+                      ? "(main worktree)"
+                      : wt.branch || (wt.detached ? "(detached)" : "(unknown)");
+                    const meta = [
+                      wt.locked ? `locked${wt.lockedReason ? `: ${wt.lockedReason}` : ""}` : "",
+                      wt.prunable
+                        ? `prunable${wt.prunableReason ? `: ${wt.prunableReason}` : ""}`
+                        : "",
+                    ]
+                      .filter(Boolean)
+                      .join(" | ");
+                    const removeDisabled = wt.isMain || wt.locked;
+                    const removeTitle = wt.isMain
+                      ? "Main worktree cannot be removed here"
+                      : wt.locked
+                        ? `Locked worktree${wt.lockedReason ? `: ${wt.lockedReason}` : ""}`
+                        : "Remove";
+                    return `
+                <div class="dialog-list-row" style="height:auto;padding:8px 12px;align-items:flex-start">
+                  <div style="flex:1;min-width:0;display:flex;flex-direction:column;gap:2px">
+                    <div style="font-weight:600;color:var(--ig-fg)">${escapeHtml(branchLabel)}</div>
+                    <div style="font-size:11px;color:var(--ig-fg-muted);font-family:var(--ig-font-mono);overflow:hidden;text-overflow:ellipsis">${escapeHtml(wt.path)}</div>
+                    ${meta ? `<div style="font-size:11px;color:var(--ig-fg-muted)">${escapeHtml(meta)}</div>` : ""}
+                  </div>
+                  <button class="btn btn-remove-wt" data-path="${wt.path}" title="${escapeHtml(removeTitle)}" style="padding:2px 8px;flex-shrink:0" ${removeDisabled ? "disabled" : ""}>×</button>
+                </div>
+              `;
+                  },
+                )
+                .join("")}
+            </div>
           </div>
-        `;
-            },
-          )
-          .join("")}
+        </div>
       </div>
       <div class="modal-footer">
         <button class="btn" id="btn-close-wt2">Close</button>
@@ -3656,8 +3985,8 @@ function showBisectOutput(output: string): void {
         <span>Bisect Output</span>
         <button class="modal-close" id="btn-close-bisect">×</button>
       </div>
-      <div class="modal-body" style="padding:8px">
-        <pre style="white-space:pre-wrap;font-family:var(--vscode-editor-font-family);font-size:12px;max-height:300px;overflow-y:auto">${output}</pre>
+      <div class="modal-body">
+        <pre class="dialog-pre">${output}</pre>
       </div>
       <div class="modal-footer">
         <button class="btn btn-primary" id="btn-bisect-good">Good</button>
@@ -3735,25 +4064,27 @@ function showMergeOptionsDialog(branchName: string): void {
         <span>Merge '${escapeHtml(branchName)}' into Current Branch</span>
         <button class="modal-close" id="btn-close-merge-opts">×</button>
       </div>
-      <div class="modal-body" style="padding:12px;display:flex;flex-direction:column;gap:10px">
-        <div>
-          <label style="display:block;margin-bottom:4px;font-size:12px">Strategy</label>
-          <select id="merge-strategy" style="width:100%;background:var(--vscode-input-background);color:var(--vscode-input-foreground);border:1px solid var(--vscode-input-border);padding:4px 6px">
-            <option value="default">Default (Fast-forward if possible)</option>
-            <option value="no-ff">No Fast-Forward (--no-ff)</option>
-            <option value="squash">Squash (--squash)</option>
-            <option value="ff-only">Fast-Forward Only (--ff-only)</option>
-          </select>
+      <div class="modal-body">
+        <div class="dialog-stack">
+          <div>
+            <label class="dialog-label" for="merge-strategy">Strategy</label>
+            <select id="merge-strategy" class="dialog-input" style="font-family:var(--ig-font-ui)">
+              <option value="default">Default (Fast-forward if possible)</option>
+              <option value="no-ff">No Fast-Forward (--no-ff)</option>
+              <option value="squash">Squash (--squash)</option>
+              <option value="ff-only">Fast-Forward Only (--ff-only)</option>
+            </select>
+          </div>
+          <label class="dialog-checkbox">
+            <input type="checkbox" id="merge-no-commit"> No Commit (--no-commit, stage only)
+          </label>
+          <label class="dialog-checkbox">
+            <input type="checkbox" id="merge-no-verify"> Skip Hooks (--no-verify)
+          </label>
+          <label class="dialog-checkbox">
+            <input type="checkbox" id="merge-allow-unrelated"> Allow Unrelated Histories
+          </label>
         </div>
-        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:12px">
-          <input type="checkbox" id="merge-no-commit"> No Commit (--no-commit, stage only)
-        </label>
-        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:12px">
-          <input type="checkbox" id="merge-no-verify"> Skip Hooks (--no-verify)
-        </label>
-        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:12px">
-          <input type="checkbox" id="merge-allow-unrelated"> Allow Unrelated Histories
-        </label>
       </div>
       <div class="modal-footer">
         <button class="btn btn-primary" id="btn-do-merge">Merge</button>
@@ -3801,12 +4132,18 @@ function showMergeBranchPicker(): void {
         <span>Select Branch to Merge</span>
         <button class="modal-close" id="btn-close-merge-picker">×</button>
       </div>
-      <div class="modal-body" style="padding:12px">
-        <select id="merge-branch-picker" style="width:100%;background:var(--vscode-input-background);color:var(--vscode-input-foreground);border:1px solid var(--vscode-input-border);padding:4px 6px">
-          ${mergeCandidates
-            .map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`)
-            .join("")}
-        </select>
+      <div class="modal-body">
+        <div class="dialog-stack">
+          <div>
+            <label class="dialog-label" for="merge-branch-picker">Branch to merge</label>
+            <select id="merge-branch-picker" class="dialog-input">
+              ${mergeCandidates
+                .map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`)
+                .join("")}
+            </select>
+            <div class="dialog-hint">The selected branch will be merged into <code>${escapeHtml(state.currentBranch || "")}</code>.</div>
+          </div>
+        </div>
       </div>
       <div class="modal-footer">
         <button class="btn btn-primary" id="btn-confirm-merge-picker">Next</button>
@@ -3847,11 +4184,16 @@ function showCherryBranchPicker(branchNames: string[]): void {
         <span>Highlight Cherry-Picked Commits</span>
         <button class="modal-close" id="btn-close-cherry-picker">×</button>
       </div>
-      <div class="modal-body" style="padding:12px">
-        <label style="display:block;margin-bottom:6px;font-size:12px">Compare current branch against:</label>
-        <select id="cherry-branch-select" style="width:100%;background:var(--vscode-input-background);color:var(--vscode-input-foreground);border:1px solid var(--vscode-input-border);padding:4px 6px">
-          ${branchNames.map((b) => `<option value="${escapeHtml(b)}">${escapeHtml(b)}</option>`).join("")}
-        </select>
+      <div class="modal-body">
+        <div class="dialog-stack">
+          <div>
+            <label class="dialog-label" for="cherry-branch-select">Compare current branch against</label>
+            <select id="cherry-branch-select" class="dialog-input">
+              ${branchNames.map((b) => `<option value="${escapeHtml(b)}">${escapeHtml(b)}</option>`).join("")}
+            </select>
+            <div class="dialog-hint">Commits already cherry-picked from the selected branch will be highlighted in the log.</div>
+          </div>
+        </div>
       </div>
       <div class="modal-footer">
         <button class="btn btn-primary" id="btn-apply-cherry">Highlight</button>

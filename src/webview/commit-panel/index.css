@@ -1372,6 +1372,8 @@ body.vscode-light .modal-dialog {
   position: fixed;
   z-index: 1000;
   min-width: 200px;
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
   background: var(--ig-panel);
   border: 1px solid var(--ig-border);
   border-radius: 5px;
@@ -1405,6 +1407,115 @@ body.vscode-light .context-menu {
   height: 1px;
   margin: 4px 0;
   background: var(--ig-border-soft);
+}
+
+.context-menu-header {
+  padding: 8px 12px 6px;
+  border-bottom: 1px solid var(--ig-border-soft);
+  margin-bottom: 4px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.context-menu-header.vertical {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0;
+}
+.context-menu-header .hash-badge {
+  font-family: var(--ig-font-mono);
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 3px;
+  background: var(--ig-accent-soft);
+  color: var(--ig-accent);
+  flex-shrink: 0;
+}
+.context-menu-header .header-subject {
+  font-size: 11.5px;
+  color: var(--ig-fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+.context-menu-header .header-caption {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--ig-fg-dim);
+}
+.context-menu-header .header-branch {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ig-fg);
+  font-family: var(--ig-font-mono);
+  margin-top: 2px;
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.context-menu-group-title {
+  padding: 8px 12px 4px;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--ig-fg-dim);
+}
+.context-menu-item .menu-icon {
+  width: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ig-fg-muted);
+  font-size: 13px;
+  flex-shrink: 0;
+}
+.context-menu-item .menu-icon .codicon {
+  font-size: 14px;
+}
+.context-menu-header .header-branch .codicon {
+  font-size: 13px;
+  margin-right: 6px;
+  vertical-align: -2px;
+}
+.context-menu-item .menu-label {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.context-menu-item .menu-kbd {
+  font-family: var(--ig-font-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.02em;
+  color: var(--ig-fg-dim);
+  margin-left: 8px;
+}
+.context-menu-item .menu-arrow {
+  color: var(--ig-fg-dim);
+  font-size: 10px;
+}
+.context-menu-item.danger {
+  color: var(--ig-del);
+}
+.context-menu-item.danger .menu-icon {
+  color: var(--ig-del);
+}
+.context-menu-item:hover .menu-icon,
+.context-menu-item:hover .menu-kbd,
+.context-menu-item:hover .menu-arrow {
+  color: var(--ig-sel-fg);
+}
+.context-menu-item.danger:hover {
+  background: var(--ig-del-soft);
+  color: var(--ig-del);
+}
+.context-menu-item.danger:hover .menu-icon {
+  color: var(--ig-del);
 }
 
 /* ── Error toast ─────────────────────────────────────────────── */

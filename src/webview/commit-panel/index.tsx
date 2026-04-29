@@ -651,9 +651,15 @@ function renderFileLists(): void {
       const cl = state.changelists.find((c) => c.id === clId);
       if (!cl) return;
 
-      const items: { label: string; action: () => void }[] = [
+      const items: MenuItem[] = [
+        {
+          label: "New Changelist...",
+          icon: "+",
+          action: () => vscode.postMessage({ type: "new-changelist-dialog" }),
+        },
         {
           label: "Rename...",
+          icon: "✎",
           action: () =>
             vscode.postMessage({ type: "edit-changelist-dialog", id: clId }),
         },
@@ -664,14 +670,22 @@ function renderFileLists(): void {
             label: "Set as Default",
             action: () => vscode.postMessage({ type: "set-default-changelist", id: clId }),
           },
+          { kind: "separator" },
           {
-            label: "Delete",
+            label: "Remove",
+            icon: "✕",
+            danger: true,
             action: () =>
               vscode.postMessage({ type: "delete-changelist-dialog", id: clId }),
           },
         );
       }
-      showContextMenu((e as MouseEvent).clientX, (e as MouseEvent).clientY, items);
+      showContextMenu(
+        (e as MouseEvent).clientX,
+        (e as MouseEvent).clientY,
+        items,
+        { caption: "Changelist", branch: cl.name },
+      );
     });
 
     // Drag-over / drop onto changelist header → move file to this changelist
@@ -1533,17 +1547,21 @@ function showFileContextMenu(
     cl.files.includes(filePath),
   );
 
-  const items: { label: string; action: () => void }[] = [];
+  const items: MenuItem[] = [];
 
   // ── Commit / Rollback / Move to Another Changelist ──
+  items.push({ kind: "group", label: "Apply" });
   items.push({
     label: "Commit File...",
+    icon: "↥",
     action: () =>
       vscode.postMessage({ type: "commit-file-dialog", path: filePath }),
   });
 
   items.push({
     label: "Rollback...",
+    icon: "↶",
+    danger: true,
     action: () =>
       vscode.postMessage({ type: "rollback-file-dialog", path: filePath }),
   });
@@ -1564,25 +1582,30 @@ function showFileContextMenu(
   }
 
   // ── Show Diff / Jump to Source ──
-  items.push({ label: "─", action: () => {} });
+  items.push({ kind: "separator" });
+  items.push({ kind: "group", label: "Compare" });
 
   items.push({
     label: "Show Diff",
+    icon: "⇆",
     action: () =>
       vscode.postMessage(buildCommitPanelDiffMessage(filePath, isStaged)),
   });
 
   items.push({
     label: "Jump to Source",
+    icon: "→",
     action: () =>
       vscode.postMessage({ type: "open-file-in-editor", path: filePath }),
   });
 
   // ── Delete / Add to VCS ──
-  items.push({ label: "─", action: () => {} });
+  items.push({ kind: "separator" });
 
   items.push({
     label: "Delete...",
+    icon: "✕",
+    danger: true,
     action: () =>
       vscode.postMessage({ type: "delete-file", path: filePath }),
   });
@@ -1590,13 +1613,15 @@ function showFileContextMenu(
   if (isUntracked) {
     items.push({
       label: "Add to VCS",
+      icon: "+",
       action: () => vscode.postMessage({ type: "stage-file", path: filePath }),
     });
   }
 
   // ── Conflict resolution ──
   if (isConflicted) {
-    items.push({ label: "─", action: () => {} });
+    items.push({ kind: "separator" });
+    items.push({ kind: "group", label: "Conflict" });
     items.push({
       label: "Accept Theirs",
       action: () =>
@@ -1610,16 +1635,19 @@ function showFileContextMenu(
   }
 
   // ── Changelist / Patch / Shelve ──
-  items.push({ label: "─", action: () => {} });
+  items.push({ kind: "separator" });
+  items.push({ kind: "group", label: "Changelist" });
 
   items.push({
     label: "New Changelist...",
+    icon: "+",
     action: () => vscode.postMessage({ type: "new-changelist-dialog" }),
   });
 
   if (currentChangelist) {
     items.push({
       label: "Edit Changelist...",
+      icon: "✎",
       action: () =>
         vscode.postMessage({
           type: "edit-changelist-dialog",
@@ -1627,6 +1655,9 @@ function showFileContextMenu(
         }),
     });
   }
+
+  items.push({ kind: "separator" });
+  items.push({ kind: "group", label: "Patch" });
 
   items.push({
     label: "Create Patch from Local Changes...",
@@ -1641,6 +1672,7 @@ function showFileContextMenu(
 
   items.push({
     label: "Copy as Patch to Clipboard",
+    icon: "⧉",
     action: () =>
       vscode.postMessage({
         type: "create-patch",
@@ -1650,7 +1682,8 @@ function showFileContextMenu(
       }),
   });
 
-  items.push({ label: "─", action: () => {} });
+  items.push({ kind: "separator" });
+  items.push({ kind: "group", label: "Shelve" });
 
   items.push({
     label: "Shelve Changes...",
@@ -1677,7 +1710,7 @@ function showFileContextMenu(
   });
 
   // ── Refresh ──
-  items.push({ label: "─", action: () => {} });
+  items.push({ kind: "separator" });
 
   items.push({
     label: "Refresh",
@@ -1687,38 +1720,208 @@ function showFileContextMenu(
   // Suppress unused warning
   void isAdded;
 
-  showContextMenu(e.clientX, e.clientY, items);
+  const statusCaption = status ? status.toUpperCase() : "FILE";
+  showContextMenu(e.clientX, e.clientY, items, {
+    caption: statusCaption,
+    branch: filePath,
+  });
+}
+
+type MenuItem =
+  | {
+      kind?: "item";
+      label: string;
+      icon?: string;
+      kbd?: string;
+      danger?: boolean;
+      submenuArrow?: boolean;
+      action: () => void;
+    }
+  | { kind: "separator" }
+  | { kind: "group"; label: string };
+
+type MenuHeader = {
+  hash?: string;
+  subject?: string;
+  branch?: string;
+  caption?: string;
+};
+
+type LegacyMenuItem = { label: string; action: () => void };
+
+// Map menu unicode glyphs onto VS Code codicons. Falls back to raw glyph.
+const GLYPH_TO_CODICON: Record<string, string> = {
+  "↧": "arrow-circle-down",
+  "↥": "arrow-circle-up",
+  "↑": "arrow-up",
+  "+": "add",
+  "✎": "edit",
+  "✕": "trash",
+  "⤳": "git-merge",
+  "↻": "sync",
+  "⇆": "git-compare",
+  "⌘": "git-pull-request-create",
+  "⧉": "copy",
+  "⌶": "comment",
+  "↶": "discard",
+  "→": "arrow-right",
+  "⌖": "target",
+  "⎇": "git-branch",
+  "⇡": "cloud",
+  "▷": "tag",
+};
+
+function iconToHtml(icon: string | undefined): string {
+  if (!icon) return "";
+  const codicon = GLYPH_TO_CODICON[icon];
+  if (codicon) return `<span class="codicon codicon-${codicon}"></span>`;
+  return escapeHtml(icon);
+}
+
+function glyphPrefixToHtml(value: string): string {
+  const m = value.match(/^([⎇⇡▷↧↥↑↶⌶⧉⇆⌘+✎✕⤳↻→⌖])\s*(.*)$/);
+  if (m && GLYPH_TO_CODICON[m[1]]) {
+    return `<span class="codicon codicon-${GLYPH_TO_CODICON[m[1]]}"></span>${escapeHtml(m[2])}`;
+  }
+  return escapeHtml(value);
 }
 
 function showContextMenu(
   x: number,
   y: number,
-  items: { label: string; action: () => void }[],
+  items: (MenuItem | LegacyMenuItem)[],
+  header?: MenuHeader,
 ): void {
   const menu = document.createElement("div");
   menu.className = "context-menu";
   menu.style.left = `${x}px`;
   menu.style.top = `${y}px`;
 
+  if (header) {
+    const headerEl = document.createElement("div");
+    headerEl.className = "context-menu-header";
+    if (header.hash || header.subject) {
+      if (header.hash) {
+        const badge = document.createElement("span");
+        badge.className = "hash-badge";
+        badge.textContent = header.hash;
+        headerEl.appendChild(badge);
+      }
+      if (header.subject) {
+        const subj = document.createElement("span");
+        subj.className = "header-subject";
+        subj.textContent = header.subject;
+        headerEl.appendChild(subj);
+      }
+    } else if (header.caption || header.branch) {
+      headerEl.classList.add("vertical");
+      if (header.caption) {
+        const cap = document.createElement("div");
+        cap.className = "header-caption";
+        cap.textContent = header.caption;
+        headerEl.appendChild(cap);
+      }
+      if (header.branch) {
+        const br = document.createElement("div");
+        br.className = "header-branch";
+        br.innerHTML = glyphPrefixToHtml(header.branch);
+        headerEl.appendChild(br);
+      }
+    }
+    menu.appendChild(headerEl);
+  }
+
   for (const item of items) {
-    if (item.label === "─") {
+    if ("kind" in item && item.kind === "separator") {
       const sep = document.createElement("div");
       sep.className = "context-menu-separator";
       menu.appendChild(sep);
-    } else {
-      const el = document.createElement("div");
-      el.className = "context-menu-item";
-      el.textContent = item.label;
-      el.addEventListener("click", () => {
-        removeContextMenu();
-        item.action();
-      });
-      menu.appendChild(el);
+      continue;
     }
+    if ("kind" in item && item.kind === "group") {
+      const g = document.createElement("div");
+      g.className = "context-menu-group-title";
+      g.textContent = item.label;
+      menu.appendChild(g);
+      continue;
+    }
+    if (!("kind" in item) && (item as LegacyMenuItem).label === "─") {
+      const sep = document.createElement("div");
+      sep.className = "context-menu-separator";
+      menu.appendChild(sep);
+      continue;
+    }
+    const it = item as Extract<MenuItem, { action: () => void }> | LegacyMenuItem;
+    const isExtended = "kind" in it || "icon" in it || "kbd" in it || "danger" in it || "submenuArrow" in it;
+    const danger = isExtended && (it as { danger?: boolean }).danger === true;
+    const icon = isExtended ? (it as { icon?: string }).icon : undefined;
+    const kbd = isExtended ? (it as { kbd?: string }).kbd : undefined;
+    const submenuArrow = isExtended
+      ? (it as { submenuArrow?: boolean }).submenuArrow === true
+      : false;
+
+    const el = document.createElement("div");
+    el.className = "context-menu-item" + (danger ? " danger" : "");
+
+    const iconSpan = document.createElement("span");
+    iconSpan.className = "menu-icon";
+    iconSpan.innerHTML = iconToHtml(icon);
+    el.appendChild(iconSpan);
+
+    const labelSpan = document.createElement("span");
+    labelSpan.className = "menu-label";
+    labelSpan.textContent = it.label;
+    el.appendChild(labelSpan);
+
+    if (kbd) {
+      const kbdSpan = document.createElement("span");
+      kbdSpan.className = "menu-kbd";
+      kbdSpan.textContent = kbd;
+      el.appendChild(kbdSpan);
+    }
+
+    if (submenuArrow) {
+      const arrow = document.createElement("span");
+      arrow.className = "menu-arrow";
+      arrow.textContent = "›";
+      el.appendChild(arrow);
+    }
+
+    el.addEventListener("click", () => {
+      removeContextMenu();
+      it.action();
+    });
+    menu.appendChild(el);
   }
 
   document.body.appendChild(menu);
+  clampContextMenuToViewport(menu, x, y);
   document.addEventListener("click", removeContextMenu, { once: true });
+}
+
+function clampContextMenuToViewport(
+  menu: HTMLElement,
+  clickX: number,
+  clickY: number,
+): void {
+  const margin = 4;
+  const vw = document.documentElement.clientWidth;
+  const vh = document.documentElement.clientHeight;
+  const r = menu.getBoundingClientRect();
+  let nx = clickX;
+  let ny = clickY;
+  if (nx + r.width + margin > vw) {
+    nx = Math.max(margin, clickX - r.width);
+  }
+  if (ny + r.height + margin > vh) {
+    if (clickY - r.height >= margin) {
+      ny = clickY - r.height;
+    } else {
+      ny = Math.max(margin, vh - r.height - margin);
+    }
+  }
+  menu.style.left = `${nx}px`;
+  menu.style.top = `${ny}px`;
 }
 
 function removeContextMenu(): void {
@@ -1921,26 +2124,36 @@ function buildCommitPanelDiffMessage(filePath: string, isStaged: boolean) {
 
 function showShelfContextMenu(e: MouseEvent, id: string): void {
   removeContextMenu();
-  const items = [
+  const items: MenuItem[] = [
+    { kind: "group", label: "Apply" },
     {
       label: "Apply Shelf",
+      icon: "↧",
       action: () => vscode.postMessage({ type: "apply-shelf", id }),
     },
     {
       label: "Unshelve",
+      icon: "↥",
       action: () => vscode.postMessage({ type: "unshelve", id }),
     },
-    { label: "─", action: () => {} },
+    { kind: "separator" },
+    { kind: "group", label: "Manage" },
     {
       label: "Rename Shelf...",
+      icon: "✎",
       action: () => vscode.postMessage({ type: "rename-shelf-dialog", id }),
     },
     {
       label: "Delete Shelf",
+      icon: "✕",
+      danger: true,
       action: () => vscode.postMessage({ type: "delete-shelf-dialog", id }),
     },
   ];
-  showContextMenu(e.clientX, e.clientY, items);
+  showContextMenu(e.clientX, e.clientY, items, {
+    caption: "Shelf",
+    branch: id,
+  });
 }
 
 function setupFocusTracking(): void {
