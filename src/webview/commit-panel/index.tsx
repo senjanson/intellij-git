@@ -250,6 +250,30 @@ function render(): void {
   setupEventHandlers();
 }
 
+// Build the tracked-file list: merge staged + unstaged-tracked by path
+// (a partially staged file appears in both `state.staged` and `state.unstaged`
+// — show it once and treat it as staged so the commit checkbox reflects that
+// at least some of its content will go into the commit), then sort by path.
+//
+// Sorting matters: without it the rendered order is "all staged, then all
+// unstaged", which means clicking a file's checkbox makes the row jump to a
+// different position on re-render — visually it looks like the clicked row
+// didn't change and a different row toggled instead.
+function mergeTracked(
+  staged: FileChange[],
+  unstaged: FileChange[],
+): Array<FileChange & { __staged: boolean }> {
+  const map = new Map<string, FileChange & { __staged: boolean }>();
+  for (const f of unstaged) {
+    if (f.status === "untracked") continue;
+    map.set(f.path, { ...f, __staged: false });
+  }
+  for (const f of staged) {
+    map.set(f.path, { ...f, __staged: true });
+  }
+  return Array.from(map.values()).sort((a, b) => a.path.localeCompare(b.path));
+}
+
 // Move a file between `state.staged` and `state.unstaged` to reflect the
 // user's click intent before the backend round-trip completes. Eliminates
 // visual bouncing when rapid clicks or unrelated refreshes race with the
@@ -280,12 +304,8 @@ function renderFileLists(): void {
   // IntelliJ-style: single tree. Each file gets a checkbox — checked means
   // "will be included in next commit" (= staged). Tracked files (staged +
   // unstaged) are grouped together; untracked files go under "Unversioned Files".
-  const unstagedTracked = state.unstaged.filter((f) => f.status !== "untracked");
   const unstagedUntracked = state.unstaged.filter((f) => f.status === "untracked");
-  const tracked: Array<FileChange & { __staged: boolean }> = [
-    ...state.staged.map((f) => ({ ...f, __staged: true })),
-    ...unstagedTracked.map((f) => ({ ...f, __staged: false })),
-  ];
+  const tracked = mergeTracked(state.staged, state.unstaged);
 
   const changelists = state.changelists;
   const hasMultipleChangelists = changelists.length > 1;
@@ -296,12 +316,7 @@ function renderFileLists(): void {
   function getGroupFiles(
     groupId: string,
   ): Array<FileChange & { __staged: boolean }> {
-    const liveTracked: Array<FileChange & { __staged: boolean }> = [
-      ...state.staged.map((f) => ({ ...f, __staged: true })),
-      ...state.unstaged
-        .filter((f) => f.status !== "untracked")
-        .map((f) => ({ ...f, __staged: false })),
-    ];
+    const liveTracked = mergeTracked(state.staged, state.unstaged);
     const liveUntracked = state.unstaged.filter(
       (f) => f.status === "untracked",
     );

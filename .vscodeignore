@@ -10,3 +10,15 @@ esbuild.config.js
 tsconfig.json
 **/*.ts
 **/*.map
+.env
+.env.*
+**/.env
+**/.env.*
+.claude/**
+.cursor/**
+.github/**
+.tmp*/**
+dev/**
+scripts/**
+AGENTS.md
+~/

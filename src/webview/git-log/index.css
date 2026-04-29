@@ -1,4 +1,81 @@
-/* ── Reset & Base ── */
+/* ============================================================
+   IntelliJ Git — Git Log Panel
+   Visual redesign · cool neutral palette · flat outlined accents
+   ============================================================ */
+
+/* ── Design Tokens ───────────────────────────────────────────── */
+:root,
+body.vscode-dark,
+body.vscode-high-contrast:not(.vscode-high-contrast-light) {
+  --ig-bg: #1f2123;
+  --ig-panel: #26282b;
+  --ig-header: #2b2d30;
+  --ig-border: #34363a;
+  --ig-border-soft: #2d2f33;
+  --ig-fg: #dfe1e5;
+  --ig-fg-muted: #9ea1a8;
+  --ig-fg-dim: #6c707e;
+  --ig-accent: #3574f0;
+  --ig-accent-soft: rgba(53, 116, 240, 0.16);
+  --ig-sel-bg: #2e436e;
+  --ig-sel-fg: #ffffff;
+  --ig-hover: #2f3236;
+  --ig-add: #73be73;
+  --ig-add-soft: rgba(98, 180, 98, 0.14);
+  --ig-del: #d6636b;
+  --ig-del-soft: rgba(214, 99, 107, 0.14);
+  --ig-warn: #cfa45f;
+  --ig-info: #5e9bd6;
+  --ig-row-divider: rgba(255, 255, 255, 0.04);
+
+  --ig-lane-1: #5e9bd6;
+  --ig-lane-2: #73be73;
+  --ig-lane-3: #cfa45f;
+  --ig-lane-4: #b18cd6;
+  --ig-lane-5: #5fb8b3;
+  --ig-lane-6: #d6636b;
+}
+
+body.vscode-light,
+body.vscode-high-contrast-light {
+  --ig-bg: #f7f8fa;
+  --ig-panel: #ffffff;
+  --ig-header: #ebecf0;
+  --ig-border: #d9dadd;
+  --ig-border-soft: #e8e9eb;
+  --ig-fg: #1f2329;
+  --ig-fg-muted: #62656a;
+  --ig-fg-dim: #90939a;
+  --ig-accent: #2f6ad9;
+  --ig-accent-soft: rgba(47, 106, 217, 0.10);
+  --ig-sel-bg: #cfdef9;
+  --ig-sel-fg: #1f2329;
+  --ig-hover: #eef0f3;
+  --ig-add: #3a8c3a;
+  --ig-add-soft: rgba(80, 160, 80, 0.10);
+  --ig-del: #c43b43;
+  --ig-del-soft: rgba(214, 99, 107, 0.10);
+  --ig-warn: #a07520;
+  --ig-info: #2f6ad9;
+  --ig-row-divider: rgba(0, 0, 0, 0.05);
+
+  --ig-lane-1: #3478b8;
+  --ig-lane-2: #3e8b3e;
+  --ig-lane-3: #a07520;
+  --ig-lane-4: #7d52b0;
+  --ig-lane-5: #3d8a86;
+  --ig-lane-6: #b9343c;
+}
+
+/* Font stacks — Inter-style for UI, JetBrains Mono-style for code */
+:root {
+  --ig-font-ui: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI",
+    "PingFang SC", "Microsoft YaHei", Roboto, sans-serif;
+  --ig-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, "SF Mono",
+    Menlo, Consolas, "Liberation Mono", monospace;
+}
+
+/* ── Reset & Base ────────────────────────────────────────────── */
 * {
   margin: 0;
   padding: 0;
@@ -6,15 +83,14 @@
 }
 
 body {
-  font-family: var(
-    --vscode-editor-font-family,
-    "Menlo, Monaco, Courier New, monospace"
-  );
-  font-size: var(--vscode-editor-font-size, 13px);
-  color: var(--vscode-foreground);
-  background: var(--vscode-panel-background, var(--vscode-editor-background));
+  font-family: var(--ig-font-ui);
+  font-size: 12px;
+  color: var(--ig-fg);
+  background: var(--ig-bg);
   overflow: hidden;
   height: 100vh;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
 
 #root {
@@ -29,68 +105,83 @@ body {
   height: 100%;
 }
 
+/* ── Window Header (tabs row) ────────────────────────────────── */
 .toolwindow-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  height: 28px;
   min-height: 28px;
-  padding: 0 4px 0 8px;
-  border-bottom: 1px solid
-    var(--vscode-panel-border, var(--vscode-editorGroup-border));
-  background: color-mix(
-    in srgb,
-    var(--vscode-panel-background, var(--vscode-editor-background)) 92%,
-    var(
-        --vscode-editorGroupHeader-tabsBackground,
-        var(--vscode-editor-background)
-      )
-      8%
-  );
+  padding: 0 4px 0 4px;
+  background: var(--ig-header);
+  border-bottom: 1px solid var(--ig-border);
+  flex-shrink: 0;
 }
 
 .toolwindow-tabs {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 0;
   min-width: 0;
+  height: 28px;
 }
 
 .header-tab,
 .header-subtab {
   border: none;
   background: transparent;
-  color: var(--vscode-foreground);
-  font: inherit;
-  cursor: default;
+  color: var(--ig-fg-muted);
+  font-family: inherit;
+  cursor: pointer;
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
 }
 
 .header-tab {
-  font-size: 11px;
-  opacity: 0.7;
-  padding: 2px 6px;
+  padding: 0 10px;
+  font-size: 11.5px;
+  font-weight: 400;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+}
+
+.header-tab.active {
+  color: var(--ig-fg);
+  font-weight: 600;
+  border-bottom-color: var(--ig-accent);
+}
+
+.header-tab:hover {
+  color: var(--ig-fg);
 }
 
 .header-subtab {
-  padding: 3px 8px;
-  border-radius: 3px 3px 0 0;
+  padding: 0 10px;
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 400;
+  border-radius: 0;
+  border-bottom: 2px solid transparent;
 }
 
 .header-subtab.active {
-  background: var(
-    --vscode-tab-activeBackground,
-    var(--vscode-editor-background)
-  );
-  box-shadow: inset 0 -2px 0 var(--vscode-focusBorder);
-  color: var(--vscode-tab-activeForeground, var(--vscode-foreground));
+  color: var(--ig-fg);
+  font-weight: 600;
+  background: transparent;
+  box-shadow: none;
+  border-bottom-color: var(--ig-accent);
+}
+
+.header-subtab:hover {
+  color: var(--ig-fg);
 }
 
 .header-divider {
   width: 1px;
   height: 14px;
-  background: var(--vscode-panel-border, var(--vscode-editorGroup-border));
-  opacity: 0.8;
+  background: var(--ig-border);
+  margin: 0 4px;
+  opacity: 1;
 }
 
 .toolwindow-actions {
@@ -99,37 +190,36 @@ body {
   gap: 0;
 }
 
-/* ── Three-Column Layout ── */
+/* ── Three-column layout ─────────────────────────────────────── */
 .git-log-container {
   display: flex;
   flex: 1;
   height: 100%;
   overflow: hidden;
+  background: var(--ig-bg);
 }
 
-/* ── Branch Panel (Left) ── */
+/* ── Branch Panel (Left) ─────────────────────────────────────── */
 .branch-panel {
-  width: 200px;
-  min-width: 130px;
+  width: 220px;
+  min-width: 140px;
   max-width: 380px;
   display: flex;
   flex-direction: column;
-  border-right: 1px solid
-    var(--vscode-panel-border, var(--vscode-editorGroup-border));
+  border-right: 1px solid var(--ig-border);
   overflow: hidden;
+  background: var(--ig-bg);
 }
 
 .panel-header {
-  padding: 4px;
-  border-bottom: 1px solid
-    var(--vscode-panel-border, var(--vscode-editorGroup-border));
+  padding: 8px 10px 6px;
+  border-bottom: 1px solid var(--ig-border-soft);
 }
 
 .panel-header-with-title {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 4px 6px;
+  gap: 6px;
 }
 
 .panel-title-row {
@@ -140,33 +230,43 @@ body {
 }
 
 .panel-title {
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 700;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.07em;
   text-transform: uppercase;
-  color: var(--vscode-descriptionForeground);
+  color: var(--ig-fg-dim);
 }
 
 .panel-subtitle {
-  font-size: 10px;
-  color: var(--vscode-foreground);
-  opacity: 0.75;
+  font-size: 10.5px;
+  color: var(--ig-fg-muted);
+  font-family: var(--ig-font-mono);
+  font-feature-settings: "tnum";
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 50%;
 }
 
 .search-input {
   width: 100%;
-  padding: 2px 6px;
-  height: 20px;
-  background: var(--vscode-input-background);
-  color: var(--vscode-input-foreground);
-  border: 1px solid var(--vscode-input-border, var(--vscode-panel-border, rgba(128, 128, 128, 0.35)));
-  border-radius: 2px;
+  height: 22px;
+  padding: 0 8px;
+  background: var(--ig-panel);
+  color: var(--ig-fg);
+  border: 1px solid var(--ig-border);
+  border-radius: 3px;
   outline: none;
   font-size: 11px;
+  font-family: inherit;
+}
+
+.search-input::placeholder {
+  color: var(--ig-fg-muted);
 }
 
 .search-input:focus {
-  border-color: var(--vscode-focusBorder);
+  border-color: var(--ig-accent);
 }
 
 .branch-tree {
@@ -175,28 +275,29 @@ body {
   padding: 4px 0;
 }
 
-/* ── Branch Panel Section Headers (IntelliJ-style collapsible groups) ── */
+/* ── Tree Section Headers (Local / Remote / Tags / …) ────────── */
 .tree-section-header {
   display: flex;
   align-items: center;
   height: 22px;
-  padding: 0 6px 0 2px;
+  padding: 0 8px 0 4px;
   cursor: pointer;
   user-select: none;
-  margin-top: 2px;
-  border-top: 1px solid var(--vscode-panel-border, var(--vscode-editorGroup-border));
+  margin-top: 4px;
+  border-top: none;
+  gap: 4px;
 }
 
 .tree-section-header:hover {
-  background: var(--vscode-list-hoverBackground);
+  background: var(--ig-hover);
 }
 
 .tree-section-title {
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 700;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.07em;
   text-transform: uppercase;
-  color: var(--vscode-descriptionForeground);
+  color: var(--ig-fg-dim);
   flex: 1;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -204,28 +305,35 @@ body {
 }
 
 .section-count-badge {
-  font-size: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 14px;
+  min-width: 16px;
   padding: 0 5px;
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--ig-fg-dim);
+  background: var(--ig-border-soft);
   border-radius: 8px;
-  background: var(--vscode-badge-background);
-  color: var(--vscode-badge-foreground);
-  opacity: 0.8;
+  font-family: var(--ig-font-mono);
+  font-feature-settings: "tnum";
   margin-left: 4px;
   flex-shrink: 0;
 }
 
-/* ── Tree Nodes ── */
+/* ── Tree Nodes ──────────────────────────────────────────────── */
 .tree-node {
   display: flex;
   align-items: center;
-  height: 20px;
+  height: 22px;
   cursor: pointer;
   padding-right: 6px;
   user-select: none;
 }
 
 .tree-node:hover {
-  background: var(--vscode-list-hoverBackground);
+  background: var(--ig-hover);
 }
 
 .tree-toggle {
@@ -234,20 +342,9 @@ body {
   justify-content: center;
   width: 16px;
   height: 16px;
-  font-size: 8px;
+  font-size: 9px;
   cursor: pointer;
-  transition: transform 0.15s;
-  color: var(--vscode-foreground);
-  opacity: 0.7;
-}
-
-.tree-node.collapsed > .tree-toggle,
-.collapsed > .tree-toggle {
-  /* arrow rotated for collapsed state stays at 0 */
-}
-
-.tree-node:not(.collapsed) > .tree-toggle {
-  /* expanded - keep as-is since we use ▶/▼ */
+  color: var(--ig-fg-dim);
 }
 
 .tree-spacer {
@@ -258,22 +355,23 @@ body {
 .tree-node-label {
   display: flex;
   align-items: center;
-  gap: 3px;
+  gap: 5px;
   flex: 1;
   min-width: 0;
-  height: 20px;
-  padding: 0 3px;
+  height: 22px;
+  padding: 0 4px;
   border-radius: 2px;
   font-size: 12px;
+  color: var(--ig-fg);
 }
 
 .tree-node-label:hover {
-  background: var(--vscode-list-hoverBackground);
+  background: transparent;
 }
 
 .tree-node-label.current-branch {
-  font-weight: bold;
-  color: var(--vscode-textLink-foreground);
+  font-weight: 600;
+  color: var(--ig-fg);
 }
 
 .tree-node-name {
@@ -285,36 +383,52 @@ body {
 .tree-icon {
   font-size: 12px;
   flex-shrink: 0;
+  width: 14px;
+  display: inline-flex;
+  justify-content: center;
 }
 
 .head-icon {
-  color: #e5c07b;
+  color: var(--ig-accent);
 }
 .branch-icon {
-  color: #7fb069;
+  color: var(--ig-add);
 }
 .remote-icon {
-  font-size: 10px;
+  font-size: 11px;
+  color: var(--ig-info);
 }
 .tag-icon {
-  color: #e5c07b;
+  color: var(--ig-warn);
+}
+.group-icon {
+  color: var(--ig-fg-dim);
+}
+
+.ahead-badge,
+.behind-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 14px;
+  padding: 0 5px;
+  font-size: 9.5px;
+  font-weight: 600;
+  border-radius: 8px;
+  margin-left: 4px;
+  font-family: var(--ig-font-mono);
+  font-feature-settings: "tnum";
+  flex-shrink: 0;
 }
 
 .ahead-badge {
-  font-size: 10px;
-  padding: 0 4px;
-  border-radius: 8px;
-  background: var(--vscode-badge-background);
-  color: var(--vscode-badge-foreground);
-  margin-left: 4px;
+  color: var(--ig-accent);
+  background: var(--ig-accent-soft);
 }
 
 .behind-badge {
-  font-size: 10px;
-  padding: 0 4px;
-  border-radius: 8px;
-  background: rgba(224, 108, 117, 0.25);
-  color: #e06c75;
+  color: var(--ig-del);
+  background: var(--ig-del-soft);
   margin-left: 2px;
 }
 
@@ -322,7 +436,7 @@ body {
   display: none;
 }
 
-/* ── Resize Handles ── */
+/* ── Resize handles ──────────────────────────────────────────── */
 .resize-handle {
   width: 3px;
   cursor: col-resize;
@@ -332,33 +446,43 @@ body {
 }
 
 .resize-handle:hover {
-  background: var(--vscode-focusBorder);
-  opacity: 0.6;
+  background: var(--ig-accent);
+  opacity: 0.5;
 }
 
-/* ── Commit List Panel (Center) ── */
+.col-resizer {
+  width: 4px;
+  cursor: col-resize;
+  background: transparent;
+  flex-shrink: 0;
+  align-self: stretch;
+}
+
+.col-resizer:hover {
+  background: var(--ig-accent);
+  opacity: 0.5;
+}
+
+/* ── Center: Commit list panel ───────────────────────────────── */
 .commit-list-panel {
   flex: 1;
   display: flex;
   flex-direction: column;
   min-width: 300px;
   overflow: hidden;
+  background: var(--ig-bg);
 }
 
-/* ── Action Toolbar (IntelliJ-style top bar with Fetch/Pull/Push) ── */
+/* ── Action toolbar (top bar) ────────────────────────────────── */
 .action-toolbar {
   display: flex;
   align-items: center;
   gap: 1px;
-  padding: 2px 4px;
+  padding: 0 6px;
+  height: 30px;
   min-height: 30px;
-  border-bottom: 1px solid
-    var(--vscode-panel-border, var(--vscode-editorGroup-border));
-  background: color-mix(
-    in srgb,
-    var(--vscode-editor-background) 96%,
-    var(--vscode-editorWidget-background, var(--vscode-editor-background)) 4%
-  );
+  border-bottom: 1px solid var(--ig-border-soft);
+  background: var(--ig-bg);
   flex-shrink: 0;
 }
 
@@ -371,100 +495,116 @@ body {
 .action-btn {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  height: 24px;
-  padding: 0 7px;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
   background: transparent;
-  color: var(--vscode-foreground);
+  color: var(--ig-fg);
   border: none;
   border-radius: 3px;
   cursor: pointer;
   font-family: inherit;
-  font-size: 11px;
+  font-size: 11.5px;
+  font-weight: 400;
   white-space: nowrap;
 }
 
 .action-btn:hover {
-  background: var(--vscode-list-hoverBackground);
+  background: var(--ig-hover);
 }
 
 .action-btn:active {
-  background: var(--vscode-list-activeSelectionBackground);
+  background: var(--ig-accent-soft);
+  color: var(--ig-accent);
 }
 
 .action-btn .codicon {
   font-size: 14px;
-  opacity: 0.85;
+  color: var(--ig-fg-muted);
+}
+
+.action-btn:hover .codicon {
+  color: var(--ig-fg);
+}
+
+.action-btn.active,
+.action-btn:active .codicon {
+  color: var(--ig-accent);
 }
 
 .action-btn-label {
-  opacity: 0.9;
+  opacity: 1;
 }
 
 .action-separator {
   width: 1px;
-  height: 18px;
-  background: var(--vscode-panel-border, var(--vscode-editorGroup-border));
-  opacity: 0.7;
-  margin: 0 3px;
+  height: 14px;
+  background: var(--ig-border);
+  margin: 0 4px;
   flex-shrink: 0;
 }
 
-/* ── Filter Toolbar ── */
+/* ── Filter toolbar (second row) ─────────────────────────────── */
 .filter-toolbar {
   display: flex;
   align-items: center;
-  gap: 4px;
-  padding: 2px 6px;
-  min-height: 26px;
-  border-bottom: 1px solid
-    var(--vscode-panel-border, var(--vscode-editorGroup-border));
+  gap: 6px;
+  padding: 0 6px;
+  height: 30px;
+  min-height: 30px;
+  border-bottom: 1px solid var(--ig-border-soft);
+  background: var(--ig-bg);
   flex-wrap: wrap;
-  overflow: visible;
-  background: color-mix(
-    in srgb,
-    var(--vscode-editor-background) 94%,
-    var(--vscode-editorWidget-background, var(--vscode-editor-background)) 6%
-  );
+  flex-shrink: 0;
 }
 
 .filter-group {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
   flex-shrink: 0;
 }
 
 .filter-search {
-  width: 150px;
+  width: 200px;
+  height: 22px;
+  font-size: 11px;
 }
 
 .filter-btn {
-  padding: 1px 5px;
-  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  min-width: 22px;
+  padding: 0 6px;
   background: transparent;
-  color: var(--vscode-foreground);
-  border: 1px solid var(--vscode-input-border, var(--vscode-panel-border));
+  color: var(--ig-fg-muted);
+  border: 1px solid var(--ig-border);
   border-radius: 3px;
   cursor: pointer;
   font-family: inherit;
   font-size: 11px;
-  min-width: 20px;
 }
 
 .filter-btn:hover {
-  background: var(--vscode-list-hoverBackground);
+  background: var(--ig-hover);
+  color: var(--ig-fg);
 }
 
 .filter-btn.active {
-  background: var(--vscode-button-background);
-  color: var(--vscode-button-foreground);
-  border-color: var(--vscode-button-background);
+  background: var(--ig-accent-soft);
+  color: var(--ig-accent);
+  border-color: transparent;
+}
+
+.filter-btn .codicon {
+  font-size: 12px;
 }
 
 .filter-chip {
   display: inline-flex;
-  align-items: center;
+  align-items: stretch;
   gap: 0;
 }
 
@@ -476,68 +616,93 @@ body {
   border-top-right-radius: 0;
   border-bottom-right-radius: 0;
   border-right-color: transparent;
+  background: var(--ig-accent-soft);
+  color: var(--ig-accent);
+  border-color: transparent;
 }
 
 .filter-chip-clear {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 20px;
-  width: 18px;
+  height: 22px;
+  width: 20px;
   padding: 0;
-  background: var(--vscode-input-background);
-  color: var(--vscode-foreground);
-  border: 1px solid var(--vscode-input-border, var(--vscode-panel-border, rgba(128, 128, 128, 0.35)));
-  border-left: none;
-  border-top-right-radius: 2px;
-  border-bottom-right-radius: 2px;
+  background: var(--ig-accent-soft);
+  color: var(--ig-accent);
+  border: none;
+  border-left: 1px solid rgba(255, 255, 255, 0.08);
+  border-top-right-radius: 3px;
+  border-bottom-right-radius: 3px;
   cursor: pointer;
-  opacity: 0.75;
+}
+
+body.vscode-light .filter-chip-clear {
+  border-left-color: rgba(0, 0, 0, 0.08);
 }
 
 .filter-chip-clear:hover {
-  background: var(--vscode-list-hoverBackground);
-  opacity: 1;
+  filter: brightness(1.1);
 }
 
 .filter-chip-clear .codicon {
-  font-size: 12px;
+  font-size: 11px;
 }
 
 .filter-select {
-  padding: 1px 2px;
-  height: 20px;
-  background: var(--vscode-input-background);
-  color: var(--vscode-input-foreground);
-  border: 1px solid var(--vscode-input-border, transparent);
-  border-radius: 2px;
+  height: 22px;
+  padding: 0 8px;
+  background: transparent;
+  color: var(--ig-fg);
+  border: 1px solid var(--ig-border);
+  border-radius: 3px;
   font-size: 11px;
-  max-width: 105px;
+  font-family: inherit;
+  max-width: 130px;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  background-image: linear-gradient(45deg, transparent 50%, var(--ig-fg-dim) 50%),
+    linear-gradient(135deg, var(--ig-fg-dim) 50%, transparent 50%);
+  background-position:
+    calc(100% - 11px) 9px,
+    calc(100% - 7px) 9px;
+  background-size:
+    4px 4px,
+    4px 4px;
+  background-repeat: no-repeat;
+  padding-right: 20px;
+}
+
+.filter-select:hover {
+  background-color: var(--ig-hover);
 }
 
 .filter-actions {
   margin-left: auto;
   display: flex;
-  gap: 6px;
+  gap: 2px;
   align-items: center;
 }
 
 .toolbar-separator {
   width: 1px;
-  height: 16px;
-  background: var(--vscode-panel-border, var(--vscode-editorGroup-border));
-  opacity: 0.8;
+  height: 14px;
+  background: var(--ig-border);
+  margin: 0 4px;
+  flex-shrink: 0;
 }
 
+/* ── Generic icon button ─────────────────────────────────────── */
 .icon-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 20px;
-  height: 20px;
-  padding: 0 4px;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 5px;
   background: transparent;
-  color: var(--vscode-foreground);
+  color: var(--ig-fg-muted);
   border: none;
   border-radius: 3px;
   cursor: pointer;
@@ -545,59 +710,62 @@ body {
 }
 
 .icon-btn:hover {
-  background: var(--vscode-list-hoverBackground);
+  background: var(--ig-hover);
+  color: var(--ig-fg);
 }
 
 .icon-btn.active {
-  background: var(--vscode-button-background);
-  color: var(--vscode-button-foreground);
-  border-radius: 3px;
+  background: var(--ig-accent-soft);
+  color: var(--ig-accent);
 }
 
 .header-icon-btn {
-  width: 20px;
-  min-width: 20px;
-  height: 20px;
+  width: 22px;
+  min-width: 22px;
+  height: 22px;
   padding: 0;
-  color: var(--vscode-toolbar-foreground, var(--vscode-foreground));
-  opacity: 0.75;
+  color: var(--ig-fg-muted);
   font-size: 12px;
 }
 
-/* ── Commit List Header ── */
+.header-icon-btn:hover {
+  color: var(--ig-fg);
+}
+
+/* ── Commit List header ──────────────────────────────────────── */
 .commit-list-header {
   display: flex;
   height: 22px;
   align-items: center;
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--vscode-foreground);
-  opacity: 0.7;
-  border-bottom: 1px solid
-    var(--vscode-panel-border, var(--vscode-editorGroup-border));
-  padding: 0 6px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ig-fg-dim);
+  border-bottom: 1px solid var(--ig-border-soft);
+  background: var(--ig-bg);
+  padding: 0 8px;
   user-select: none;
-  background: color-mix(
-    in srgb,
-    var(--vscode-editor-background) 90%,
-    var(--vscode-editorWidget-background, var(--vscode-editor-background)) 10%
-  );
+  flex-shrink: 0;
 }
 
 .commit-list-header .col-graph {
   min-width: 60px;
 }
+
 .commit-list-header .col-message {
   flex: 1;
 }
+
 .commit-list-header .col-author {
-  width: 120px;
-}
-.commit-list-header .col-date {
-  width: 140px;
+  width: 110px;
 }
 
-/* ── Commit List ── */
+.commit-list-header .col-date {
+  width: 130px;
+}
+
+/* ── Commit list (virtual scroll) ────────────────────────────── */
 .commit-list {
   flex: 1;
   overflow: hidden;
@@ -605,55 +773,46 @@ body {
 
 .virtual-scroll {
   overflow-y: auto;
+  outline: none;
 }
 
 .commit-row {
   display: flex;
   align-items: center;
   height: 22px;
-  padding: 0 6px;
+  padding: 0 8px;
   cursor: pointer;
-  border-bottom: 1px solid rgba(128, 128, 128, 0.06);
+  border-bottom: 1px solid var(--ig-row-divider);
+  font-size: 12px;
 }
 
 .commit-row:hover {
-  background: var(--vscode-list-hoverBackground);
+  background: var(--ig-hover);
 }
 
 .commit-row.selected {
-  background: var(--vscode-list-activeSelectionBackground);
-  color: var(--vscode-list-activeSelectionForeground);
+  background: var(--ig-sel-bg);
+  color: var(--ig-sel-fg);
 }
 
 .commit-row.multi-selected {
-  background: var(--vscode-list-inactiveSelectionBackground);
-  color: var(--vscode-list-inactiveSelectionForeground);
-  outline: 1px solid var(--vscode-focusBorder);
+  background: var(--ig-hover);
+  outline: 1px solid var(--ig-accent);
   outline-offset: -1px;
 }
 
 .commit-row.multi-selected.selected {
-  background: var(--vscode-list-activeSelectionBackground);
-  color: var(--vscode-list-activeSelectionForeground);
-}
-
-/* Branch highlight: subtle tinted background when branch filter is active */
-.commit-row.branch-highlight {
-  /* background set inline via graph color; this ensures hover/selection override */
+  background: var(--ig-sel-bg);
+  color: var(--ig-sel-fg);
 }
 
 .commit-row.branch-highlight:hover {
-  background: var(--vscode-list-hoverBackground);
+  background: var(--ig-hover);
 }
 
 .commit-row.branch-highlight.selected {
-  background: var(--vscode-list-activeSelectionBackground);
-  color: var(--vscode-list-activeSelectionForeground);
-}
-
-.commit-row.branch-highlight.multi-selected {
-  background: var(--vscode-list-inactiveSelectionBackground);
-  color: var(--vscode-list-inactiveSelectionForeground);
+  background: var(--ig-sel-bg);
+  color: var(--ig-sel-fg);
 }
 
 .col-graph {
@@ -667,13 +826,26 @@ body {
   display: block;
 }
 
+.graph-node {
+  fill: var(--ig-bg);
+}
+
+.commit-row:hover .graph-node {
+  fill: var(--ig-hover);
+}
+
+.commit-row.selected .graph-node {
+  fill: var(--ig-sel-bg);
+}
+
 .col-message {
   flex: 1;
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   min-width: 0;
   overflow: hidden;
+  padding-right: 6px;
 }
 
 .commit-subject {
@@ -681,6 +853,7 @@ body {
   text-overflow: ellipsis;
   white-space: nowrap;
   order: 1;
+  color: inherit;
 }
 
 .col-message .ref-tag {
@@ -690,69 +863,119 @@ body {
 .col-author {
   width: 110px;
   flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--vscode-foreground);
-  opacity: 0.8;
-  padding: 0 6px;
+  color: var(--ig-fg-muted);
+  padding: 0 4px;
   font-size: 11px;
+}
+
+.commit-row.selected .col-author,
+.commit-row.selected .col-date {
+  color: var(--ig-sel-fg);
+  opacity: 0.85;
 }
 
 .col-date {
-  width: 120px;
+  width: 130px;
   flex-shrink: 0;
-  color: var(--vscode-foreground);
-  opacity: 0.6;
+  color: var(--ig-fg-dim);
   font-size: 11px;
+  font-family: var(--ig-font-mono);
+  font-feature-settings: "tnum";
   white-space: nowrap;
 }
 
-/* ── Ref Tags (IntelliJ-style) ── */
+/* ── Author avatar (14px) ────────────────────────────────────── */
+.author-avatar {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  vertical-align: middle;
+  flex-shrink: 0;
+  background: var(--ig-border);
+  border: 1px solid var(--ig-border-soft);
+}
+
+/* ── Ref tags (flat, glyph + outline) ────────────────────────── */
 .ref-tag {
   display: inline-flex;
   align-items: center;
-  padding: 0 4px;
-  height: 14px;
+  gap: 3px;
+  height: 16px;
+  padding: 0 6px;
   border-radius: 2px;
-  font-size: 9px;
+  font-size: 10.5px;
+  font-family: var(--ig-font-mono);
+  font-feature-settings: "tnum";
   white-space: nowrap;
   flex-shrink: 0;
-  line-height: 14px;
+  line-height: 16px;
+  letter-spacing: 0.01em;
+  background: transparent;
 }
 
 .ref-head {
-  background: var(--vscode-editor-background);
-  color: var(--vscode-foreground);
-  border: 1px solid var(--vscode-foreground);
-  font-weight: bold;
+  background: var(--ig-accent-soft);
+  color: var(--ig-accent);
+  border: none;
+  font-weight: 600;
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  font-family: var(--ig-font-ui);
+}
+
+.ref-glyph {
+  font-size: 9px;
+  opacity: 0.75;
+  display: inline-flex;
+  align-items: center;
 }
 
 .ref-local {
-  background: rgba(80, 160, 80, 0.2);
-  color: #7fb069;
-  border: 1px solid rgba(80, 160, 80, 0.4);
+  color: var(--ig-add);
+  border: 1px solid color-mix(in srgb, var(--ig-add) 40%, transparent);
 }
 
 .ref-remote {
-  background: rgba(74, 144, 217, 0.2);
-  color: #61afef;
-  border: 1px solid rgba(74, 144, 217, 0.4);
+  color: var(--ig-info);
+  border: 1px solid color-mix(in srgb, var(--ig-info) 40%, transparent);
 }
 
 .ref-tag-label {
-  background: rgba(229, 192, 123, 0.2);
-  color: #e5c07b;
-  border: 1px solid rgba(229, 192, 123, 0.4);
+  color: var(--ig-warn);
+  border: 1px solid color-mix(in srgb, var(--ig-warn) 40%, transparent);
 }
 
 .ref-combined {
-  background: rgba(80, 160, 80, 0.15);
-  color: #7fb069;
-  border: 1px solid rgba(80, 160, 80, 0.4);
+  color: var(--ig-add);
+  border: 1px solid color-mix(in srgb, var(--ig-add) 40%, transparent);
 }
 
-/* ── Load More ── */
+/* When the commit row is selected, lift contrast on outlined refs */
+.commit-row.selected .ref-tag {
+  border-color: rgba(255, 255, 255, 0.35);
+  color: var(--ig-sel-fg);
+}
+
+.commit-row.selected .ref-head {
+  background: rgba(255, 255, 255, 0.18);
+  color: var(--ig-sel-fg);
+  border: none;
+}
+
+/* Cherry-pick badge */
+.cherry-badge {
+  font-size: 11px;
+  flex-shrink: 0;
+  filter: saturate(0.8);
+}
+
+/* ── Load more row ───────────────────────────────────────────── */
 .load-more-row {
   display: flex;
   align-items: center;
@@ -760,55 +983,64 @@ body {
 }
 
 .btn-load-more {
-  padding: 4px 16px;
-  background: var(--vscode-button-secondaryBackground);
-  color: var(--vscode-button-secondaryForeground);
-  border: none;
+  height: 24px;
+  padding: 0 14px;
+  background: transparent;
+  color: var(--ig-fg);
+  border: 1px solid var(--ig-border);
   border-radius: 3px;
   cursor: pointer;
-  font-size: 12px;
+  font-size: 11.5px;
+  font-family: inherit;
 }
 
 .btn-load-more:hover {
-  background: var(--vscode-button-secondaryHoverBackground);
+  background: var(--ig-hover);
+  border-color: var(--ig-accent);
+  color: var(--ig-accent);
 }
 
-/* ── File History Banner ── */
+/* ── File-history banner ─────────────────────────────────────── */
 .file-history-banner {
   display: flex;
   align-items: center;
   gap: 12px;
   width: 100%;
+  font-size: 11.5px;
+  color: var(--ig-fg-muted);
 }
 
 .btn-link {
   background: none;
   border: none;
-  color: var(--vscode-textLink-foreground);
+  color: var(--ig-accent);
   cursor: pointer;
   font-size: 12px;
   margin-left: auto;
+  font-family: inherit;
 }
 
 .btn-link:hover {
   text-decoration: underline;
 }
 
-/* ── Detail Panel (Right) ── */
+/* ── Detail panel (right) ────────────────────────────────────── */
 .detail-panel {
-  width: 280px;
-  min-width: 180px;
-  max-width: 560px;
+  width: 340px;
+  min-width: 200px;
+  max-width: 600px;
   display: flex;
   flex-direction: column;
-  border-left: 1px solid
-    var(--vscode-panel-border, var(--vscode-editorGroup-border));
+  border-left: 1px solid var(--ig-border);
   overflow: hidden;
+  background: var(--ig-bg);
 }
 
 .commit-detail {
   flex: 1;
-  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   padding: 0;
 }
 
@@ -817,74 +1049,81 @@ body {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 8px;
+  gap: 10px;
   height: 100%;
-  color: var(--vscode-foreground);
-  opacity: 0.5;
-  font-size: 13px;
+  color: var(--ig-fg-dim);
+  font-size: 12px;
 }
 
 .empty-state-icon {
   font-size: 28px;
-  opacity: 0.75;
 }
 
-/* ── Detail Meta ── */
+/* ── Detail meta block ───────────────────────────────────────── */
 .detail-meta {
-  padding: 10px 12px 8px;
-  border-bottom: 1px solid
-    var(--vscode-panel-border, var(--vscode-editorGroup-border));
+  padding: 12px 14px 10px;
+  border-bottom: 1px solid var(--ig-border-soft);
 }
 
 .detail-subject {
   font-size: 13px;
-  font-weight: bold;
-  margin-bottom: 10px;
+  font-weight: 600;
+  color: var(--ig-fg);
+  margin-bottom: 8px;
+  line-height: 1.4;
   word-wrap: break-word;
 }
 
 .detail-body {
-  font-size: 12px;
+  font-size: 11.5px;
+  color: var(--ig-fg-muted);
   margin-bottom: 8px;
   white-space: pre-wrap;
-  color: var(--vscode-foreground);
-  opacity: 0.8;
+  line-height: 1.5;
 }
 
 .detail-info {
-  font-size: 12px;
-  margin-bottom: 8px;
+  font-size: 11px;
+  margin-bottom: 6px;
+  color: var(--ig-fg-muted);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 
 .detail-hash {
-  font-family: var(--vscode-editor-font-family);
+  font-family: var(--ig-font-mono);
+  font-size: 11px;
   padding: 1px 6px;
-  background: var(--vscode-textCodeBlock-background, rgba(128, 128, 128, 0.15));
+  background: var(--ig-accent-soft);
+  color: var(--ig-accent);
   border-radius: 3px;
   cursor: pointer;
   user-select: all;
 }
 
 .detail-hash:hover {
-  background: var(--vscode-textLink-foreground);
-  color: var(--vscode-editor-background);
+  filter: brightness(1.15);
 }
 
 .detail-author {
-  margin-left: 8px;
-  color: var(--vscode-foreground);
+  color: var(--ig-fg);
 }
 
 .detail-date {
-  display: block;
-  margin-top: 4px;
-  color: var(--vscode-foreground);
-  opacity: 0.7;
+  display: inline-flex;
+  color: var(--ig-fg-dim);
+  font-family: var(--ig-font-mono);
+  font-feature-settings: "tnum";
+  font-size: 11px;
 }
 
 .detail-commit-date {
-  color: var(--vscode-foreground);
-  opacity: 0.5;
+  margin-top: 4px;
+  color: var(--ig-fg-dim);
+  font-family: var(--ig-font-mono);
+  font-size: 11px;
 }
 
 .detail-refs {
@@ -895,179 +1134,280 @@ body {
 }
 
 .detail-parents {
-  font-size: 12px;
-  color: var(--vscode-foreground);
-  opacity: 0.7;
+  font-size: 11px;
+  color: var(--ig-fg-muted);
 }
 
 .parent-link {
-  color: var(--vscode-textLink-foreground);
+  color: var(--ig-accent);
   cursor: pointer;
-  text-decoration: underline;
-  font-family: var(--vscode-editor-font-family);
+  text-decoration: none;
+  font-family: var(--ig-font-mono);
+  font-size: 11px;
 }
 
 .parent-link:hover {
-  color: var(--vscode-textLink-activeForeground);
+  text-decoration: underline;
 }
 
-/* ── File Tree in Detail ── */
+/* ── Detail file tree ────────────────────────────────────────── */
 .detail-files {
   flex: 1;
   overflow-y: auto;
+  display: flex;
+  flex-direction: column;
 }
 
 .files-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 4px 10px;
-  font-size: 11px;
-  font-weight: 600;
-  border-bottom: 1px solid
-    var(--vscode-panel-border, var(--vscode-editorGroup-border));
-  background: color-mix(
-    in srgb,
-    var(--vscode-editor-background) 92%,
-    var(--vscode-editorWidget-background, var(--vscode-editor-background)) 8%
-  );
+  height: 24px;
+  padding: 0 14px;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--ig-fg-dim);
+  background: var(--ig-bg);
+  border-bottom: 1px solid var(--ig-border-soft);
+  flex-shrink: 0;
+}
+
+.files-title {
+  flex: 1;
 }
 
 .files-toolbar {
   display: flex;
-  gap: 4px;
+  gap: 2px;
 }
 
 .file-tree {
   padding: 4px 0;
+  flex: 1;
+  overflow-y: auto;
 }
 
 .tree-dir {
   display: flex;
   align-items: center;
-  height: 21px;
-  gap: 3px;
+  gap: 4px;
+  height: 22px;
   cursor: pointer;
   padding-right: 6px;
 }
 
 .tree-dir:hover {
-  background: var(--vscode-list-hoverBackground);
+  background: var(--ig-hover);
 }
 
 .dir-icon {
   font-size: 11px;
-}
-
-.dart-file-icon {
-  color: #4a90d9;
+  color: var(--ig-fg-dim);
 }
 
 .dir-name {
   font-weight: 500;
-  font-size: 11px;
+  font-size: 12px;
+  color: var(--ig-fg);
 }
 
 .file-count {
   font-size: 10px;
-  color: var(--vscode-foreground);
-  opacity: 0.5;
+  color: var(--ig-fg-dim);
   margin-left: auto;
+  font-family: var(--ig-font-mono);
+  font-feature-settings: "tnum";
 }
 
 .file-node {
   display: flex;
   align-items: center;
-  height: 21px;
-  gap: 3px;
+  gap: 4px;
+  height: 22px;
   padding-right: 6px;
   cursor: pointer;
 }
 
 .file-node:hover {
-  background: var(--vscode-list-hoverBackground);
+  background: var(--ig-hover);
 }
 
 .file-icon {
   font-size: 12px;
   flex-shrink: 0;
+  color: var(--ig-fg-dim);
 }
 
 .file-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-family: var(--ig-font-mono);
+  font-size: 11.5px;
+  color: var(--ig-fg);
 }
 
 /* File status colors */
 .file-status-added .file-name {
-  color: #7fb069;
+  color: var(--ig-add);
 }
+
 .file-status-modified .file-name {
-  color: var(--vscode-foreground);
+  color: var(--ig-fg);
 }
+
 .file-status-deleted .file-name {
-  color: #e06c75;
+  color: var(--ig-fg-dim);
   text-decoration: line-through;
 }
+
 .file-status-renamed .file-name {
-  color: #e5c07b;
+  color: var(--ig-warn);
 }
+
 .file-status-untracked .file-name {
-  color: #7fb069;
+  color: var(--ig-add);
 }
+
 .file-status-conflicted .file-name {
-  color: #e06c75;
-  font-weight: bold;
+  color: var(--ig-del);
+  font-weight: 600;
 }
 
 .file-dir-hint {
-  color: var(--vscode-foreground);
-  opacity: 0.4;
-  font-size: 11px;
+  color: var(--ig-fg-dim);
+  font-size: 10.5px;
   margin-left: 6px;
+  font-family: var(--ig-font-mono);
 }
 
-/* ── Context Menu ── */
+.dart-file-icon {
+  color: var(--ig-info);
+}
+
+/* ── Status bar (bottom) ─────────────────────────────────────── */
+.status-bar {
+  display: flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 10px;
+  background: var(--ig-header);
+  border-top: 1px solid var(--ig-border);
+  font-size: 10.5px;
+  color: var(--ig-fg-muted);
+  gap: 12px;
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.status-bar .status-branch {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--ig-fg);
+}
+
+.status-bar .status-branch .codicon {
+  font-size: 11px;
+  color: var(--ig-add);
+}
+
+.status-bar .status-ahead {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-family: var(--ig-font-mono);
+  font-feature-settings: "tnum";
+}
+
+.status-bar .status-ahead.has {
+  color: var(--ig-accent);
+}
+
+.status-bar .status-behind {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-family: var(--ig-font-mono);
+  font-feature-settings: "tnum";
+}
+
+.status-bar .status-behind.has {
+  color: var(--ig-del);
+}
+
+.status-bar .status-spacer {
+  flex: 1;
+}
+
+.status-bar .status-hash {
+  font-family: var(--ig-font-mono);
+  font-feature-settings: "tnum";
+  color: var(--ig-fg-muted);
+  cursor: pointer;
+}
+
+.status-bar .status-hash:hover {
+  color: var(--ig-accent);
+}
+
+.status-bar .status-divider {
+  color: var(--ig-fg-dim);
+}
+
+/* ── Context menu ────────────────────────────────────────────── */
 .context-menu {
   position: fixed;
   z-index: 1000;
-  min-width: 180px;
-  background: var(--vscode-menu-background, var(--vscode-editor-background));
-  border: 1px solid var(--vscode-menu-border, var(--vscode-panel-border));
-  border-radius: 4px;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
+  min-width: 220px;
+  background: var(--ig-panel);
+  border: 1px solid var(--ig-border);
+  border-radius: 6px;
+  box-shadow:
+    0 8px 24px rgba(0, 0, 0, 0.5),
+    0 2px 6px rgba(0, 0, 0, 0.4);
   padding: 4px 0;
+  font-family: var(--ig-font-ui);
+  font-size: 12px;
+  color: var(--ig-fg);
+}
+
+body.vscode-light .context-menu {
+  box-shadow:
+    0 8px 24px rgba(15, 20, 30, 0.18),
+    0 2px 6px rgba(15, 20, 30, 0.10);
 }
 
 .context-menu-item {
-  padding: 6px 16px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 26px;
+  padding: 0 12px;
   cursor: pointer;
   font-size: 12px;
+  color: var(--ig-fg);
   white-space: nowrap;
+  user-select: none;
 }
 
 .context-menu-item:hover {
-  background: var(
-    --vscode-menu-selectionBackground,
-    var(--vscode-list-hoverBackground)
-  );
-  color: var(--vscode-menu-selectionForeground, var(--vscode-foreground));
+  background: var(--ig-sel-bg);
+  color: var(--ig-sel-fg);
 }
 
 .context-menu-separator {
   height: 1px;
-  margin: 4px 0;
-  background: var(
-    --vscode-menu-separatorBackground,
-    var(--vscode-panel-border)
-  );
+  margin: 4px 8px;
+  background: var(--ig-border-soft);
 }
 
-/* ── Loading Bar ── */
+/* ── Loading bar ─────────────────────────────────────────────── */
 .loading-bar {
   height: 2px;
-  background: var(--vscode-progressBar-background);
+  background: var(--ig-accent);
   animation: loading 1.5s infinite;
   position: absolute;
   top: 0;
@@ -1091,18 +1431,20 @@ body {
   }
 }
 
-/* ── Error Toast ── */
+/* ── Error toast ─────────────────────────────────────────────── */
 .error-toast {
   position: fixed;
-  bottom: 20px;
+  bottom: 32px;
   right: 20px;
-  padding: 10px 16px;
-  background: var(--vscode-inputValidation-errorBackground, #5a1d1d);
-  border: 1px solid var(--vscode-inputValidation-errorBorder, #be1100);
+  padding: 10px 14px;
+  background: var(--ig-panel);
+  border: 1px solid var(--ig-del);
+  border-left-width: 3px;
   border-radius: 4px;
-  color: var(--vscode-foreground);
+  color: var(--ig-fg);
   font-size: 12px;
   z-index: 1000;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
   animation: fadeIn 0.2s ease;
 }
 
@@ -1117,10 +1459,10 @@ body {
   }
 }
 
-/* ── Scrollbar ── */
+/* ── Scrollbar ───────────────────────────────────────────────── */
 ::-webkit-scrollbar {
-  width: 5px;
-  height: 5px;
+  width: 6px;
+  height: 6px;
 }
 
 ::-webkit-scrollbar-track {
@@ -1128,48 +1470,57 @@ body {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: var(--vscode-scrollbarSlider-background);
+  background: rgba(255, 255, 255, 0.08);
   border-radius: 3px;
 }
 
-::-webkit-scrollbar-thumb:hover {
-  background: var(--vscode-scrollbarSlider-hoverBackground);
+body.vscode-light ::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.15);
 }
 
-/* ── Operation Banner ── */
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.18);
+}
 
+body.vscode-light ::-webkit-scrollbar-thumb:hover {
+  background: rgba(0, 0, 0, 0.28);
+}
+
+/* ── Operation banner ────────────────────────────────────────── */
 .operation-banner {
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 6px 12px;
-  font-size: 12px;
-  border-bottom: 1px solid var(--vscode-editorWidget-border);
+  font-size: 11.5px;
+  border-bottom: 1px solid var(--ig-border-soft);
   gap: 12px;
+  background: var(--ig-bg);
 }
 
 .operation-banner.op-merge {
-  background: rgba(78, 154, 6, 0.15);
-  border-left: 3px solid #4e9a06;
+  border-left: 3px solid var(--ig-add);
+  background: var(--ig-add-soft);
 }
 
 .operation-banner.op-rebase {
-  background: rgba(196, 160, 0, 0.15);
-  border-left: 3px solid #c4a000;
+  border-left: 3px solid var(--ig-warn);
+  background: color-mix(in srgb, var(--ig-warn) 12%, transparent);
 }
 
 .operation-banner.op-cherry-pick {
-  background: rgba(206, 92, 0, 0.15);
-  border-left: 3px solid #ce5c00;
+  border-left: 3px solid var(--ig-warn);
+  background: color-mix(in srgb, var(--ig-warn) 10%, transparent);
 }
 
 .operation-banner.op-revert {
-  background: rgba(204, 0, 0, 0.15);
-  border-left: 3px solid #cc0000;
+  border-left: 3px solid var(--ig-del);
+  background: var(--ig-del-soft);
 }
 
 .op-label {
   font-weight: 500;
+  color: var(--ig-fg);
 }
 
 .op-actions {
@@ -1179,74 +1530,90 @@ body {
 }
 
 .op-btn {
-  padding: 2px 10px;
-  border: 1px solid var(--vscode-button-border, transparent);
+  height: 22px;
+  padding: 0 10px;
+  border: 1px solid var(--ig-border);
   border-radius: 3px;
-  background: var(--vscode-button-secondaryBackground);
-  color: var(--vscode-button-secondaryForeground);
+  background: transparent;
+  color: var(--ig-fg);
   font-size: 11px;
   cursor: pointer;
+  font-family: inherit;
 }
 
 .op-btn:hover {
-  background: var(--vscode-button-secondaryHoverBackground);
+  background: var(--ig-hover);
+  border-color: var(--ig-accent);
 }
 
 .op-btn-danger {
-  background: var(--vscode-inputValidation-errorBackground, #5a1d1d);
-  color: var(--vscode-inputValidation-errorForeground, #f48771);
+  border-color: color-mix(in srgb, var(--ig-del) 50%, transparent);
+  color: var(--ig-del);
 }
 
 .op-btn-danger:hover {
-  opacity: 0.85;
+  background: var(--ig-del-soft);
+  border-color: var(--ig-del);
 }
 
 .op-hint {
   font-size: 11px;
-  color: var(--vscode-descriptionForeground);
+  color: var(--ig-fg-muted);
 }
 
-/* ── Stash Section ── */
-
+/* ── Stash section ───────────────────────────────────────────── */
 .stash-section {
-  border-top: 1px solid var(--vscode-editorWidget-border);
+  border-top: 1px solid var(--ig-border-soft);
   padding: 4px 0;
 }
 
 .stash-section .section-header {
   display: flex;
   align-items: center;
-  padding: 4px 8px;
+  height: 22px;
+  padding: 0 8px 0 4px;
   gap: 4px;
 }
 
 .stash-section .section-title {
-  font-size: 11px;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
   text-transform: uppercase;
-  color: var(--vscode-descriptionForeground);
+  color: var(--ig-fg-dim);
   flex: 1;
 }
 
 .stash-section .section-actions {
   display: flex;
-  gap: 2px;
+  gap: 0;
+}
+
+.stash-section .clickable-header {
+  cursor: pointer;
+}
+
+.stash-section .clickable-header:hover {
+  background: var(--ig-hover);
 }
 
 .stash-list {
-  max-height: 200px;
+  max-height: 220px;
   overflow-y: auto;
 }
 
 .stash-entry {
   display: flex;
   align-items: center;
-  padding: 2px 8px 2px 16px;
+  height: 22px;
+  padding: 0 8px 0 20px;
   font-size: 12px;
   cursor: default;
+  color: var(--ig-fg);
 }
 
 .stash-entry:hover {
-  background: var(--vscode-list-hoverBackground);
+  background: var(--ig-hover);
 }
 
 .stash-name {
@@ -1258,15 +1625,14 @@ body {
 
 .stash-actions {
   display: none;
-  gap: 2px;
+  gap: 0;
 }
 
 .stash-entry:hover .stash-actions {
   display: flex;
 }
 
-/* ── Conflict Actions ── */
-
+/* ── Conflict actions ────────────────────────────────────────── */
 .conflict-actions {
   display: flex;
   gap: 4px;
@@ -1274,156 +1640,150 @@ body {
 }
 
 .btn-xs {
-  padding: 1px 6px;
-  border: 1px solid var(--vscode-button-border, transparent);
+  height: 18px;
+  padding: 0 7px;
+  border: 1px solid var(--ig-border);
   border-radius: 2px;
-  background: var(--vscode-button-secondaryBackground);
-  color: var(--vscode-button-secondaryForeground);
+  background: transparent;
+  color: var(--ig-fg);
   font-size: 10px;
   cursor: pointer;
+  font-family: inherit;
 }
 
 .btn-xs:hover {
-  background: var(--vscode-button-secondaryHoverBackground);
+  background: var(--ig-hover);
+  border-color: var(--ig-accent);
 }
 
-/* ── Console Panel ── */
+/* ── Console panel ───────────────────────────────────────────── */
 .console-panel {
   flex: 1;
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  background: var(--ig-bg);
+}
+
+.console-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  height: 30px;
+  padding: 0 6px;
+  border-bottom: 1px solid var(--ig-border-soft);
+  background: var(--ig-bg);
+  flex-shrink: 0;
 }
 
 .console-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 4px 10px;
-  font-size: 11px;
-  font-weight: 600;
-  border-bottom: 1px solid
-    var(--vscode-panel-border, var(--vscode-editorGroup-border));
-  background: color-mix(
-    in srgb,
-    var(--vscode-editor-background) 92%,
-    var(--vscode-editorWidget-background, var(--vscode-editor-background)) 8%
-  );
+  height: 24px;
+  padding: 0 12px;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--ig-fg-dim);
+  border-bottom: 1px solid var(--ig-border-soft);
+  background: var(--ig-bg);
 }
 
+.console-output,
 .console-body {
   flex: 1;
   overflow-y: auto;
-  font-family: var(--vscode-editor-font-family, monospace);
-  font-size: var(--vscode-editor-font-size, 12px);
+  font-family: var(--ig-font-mono);
+  font-size: 11.5px;
   padding: 4px 0;
 }
 
 .console-entry {
-  padding: 2px 10px;
-  border-bottom: 1px solid rgba(128, 128, 128, 0.08);
+  padding: 3px 12px;
+  border-bottom: 1px solid var(--ig-row-divider);
 }
 
-.console-entry-command {
-  color: var(--vscode-terminal-ansiCyan, #56b6c2);
-  font-weight: 600;
+.console-entry-command,
+.console-cmd {
+  color: var(--ig-info);
+  font-weight: 500;
   white-space: pre-wrap;
   word-break: break-all;
 }
 
-.console-entry-output {
+.console-entry-output,
+.console-out {
   white-space: pre-wrap;
   word-break: break-all;
-  color: var(--vscode-foreground);
-  opacity: 0.85;
+  color: var(--ig-fg-muted);
   max-height: 200px;
   overflow-y: auto;
+  margin-top: 4px;
+  font-family: var(--ig-font-mono);
+  font-size: 11.5px;
 }
 
-.console-entry-error {
-  color: var(--vscode-terminal-ansiRed, #e06c75);
+.console-entry-error,
+.console-error .console-cmd {
+  color: var(--ig-del);
 }
 
-.console-entry-time {
+.console-entry-time,
+.console-time {
   font-size: 10px;
-  color: var(--vscode-foreground);
-  opacity: 0.4;
+  color: var(--ig-fg-dim);
   margin-right: 8px;
+  font-family: var(--ig-font-mono);
 }
 
 .console-empty {
-  padding: 20px;
+  padding: 24px;
   text-align: center;
-  color: var(--vscode-foreground);
-  opacity: 0.4;
+  color: var(--ig-fg-dim);
   font-size: 12px;
 }
 
-/* ── Column Resize Handles ── */
-.col-resizer {
-  width: 4px;
-  cursor: col-resize;
-  background: transparent;
-  flex-shrink: 0;
-  align-self: stretch;
-}
-
-.col-resizer:hover {
-  background: var(--vscode-focusBorder);
-  opacity: 0.6;
-}
-
-/* ── Author Avatar ── */
-.author-avatar {
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  vertical-align: middle;
-  margin-right: 4px;
-  flex-shrink: 0;
-}
-
-.col-author {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-/* ── GPG Signature Badge ── */
-.gpg-badge {
+/* ── GPG signature badge ─────────────────────────────────────── */
+.gpg-badge,
+.sig-badge {
   display: inline-flex;
   align-items: center;
   font-size: 10px;
   padding: 0 3px;
   border-radius: 2px;
   flex-shrink: 0;
-  margin-left: 4px;
+  margin-right: 2px;
 }
 
-.gpg-good {
-  color: #7fb069;
+.gpg-good,
+.sig-badge.gpg-good {
+  color: var(--ig-add);
 }
 
-.gpg-bad {
-  color: #e06c75;
+.gpg-bad,
+.sig-badge.gpg-bad {
+  color: var(--ig-del);
 }
 
-.gpg-untrusted {
-  color: #e5c07b;
+.gpg-untrusted,
+.sig-badge.gpg-untrusted {
+  color: var(--ig-warn);
 }
 
 .gpg-none {
-  color: var(--vscode-foreground);
-  opacity: 0.3;
+  color: var(--ig-fg-dim);
+  opacity: 0.6;
 }
 
-/* Detail signature block */
 .detail-signature {
   display: flex;
   align-items: center;
   gap: 6px;
   padding: 4px 0;
-  font-size: 12px;
+  font-size: 11.5px;
+  color: var(--ig-fg-muted);
 }
 
 .detail-signature .gpg-badge {
@@ -1431,31 +1791,29 @@ body {
 }
 
 .detail-avatar {
-  width: 24px;
-  height: 24px;
+  width: 22px;
+  height: 22px;
   border-radius: 50%;
   vertical-align: middle;
-  margin-right: 4px;
+  background: var(--ig-border);
 }
 
-/* ── Search Highlight ── */
-mark {
-  background: var(
-    --vscode-editor-findMatchHighlightBackground,
-    rgba(234, 92, 0, 0.33)
-  );
+/* ── Search highlight ────────────────────────────────────────── */
+mark,
+.search-highlight {
+  background: color-mix(in srgb, var(--ig-warn) 35%, transparent);
   color: inherit;
-  border-radius: 1px;
-  padding: 0 1px;
+  border-radius: 2px;
+  padding: 0 2px;
 }
 
-/* ── Tracking Progress Bar ── */
+/* ── Tracking bar (small ahead/behind viz) ───────────────────── */
 .tracking-bar {
   display: flex;
   align-items: center;
   height: 4px;
   width: 60px;
-  background: rgba(128, 128, 128, 0.15);
+  background: var(--ig-border-soft);
   border-radius: 2px;
   overflow: hidden;
   margin-left: 6px;
@@ -1464,69 +1822,102 @@ mark {
 
 .tracking-ahead {
   height: 100%;
-  background: #7fb069;
+  background: var(--ig-add);
   border-radius: 2px 0 0 2px;
 }
 
 .tracking-behind {
   height: 100%;
-  background: #e06c75;
+  background: var(--ig-del);
   border-radius: 0 2px 2px 0;
 }
 
 .tracking-label {
-  font-size: 9px;
-  color: var(--vscode-foreground);
-  opacity: 0.6;
+  font-size: 9.5px;
+  color: var(--ig-fg-dim);
   margin-left: 4px;
   white-space: nowrap;
+  font-family: var(--ig-font-mono);
 }
 
-/* ── Modal Dialog Overlay ── */
+/* ── Modal overlay & dialog ──────────────────────────────────── */
 .modal-overlay {
   position: fixed;
   top: 0;
   left: 0;
   right: 0;
   bottom: 0;
-  background: rgba(0, 0, 0, 0.5);
+  background: rgba(0, 0, 0, 0.55);
   z-index: 2000;
   display: flex;
   align-items: center;
   justify-content: center;
+  font-family: var(--ig-font-ui);
+}
+
+body.vscode-light .modal-overlay {
+  background: rgba(0, 0, 0, 0.32);
 }
 
 .modal-dialog {
-  background: var(
-    --vscode-editorWidget-background,
-    var(--vscode-editor-background)
-  );
-  border: 1px solid
-    var(--vscode-editorWidget-border, var(--vscode-panel-border));
-  border-radius: 6px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
-  min-width: 400px;
-  max-width: 600px;
+  background: var(--ig-panel);
+  border: 1px solid var(--ig-border);
+  border-radius: 8px;
+  box-shadow:
+    0 24px 56px rgba(0, 0, 0, 0.55),
+    0 4px 12px rgba(0, 0, 0, 0.35);
+  min-width: 420px;
+  max-width: 640px;
   max-height: 80vh;
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  color: var(--ig-fg);
+}
+
+body.vscode-light .modal-dialog {
+  box-shadow:
+    0 24px 56px rgba(15, 20, 30, 0.22),
+    0 4px 12px rgba(15, 20, 30, 0.12);
 }
 
 .modal-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 10px 16px;
-  border-bottom: 1px solid var(--vscode-panel-border);
-  font-size: 14px;
+  height: 42px;
+  padding: 0 18px;
+  border-bottom: 1px solid var(--ig-border-soft);
+  font-size: 13px;
   font-weight: 600;
+  color: var(--ig-fg);
+}
+
+.modal-close {
+  background: transparent;
+  border: none;
+  color: var(--ig-fg-muted);
+  cursor: pointer;
+  font-size: 16px;
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 3px;
+}
+
+.modal-close:hover {
+  background: var(--ig-hover);
+  color: var(--ig-fg);
 }
 
 .modal-body {
   flex: 1;
   overflow-y: auto;
-  padding: 12px 16px;
+  padding: 14px 16px;
+  font-size: 12px;
+  color: var(--ig-fg);
 }
 
 .modal-footer {
@@ -1534,37 +1925,56 @@ mark {
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
-  padding: 10px 16px;
-  border-top: 1px solid var(--vscode-panel-border);
+  height: 44px;
+  padding: 0 16px;
+  border-top: 1px solid var(--ig-border-soft);
 }
 
-.modal-btn {
-  padding: 5px 14px;
-  border: none;
+.modal-btn,
+.btn {
+  height: 26px;
+  padding: 0 14px;
+  border: 1px solid var(--ig-border);
   border-radius: 3px;
+  background: transparent;
+  color: var(--ig-fg);
   font-size: 12px;
   cursor: pointer;
+  font-family: inherit;
 }
 
-.modal-btn-primary {
-  background: var(--vscode-button-background);
-  color: var(--vscode-button-foreground);
+.btn:hover,
+.modal-btn:hover {
+  background: var(--ig-hover);
+  border-color: var(--ig-accent);
 }
 
-.modal-btn-primary:hover {
-  background: var(--vscode-button-hoverBackground);
+.modal-btn-primary,
+.btn-primary {
+  background: var(--ig-accent);
+  color: #fff;
+  border-color: var(--ig-accent);
+}
+
+.modal-btn-primary:hover,
+.btn-primary:hover {
+  filter: brightness(1.08);
+  background: var(--ig-accent);
+  color: #fff;
+  border-color: var(--ig-accent);
 }
 
 .modal-btn-secondary {
-  background: var(--vscode-button-secondaryBackground);
-  color: var(--vscode-button-secondaryForeground);
+  background: transparent;
+  color: var(--ig-fg);
+  border-color: var(--ig-border);
 }
 
 .modal-btn-secondary:hover {
-  background: var(--vscode-button-secondaryHoverBackground);
+  background: var(--ig-hover);
 }
 
-/* ── Push Dialog ── */
+/* ── Push dialog specifics ───────────────────────────────────── */
 .push-remote-row,
 .push-branch-row {
   display: flex;
@@ -1576,19 +1986,28 @@ mark {
 
 .push-remote-row label,
 .push-branch-row label {
-  min-width: 60px;
+  min-width: 70px;
   font-weight: 500;
+  color: var(--ig-fg-muted);
 }
 
 .push-remote-select,
 .push-branch-input {
   flex: 1;
-  padding: 3px 6px;
-  background: var(--vscode-input-background);
-  color: var(--vscode-input-foreground);
-  border: 1px solid var(--vscode-input-border, transparent);
+  height: 24px;
+  padding: 0 8px;
+  background: var(--ig-bg);
+  color: var(--ig-fg);
+  border: 1px solid var(--ig-border);
   border-radius: 3px;
   font-size: 12px;
+  font-family: inherit;
+}
+
+.push-remote-select:focus,
+.push-branch-input:focus {
+  outline: none;
+  border-color: var(--ig-accent);
 }
 
 .push-options {
@@ -1603,22 +2022,28 @@ mark {
   max-height: 200px;
   overflow-y: auto;
   font-size: 11px;
-  border: 1px solid var(--vscode-panel-border);
+  border: 1px solid var(--ig-border);
   border-radius: 3px;
+  background: var(--ig-bg);
 }
 
 .push-commit-item {
   display: flex;
   align-items: center;
-  padding: 3px 8px;
-  gap: 6px;
-  border-bottom: 1px solid rgba(128, 128, 128, 0.08);
+  padding: 4px 10px;
+  gap: 8px;
+  border-bottom: 1px solid var(--ig-border-soft);
+}
+
+.push-commit-item:last-child {
+  border-bottom: none;
 }
 
 .push-commit-hash {
-  font-family: var(--vscode-editor-font-family, monospace);
-  color: var(--vscode-textLink-foreground);
+  font-family: var(--ig-font-mono);
+  color: var(--ig-accent);
   flex-shrink: 0;
+  font-size: 11px;
 }
 
 .push-commit-subject {
@@ -1628,45 +2053,45 @@ mark {
   white-space: nowrap;
 }
 
-/* ── Interactive Rebase Dialog ── */
+/* ── Interactive rebase dialog ───────────────────────────────── */
 .rebase-entry {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 4px 8px;
-  border-bottom: 1px solid rgba(128, 128, 128, 0.1);
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--ig-border-soft);
   cursor: grab;
   font-size: 12px;
 }
 
 .rebase-entry:hover {
-  background: var(--vscode-list-hoverBackground);
+  background: var(--ig-hover);
 }
 
 .rebase-entry.drag-over {
-  border-top: 2px solid var(--vscode-focusBorder);
+  border-top: 2px solid var(--ig-accent);
 }
 
 .rebase-drag-handle {
   cursor: grab;
-  color: var(--vscode-foreground);
-  opacity: 0.4;
+  color: var(--ig-fg-dim);
   font-size: 10px;
 }
 
 .rebase-action-select {
-  padding: 1px 4px;
-  background: var(--vscode-input-background);
-  color: var(--vscode-input-foreground);
-  border: 1px solid var(--vscode-input-border, transparent);
-  border-radius: 2px;
+  height: 22px;
+  padding: 0 6px;
+  background: var(--ig-bg);
+  color: var(--ig-fg);
+  border: 1px solid var(--ig-border);
+  border-radius: 3px;
   font-size: 11px;
-  min-width: 70px;
+  min-width: 80px;
 }
 
 .rebase-hash {
-  font-family: var(--vscode-editor-font-family, monospace);
-  color: var(--vscode-textLink-foreground);
+  font-family: var(--ig-font-mono);
+  color: var(--ig-accent);
   font-size: 11px;
   flex-shrink: 0;
 }
@@ -1678,24 +2103,7 @@ mark {
   white-space: nowrap;
 }
 
-/* ── Header Tab Active State ── */
-.header-tab.active {
-  opacity: 1;
-  font-weight: 600;
-  border-bottom: 2px solid var(--vscode-focusBorder);
-}
-
-.header-tab:hover {
-  opacity: 1;
-  cursor: pointer;
-}
-
-/* ── Worktree / Submodule clickable section header ── */
-.stash-section .clickable-header:hover {
-  background: var(--vscode-list-hoverBackground);
-}
-
-/* ── Maximized layout: hide branch panel, expand commit list ── */
+/* ── Maximized layout ────────────────────────────────────────── */
 .git-log-container.maximized .branch-panel,
 .git-log-container.maximized #resize-left {
   display: none;
@@ -1703,4 +2111,20 @@ mark {
 
 .git-log-container.maximized .commit-list-panel {
   flex: 1;
+}
+
+/* ── Misc helpers (extract dialog checkboxes etc.) ───────────── */
+.extract-file-cb {
+  margin-right: 6px;
+}
+
+/* Detail branches-containing inline list */
+.detail-branches-containing {
+  font-size: 11.5px;
+  color: var(--ig-fg-muted);
+  padding: 4px 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
 }

@@ -294,16 +294,14 @@ window.addEventListener("message", (event) => {
   }
 });
 
-// ── Graph Colors (IntelliJ-style) ──
+// ── Graph Colors (calm, low-saturation lane palette) ──
 const GRAPH_COLORS = [
-  "#4a90d9", // blue
-  "#7fb069", // green
-  "#e07046", // orange
-  "#c678dd", // purple
-  "#e5c07b", // yellow
-  "#56b6c2", // cyan
-  "#e06c75", // red
-  "#61afef", // light blue
+  "#5e9bd6", // blue
+  "#73be73", // green
+  "#cfa45f", // amber
+  "#b18cd6", // purple
+  "#5fb8b3", // teal
+  "#d6636b", // red
 ];
 
 // ── Render ──
@@ -366,6 +364,7 @@ function render(): void {
           </div>
         </div>
       </div>
+      ${renderStatusBar()}
     </div>
   `;
 
@@ -379,6 +378,7 @@ function render(): void {
   renderSubmoduleSection();
   setupTabHandlers();
   setupHeaderButtons();
+  setupStatusBarHandlers();
   if (state.activeTab === "console") renderConsoleTab();
   if (
     state.selectedCommit &&
@@ -386,6 +386,32 @@ function render(): void {
   ) {
     renderCommitDetail();
   }
+}
+
+function renderStatusBar(): string {
+  const branchName = state.currentBranch || "—";
+  const branchInfo = state.branches.find((b) => b.name === branchName);
+  const ahead = branchInfo?.ahead || 0;
+  const behind = branchInfo?.behind || 0;
+  const aheadCls = ahead > 0 ? "status-ahead has" : "status-ahead";
+  const behindCls = behind > 0 ? "status-behind has" : "status-behind";
+  const hash = state.selectedCommit?.shortHash || "";
+  const commitCount = state.commits.length;
+
+  return `
+    <div class="status-bar">
+      <span class="status-branch" title="Current branch">
+        <span class="codicon codicon-git-branch"></span>${escapeHtml(branchName)}
+      </span>
+      <span class="${aheadCls}" title="Ahead of upstream">↑ ${ahead}</span>
+      <span class="${behindCls}" title="Behind upstream">↓ ${behind}</span>
+      <span class="status-divider">·</span>
+      <span title="Total commits in view">${commitCount} commits</span>
+      <span class="status-spacer"></span>
+      ${hash ? `<span class="status-hash" id="status-hash" title="Click to copy hash">${escapeHtml(hash)}</span><span class="status-divider">·</span>` : ""}
+      <span>UTF-8</span>
+    </div>
+  `;
 }
 
 function renderActionToolbar(): string {
@@ -820,11 +846,11 @@ function renderRefTags(refs: import("../shared/types").RefTag[]): string {
       used.add(matchingRemote.name);
       const remoteName = matchingRemote.remote || "origin";
       tags.push(
-        `<span class="ref-tag ref-combined">⑂ ${escapeHtml(remoteName)} &amp; ${escapeHtml(local.name)}</span>`,
+        `<span class="ref-tag ref-combined"><span class="ref-glyph">⎇</span>${escapeHtml(remoteName)} &amp; ${escapeHtml(local.name)}</span>`,
       );
     } else {
       tags.push(
-        `<span class="ref-tag ref-local">⑂ ${escapeHtml(local.name)}</span>`,
+        `<span class="ref-tag ref-local"><span class="ref-glyph">⎇</span>${escapeHtml(local.name)}</span>`,
       );
     }
   }
@@ -833,7 +859,7 @@ function renderRefTags(refs: import("../shared/types").RefTag[]): string {
   for (const remote of remoteRefs) {
     if (!used.has(remote.name)) {
       tags.push(
-        `<span class="ref-tag ref-remote">${escapeHtml(remote.name)}</span>`,
+        `<span class="ref-tag ref-remote"><span class="ref-glyph">⇡</span>${escapeHtml(remote.name)}</span>`,
       );
     }
   }
@@ -842,7 +868,7 @@ function renderRefTags(refs: import("../shared/types").RefTag[]): string {
   for (const ref of otherRefs) {
     if (ref.type === "tag") {
       tags.push(
-        `<span class="ref-tag ref-tag-label">▷ ${escapeHtml(ref.name)}</span>`,
+        `<span class="ref-tag ref-tag-label"><span class="ref-glyph">▷</span>${escapeHtml(ref.name)}</span>`,
       );
     }
   }
@@ -867,27 +893,29 @@ function renderCommitRow(
       const color = GRAPH_COLORS[col.color % GRAPH_COLORS.length];
       switch (col.type) {
         case "commit":
-          cols.push(`<circle cx="${x}" cy="11" r="3.5" fill="${color}" />`);
           cols.push(
-            `<line x1="${x}" y1="0" x2="${x}" y2="7" stroke="${color}" stroke-width="1.5" />`,
+            `<line x1="${x}" y1="0" x2="${x}" y2="8" stroke="${color}" stroke-width="1.25" />`,
           );
           cols.push(
-            `<line x1="${x}" y1="15" x2="${x}" y2="22" stroke="${color}" stroke-width="1.5" />`,
+            `<line x1="${x}" y1="14" x2="${x}" y2="22" stroke="${color}" stroke-width="1.25" />`,
+          );
+          cols.push(
+            `<circle class="graph-node" cx="${x}" cy="11" r="3.2" fill="var(--ig-bg)" stroke="${color}" stroke-width="1.5" />`,
           );
           break;
         case "pass-through":
           cols.push(
-            `<line x1="${x}" y1="0" x2="${x}" y2="22" stroke="${color}" stroke-width="1.5" />`,
+            `<line x1="${x}" y1="0" x2="${x}" y2="22" stroke="${color}" stroke-width="1.25" />`,
           );
           break;
         case "merge-right":
         case "merge-left": {
           const commitX = (commit.graphLane || 0) * 14 + 7;
           cols.push(
-            `<line x1="${x}" y1="0" x2="${x}" y2="11" stroke="${color}" stroke-width="1.5" />`,
+            `<line x1="${x}" y1="0" x2="${x}" y2="11" stroke="${color}" stroke-width="1.25" />`,
           );
           cols.push(
-            `<line x1="${x}" y1="11" x2="${commitX}" y2="11" stroke="${color}" stroke-width="1.5" />`,
+            `<line x1="${x}" y1="11" x2="${commitX}" y2="11" stroke="${color}" stroke-width="1.25" />`,
           );
           break;
         }
@@ -895,7 +923,7 @@ function renderCommitRow(
         case "fork-right": {
           const commitX2 = (commit.graphLane || 0) * 14 + 7;
           cols.push(
-            `<line x1="${commitX2}" y1="11" x2="${x}" y2="22" stroke="${color}" stroke-width="1.5" />`,
+            `<line x1="${commitX2}" y1="11" x2="${x}" y2="22" stroke="${color}" stroke-width="1.25" />`,
           );
           break;
         }
@@ -2227,6 +2255,7 @@ function selectCommit(hash: string): void {
   vscode.postMessage({ type: "fetch-commit-detail", hash });
   vscode.postMessage({ type: "fetch-branches-containing", hash });
   renderVisible();
+  updateStatusBar();
 }
 
 function formatDate(timestamp: number): string {
@@ -3398,6 +3427,42 @@ function setupHeaderButtons(): void {
   document.querySelector<HTMLButtonElement>('[title="Close"]')?.addEventListener("click", () => {
     vscode.postMessage({ type: "close-panel" });
   });
+}
+
+function setupStatusBarHandlers(): void {
+  document.getElementById("status-hash")?.addEventListener("click", () => {
+    if (state.selectedCommit) {
+      vscode.postMessage({
+        type: "copy-to-clipboard",
+        text: state.selectedCommit.hash,
+      });
+    }
+  });
+}
+
+function updateStatusBar(): void {
+  const bar = document.querySelector(".status-bar");
+  if (!bar) return;
+  const branchName = state.currentBranch || "—";
+  const branchInfo = state.branches.find((b) => b.name === branchName);
+  const ahead = branchInfo?.ahead || 0;
+  const behind = branchInfo?.behind || 0;
+  const hash = state.selectedCommit?.shortHash || "";
+  const commitCount = state.commits.length;
+
+  bar.innerHTML = `
+    <span class="status-branch" title="Current branch">
+      <span class="codicon codicon-git-branch"></span>${escapeHtml(branchName)}
+    </span>
+    <span class="${ahead > 0 ? "status-ahead has" : "status-ahead"}" title="Ahead of upstream">↑ ${ahead}</span>
+    <span class="${behind > 0 ? "status-behind has" : "status-behind"}" title="Behind upstream">↓ ${behind}</span>
+    <span class="status-divider">·</span>
+    <span title="Total commits in view">${commitCount} commits</span>
+    <span class="status-spacer"></span>
+    ${hash ? `<span class="status-hash" id="status-hash" title="Click to copy hash">${escapeHtml(hash)}</span><span class="status-divider">·</span>` : ""}
+    <span>UTF-8</span>
+  `;
+  setupStatusBarHandlers();
 }
 
 
