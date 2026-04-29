@@ -44,6 +44,7 @@ let state = {
   stashes: [] as StashEntry[],
   compareHash: null as string | null, // for compare-two-commits
   selectedCommits: new Set<string>(), // multi-select hashes for batch operations
+  inCurrentBranchHashes: new Set<string>(), // commits reachable from HEAD (visible subset)
   pendingAction: null as null | {
     kind: "diff-first-file" | "diff-with-local-first-file";
     hash: string;
@@ -109,6 +110,7 @@ window.addEventListener("message", (event) => {
         : msg.commits;
       state.hasMore = msg.hasMore;
       syncSelectionWithCommitList();
+      recomputeInCurrentBranch();
       render();
       break;
     case "branches-loaded":
@@ -116,6 +118,7 @@ window.addEventListener("message", (event) => {
       state.tags = msg.tags;
       state.currentBranch = msg.current;
       state.currentRepositoryName = getRepositoryName(msg.workspaceRoot);
+      recomputeInCurrentBranch();
       renderBranchTree();
       render();
       break;
@@ -822,6 +825,73 @@ function updateMultiSelectVisuals(): void {
   });
 }
 
+// Compute the set of visible commits reachable from the current branch's tip.
+// Mirrors IntelliJ's CurrentBranchHighlighter: BFS from HEAD through parents,
+// constrained to commits actually loaded in the log. Out-of-window ancestors
+// won't be tagged, but that's acceptable visual approximation.
+function recomputeInCurrentBranch(): void {
+  const set = new Set<string>();
+  if (state.commits.length === 0 || !state.currentBranch) {
+    state.inCurrentBranchHashes = set;
+    return;
+  }
+  const byHash = new Map<string, CommitInfo>();
+  for (const c of state.commits) byHash.set(c.hash, c);
+
+  // Find HEAD's full hash from the visible log first (commit ref typed "head").
+  // That avoids a hash-format mismatch — branches API returns 7-char short
+  // hashes (`%(objectname:short)`), but commit.hash is the full 40-char SHA.
+  let headHash: string | undefined = state.commits.find((c) =>
+    c.refs.some((r) => r.type === "head"),
+  )?.hash;
+
+  // Fallback 1: a local-branch ref matching state.currentBranch.
+  if (!headHash) {
+    headHash = state.commits.find((c) =>
+      c.refs.some((r) => r.type === "local" && r.name === state.currentBranch),
+    )?.hash;
+  }
+
+  // Fallback 2: prefix-match the short hash from BranchInfo.
+  if (!headHash) {
+    const shortHead = state.branches.find(
+      (b) => b.name === state.currentBranch,
+    )?.lastCommitHash;
+    if (shortHead) {
+      headHash = state.commits.find((c) => c.hash.startsWith(shortHead))?.hash;
+    }
+  }
+
+  if (!headHash) {
+    state.inCurrentBranchHashes = set;
+    return;
+  }
+
+  const stack: string[] = [headHash];
+  while (stack.length > 0) {
+    const h = stack.pop()!;
+    if (set.has(h)) continue;
+    set.add(h);
+    const c = byHash.get(h);
+    if (!c) continue;
+    for (const p of c.parents) {
+      if (!set.has(p)) stack.push(p);
+    }
+  }
+  state.inCurrentBranchHashes = set;
+}
+
+// Highlight is suppressed when the user explicitly filters to the current
+// branch — every visible commit would be in HEAD, so the tint adds no info.
+function shouldHighlightCurrentBranch(): boolean {
+  if (!state.currentBranch) return false;
+  if (state.inCurrentBranchHashes.size === 0) return false;
+  if (state.filter.branch && state.filter.branch === state.currentBranch) {
+    return false;
+  }
+  return true;
+}
+
 function ensureRowVisible(index: number): void {
   if (!_scrollEl) return;
   const rowTop = index * ROW_HEIGHT;
@@ -965,9 +1035,13 @@ function renderCommitRow(
       : null;
   const branchBgStyle = branchColor ? `background: ${branchColor}12;` : "";
   const branchHighlightClass = state.filter.branch ? " branch-highlight" : "";
+  const inCurrentBranch =
+    shouldHighlightCurrentBranch() &&
+    state.inCurrentBranchHashes.has(commit.hash);
+  const currentBranchClass = inCurrentBranch ? " in-current-branch" : "";
 
   return `
-    <div class="commit-row ${isSelected ? "selected" : ""}${branchHighlightClass}"
+    <div class="commit-row ${isSelected ? "selected" : ""}${branchHighlightClass}${currentBranchClass}"
       data-hash="${commit.hash}"
       style="position: absolute; top: ${y}px; height: 22px; left: 0; right: 0; ${branchBgStyle}">
       <div class="col-graph" style="min-width: ${Math.max(graphWidth, 40)}px">${graphSvg}</div>
@@ -3661,8 +3735,9 @@ function renderTrackingProgress(branch: BranchInfo): string {
   if (!branch.upstream) return "";
   const ahead = branch.ahead || 0;
   const behind = branch.behind || 0;
-  if (ahead === 0 && behind === 0)
-    return '<span class="tracking-sync">✓</span>';
+  // Synced (no ahead/behind) shows nothing — matches IntelliJ. The row stays
+  // clean and only diverged branches get visual weight.
+  if (ahead === 0 && behind === 0) return "";
   const total = ahead + behind;
   const aheadPct = total > 0 ? (ahead / total) * 100 : 0;
   return `<span class="tracking-bar" title="↑${ahead} ↓${behind}">

@@ -836,6 +836,27 @@ body.vscode-light .filter-chip-clear {
   color: var(--ig-sel-fg);
 }
 
+/* Current-branch background tint — mirrors IntelliJ's CurrentBranchHighlighter
+   (rgb 63,71,73 dark / 228,250,255 light). Applied to commits reachable from
+   HEAD when the log isn't filtered to the current branch alone. */
+.commit-row.in-current-branch {
+  background: rgb(63, 71, 73);
+}
+
+body.vscode-light .commit-row.in-current-branch {
+  background: rgb(228, 250, 255);
+}
+
+.commit-row.in-current-branch:hover {
+  background: var(--ig-hover);
+}
+
+.commit-row.in-current-branch.selected,
+.commit-row.in-current-branch.multi-selected {
+  background: var(--ig-sel-bg);
+  color: var(--ig-sel-fg);
+}
+
 .col-graph {
   flex-shrink: 0;
   min-width: 40px;
