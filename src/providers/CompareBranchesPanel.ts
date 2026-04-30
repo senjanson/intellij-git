@@ -1,4 +1,5 @@
 import * as vscode from "vscode";
+import * as path from "path";
 import { GitService } from "../git/GitService";
 import { GitFileContentProvider } from "./GitFileContentProvider";
 import { getNonce } from "../utils/nonce";
@@ -159,6 +160,65 @@ export class CompareBranchesPanel {
           case "compare-with-current":
             // Refresh button — re-run the compare against same branches.
             await this._loadCompareData();
+            break;
+          // ── File context menu actions (mirrored from GitLogPanelProvider) ──
+          // The compare webview is its own message channel, so the main
+          // provider's handlers don't reach it. We re-implement the file-only
+          // ones here so right-click actions in the detail file list work.
+          case "open-file-readonly": {
+            const uri = GitFileContentProvider.createUri(
+              msg.filePath,
+              msg.hash,
+              this._gitService.workspaceRoot,
+            );
+            await vscode.commands.executeCommand("vscode.open", uri);
+            break;
+          }
+          case "diff-with-local": {
+            const leftUri = GitFileContentProvider.createUri(
+              msg.filePath,
+              msg.hash,
+              this._gitService.workspaceRoot,
+            );
+            const absPath = path.join(
+              this._gitService.workspaceRoot,
+              msg.filePath,
+            );
+            const rightUri = vscode.Uri.file(absPath);
+            const title = `${msg.filePath} (${msg.hash.substring(0, 8)} ↔ Local)`;
+            await vscode.commands.executeCommand(
+              "vscode.diff",
+              leftUri,
+              rightUri,
+              title,
+            );
+            break;
+          }
+          case "show-file-history": {
+            // Delegate to the bottom-panel provider via VSCode command — keeps
+            // file-history mode owned by a single channel.
+            await vscode.commands.executeCommand(
+              "intellijGit.showFileHistory",
+              msg.filePath,
+            );
+            break;
+          }
+          case "copy-file-path": {
+            const copyPath = msg.relative
+              ? msg.path
+              : path.join(this._gitService.workspaceRoot, msg.path);
+            await vscode.env.clipboard.writeText(copyPath);
+            break;
+          }
+          case "ignore-file":
+            try {
+              await this._gitService.ignoreFile(msg.path);
+              vscode.window.showInformationMessage(
+                `Added '${msg.path}' to .gitignore`,
+              );
+            } catch (e: any) {
+              vscode.window.showErrorMessage(`Ignore failed: ${e.message}`);
+            }
             break;
         }
       }),

@@ -132,9 +132,28 @@ document.addEventListener("DOMContentLoaded", () => {
   vscode.postMessage({ type: "fetch-stash-list" });
   // Initial status bar ahead/behind, then refresh on a 30s poll while mounted.
   vscode.postMessage({ type: "fetch-branch-sync" });
-  setInterval(() => {
-    vscode.postMessage({ type: "fetch-branch-sync" });
-  }, 30000);
+  // Pause the poll while the webview is hidden so we don't accumulate stale
+  // intervals across show/hide cycles when retainContextWhenHidden=true.
+  let _branchSyncTimer: number | null = null;
+  const startSyncPoll = () => {
+    if (_branchSyncTimer !== null) return;
+    _branchSyncTimer = window.setInterval(() => {
+      vscode.postMessage({ type: "fetch-branch-sync" });
+    }, 30000);
+  };
+  const stopSyncPoll = () => {
+    if (_branchSyncTimer === null) return;
+    window.clearInterval(_branchSyncTimer);
+    _branchSyncTimer = null;
+  };
+  startSyncPoll();
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) stopSyncPoll();
+    else {
+      startSyncPoll();
+      vscode.postMessage({ type: "fetch-branch-sync" });
+    }
+  });
 });
 
 window.addEventListener("message", (event) => {
@@ -397,6 +416,18 @@ const GRAPH_COLORS = [
 
 // ── Render ──
 function render(): void {
+  // If the user has a modal open (push dialog, danger confirm, rebase editor,
+  // remotes/GPG/submodule/worktree manager, etc.) a background data push must
+  // not blow away the dialog DOM. Do a partial refresh of the surfaces that
+  // matter and bail out before innerHTML rewrites the whole shell.
+  const hasOpenModal = document.querySelector(".modal-overlay") !== null;
+  if (hasOpenModal && !_isComparePanel) {
+    renderBranchTree();
+    renderVisible();
+    renderCommitDetail();
+    updateStatusBar();
+    return;
+  }
   // Clean up any leftover context menus from previous renders
   document.querySelectorAll(".context-menu").forEach((el) => el.remove());
   const root = document.getElementById("root")!;
@@ -554,15 +585,15 @@ function renderActionToolbar(): string {
   return `
     <div class="action-toolbar">
       <div class="action-group">
-        <button class="action-btn" id="btn-quick-fetch" title="Fetch All Remotes">
+        <button class="action-btn" id="btn-quick-fetch" title="Fetch All Remotes (⌘T)">
           <span class="codicon codicon-cloud-download"></span>
           <span class="action-btn-label">Fetch</span>
         </button>
-        <button class="action-btn" id="btn-quick-pull" title="Pull Current Branch">
+        <button class="action-btn" id="btn-quick-pull" title="Pull Current Branch (⌘⇧A)">
           <span class="codicon codicon-arrow-down"></span>
           <span class="action-btn-label">Pull</span>
         </button>
-        <button class="action-btn" id="btn-quick-push" title="Push Current Branch">
+        <button class="action-btn" id="btn-quick-push" title="Push Current Branch (⌘⇧K)">
           <span class="codicon codicon-arrow-up"></span>
           <span class="action-btn-label">Push</span>
         </button>
@@ -584,7 +615,7 @@ function renderActionToolbar(): string {
       </div>
       <div class="action-separator"></div>
       <div class="action-group">
-        <button class="action-btn" id="btn-toolbar-stash" title="Stash Changes">
+        <button class="action-btn" id="btn-toolbar-stash" title="Stash Changes (⌘⌥S)">
           <span class="codicon codicon-archive"></span>
           <span class="action-btn-label">Stash</span>
         </button>
@@ -594,7 +625,7 @@ function renderActionToolbar(): string {
       </div>
       <div style="flex:1"></div>
       <div class="action-group">
-        <button class="icon-btn" id="btn-toolbar-refresh" title="Refresh">
+        <button class="icon-btn" id="btn-toolbar-refresh" title="Refresh (⌘⇧R)">
           <span class="codicon codicon-refresh"></span>
         </button>
       </div>
@@ -1120,19 +1151,21 @@ function renderCommitRow(
         case "merge-right":
         case "merge-left": {
           const commitX = (commit.graphLane || 0) * 14 + 7;
+          // Vertical lane segment, then a quadratic Bezier elbow that lands
+          // tangent-horizontal at the commit dot. Keeping the straight segment
+          // prevents the line from looking diagonal across the whole row.
           cols.push(
-            `<line x1="${x}" y1="0" x2="${x}" y2="11" stroke="${color}" stroke-width="1.25" />`,
-          );
-          cols.push(
-            `<line x1="${x}" y1="11" x2="${commitX}" y2="11" stroke="${color}" stroke-width="1.25" />`,
+            `<path d="M ${x} 0 V 7 Q ${x} 11 ${commitX} 11" fill="none" stroke="${color}" stroke-width="1.25" />`,
           );
           break;
         }
         case "fork-left":
         case "fork-right": {
           const commitX2 = (commit.graphLane || 0) * 14 + 7;
+          // Horizontal departure from the commit dot, quadratic Bezier elbow,
+          // then a vertical lane segment to the bottom of the row.
           cols.push(
-            `<line x1="${commitX2}" y1="11" x2="${x}" y2="22" stroke="${color}" stroke-width="1.25" />`,
+            `<path d="M ${commitX2} 11 Q ${x} 11 ${x} 15 V 22" fill="none" stroke="${color}" stroke-width="1.25" />`,
           );
           break;
         }
@@ -1924,13 +1957,35 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
     { kind: "group", label: "Reset" },
     {
       label: "Reset Current Branch → Soft",
-      action: () =>
-        vscode.postMessage({ type: "reset-to-commit", hash, mode: "soft" }),
+      action: async () => {
+        const confirmed = await showDangerConfirmDialog({
+          title: "Reset current branch (soft)?",
+          primaryLabel: "Reset Soft",
+          message: "Move HEAD to",
+          hash,
+          ref: commit.subject,
+          secondary: "Index and working tree are kept.",
+          severity: "info",
+        });
+        if (!confirmed) return;
+        vscode.postMessage({ type: "reset-to-commit", hash, mode: "soft" });
+      },
     },
     {
       label: "Reset Current Branch → Mixed",
-      action: () =>
-        vscode.postMessage({ type: "reset-to-commit", hash, mode: "mixed" }),
+      action: async () => {
+        const confirmed = await showDangerConfirmDialog({
+          title: "Reset current branch (mixed)?",
+          primaryLabel: "Reset Mixed",
+          message: "Move HEAD and reset the index to",
+          hash,
+          ref: commit.subject,
+          secondary: "Working tree changes are kept.",
+          severity: "info",
+        });
+        if (!confirmed) return;
+        vscode.postMessage({ type: "reset-to-commit", hash, mode: "mixed" });
+      },
     },
     {
       label: "Reset Current Branch → Hard",
@@ -1953,12 +2008,23 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
     },
     {
       label: "Reset Current Branch → Keep",
-      action: () =>
+      action: async () => {
+        const confirmed = await showDangerConfirmDialog({
+          title: "Reset current branch (keep)?",
+          primaryLabel: "Reset Keep",
+          message: "Move HEAD to",
+          hash,
+          ref: commit.subject,
+          secondary: "Local modifications are kept (refuses if conflicting).",
+          severity: "info",
+        });
+        if (!confirmed) return;
         vscode.postMessage({
           type: "reset-to-commit-with-mode",
           hash,
           mode: "keep",
-        }),
+        });
+      },
     },
   );
 
@@ -1972,12 +2038,23 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
     {
       label: "Push Up To This Commit...",
       icon: "↑",
-      action: () =>
+      danger: true,
+      action: async () => {
+        const confirmed = await showDangerConfirmDialog({
+          title: "Push up to this commit?",
+          primaryLabel: "Force Push",
+          message:
+            "This rewrites remote history (uses --force-with-lease). HEAD will move to",
+          hash,
+          ref: commit.subject,
+        });
+        if (!confirmed) return;
         vscode.postMessage({
           type: "push-up-to-commit",
           hash,
           remote: "origin",
-        }),
+        });
+      },
     },
     {
       label: "Create Patch from Commit",
@@ -2266,7 +2343,7 @@ const GLYPH_TO_CODICON: Record<string, string> = {
   "⤳": "git-merge",
   "↻": "sync",
   "⇆": "git-compare",
-  "⌘": "git-pull-request-create", // cherry-pick (closest match)
+  "⌘": "repo-pull", // cherry-pick: "pull a single commit over"
   "⧉": "copy",
   "⌶": "comment",
   "↶": "discard",
@@ -2722,10 +2799,23 @@ function getPanelSubtitle(): string {
 }
 
 function selectCommit(hash: string): void {
-  const commit = state.commits.find((c) => c.hash === hash);
+  // In compare-panel mode `state.commits` is empty — the diverged commits live
+  // on `state.compare`. Look there too so things like clicking a parent hash
+  // in the detail panel don't blow away the current selection.
+  let commit = state.commits.find((c) => c.hash === hash);
+  if (!commit && state.compare) {
+    commit =
+      state.compare.onlyInBranch.find((c) => c.hash === hash) ||
+      state.compare.onlyInOther.find((c) => c.hash === hash);
+  }
   if (commit) {
     state.selectedCommit = commit;
     state.selectedIndex = state.commits.indexOf(commit);
+    state.requestedCommitDetailHash = hash;
+  } else if (_isComparePanel) {
+    // Parent / ancestor commit not in the diverged set — fetch detail anyway
+    // so the user can still inspect it, but keep the previous selection
+    // metadata intact rather than blanking the panel.
     state.requestedCommitDetailHash = hash;
   } else {
     state.selectedIndex = -1;
@@ -3253,8 +3343,28 @@ function renderComparePane(
                 ? "No commits match the filter"
                 : "No diverging commits"
             }</div>`
-          : `
+          : (() => {
+              // Single-lane graph column: each pane shows a linear sequence of
+              // diverged commits, so we draw a hollow dot + connector lines
+              // matching the main log graph's visual language.
+              const laneColor =
+                paneId === "top" ? GRAPH_COLORS[0] : GRAPH_COLORS[1];
+              const lastIdx = filtered.length - 1;
+              const renderGraphCell = (i: number): string => {
+                const top =
+                  i > 0
+                    ? `<line x1="7" y1="0" x2="7" y2="8" stroke="${laneColor}" stroke-width="1.25" />`
+                    : "";
+                const bottom =
+                  i < lastIdx
+                    ? `<line x1="7" y1="14" x2="7" y2="22" stroke="${laneColor}" stroke-width="1.25" />`
+                    : "";
+                const dot = `<circle class="graph-node" cx="7" cy="11" r="3.2" fill="var(--ig-bg)" stroke="${laneColor}" stroke-width="1.5" />`;
+                return `<svg class="graph-svg" width="14" height="22">${top}${bottom}${dot}</svg>`;
+              };
+              return `
         <div class="cmp-pane-list-header">
+          <span class="cmp-col-graph" aria-label="Graph"></span>
           <span class="cmp-col-hash">Hash</span>
           <span class="cmp-col-subject">Subject</span>
           <span class="cmp-col-author">Author</span>
@@ -3262,11 +3372,12 @@ function renderComparePane(
         </div>
         <div class="cmp-pane-body" data-pane-body="${paneId}">
           ${filtered
-            .map((c) => {
+            .map((c, i) => {
               const date = formatDate(c.authorTimestamp);
               const isSel = selectedHash === c.hash;
               return `
                 <div class="cmp-commit-row${isSel ? " selected" : ""}" data-hash="${escapeHtml(c.hash)}" title="${escapeHtml(c.subject)}">
+                  <span class="cmp-col-graph">${renderGraphCell(i)}</span>
                   <span class="cmp-col-hash">${escapeHtml(c.shortHash)}</span>
                   <span class="cmp-col-subject">${escapeHtml(c.subject)}</span>
                   <span class="cmp-col-author">${escapeHtml(c.authorName)}</span>
@@ -3276,15 +3387,20 @@ function renderComparePane(
             })
             .join("")}
         </div>
-      `
+      `;
+            })()
       }
     </div>
   `;
 }
 
-function setupCompareHandlers(): void {
+// `scope` defaults to the whole document for full re-renders. When called from
+// `rerenderComparePane` we pass just the replaced pane element so we don't
+// double-bind listeners on the un-replaced pane's surviving DOM nodes — every
+// keystroke would otherwise stack one more click handler per commit row.
+function setupCompareHandlers(scope: ParentNode = document): void {
   // Click a commit row → select & populate detail panel.
-  document.querySelectorAll(".cmp-commit-row").forEach((el) => {
+  scope.querySelectorAll(".cmp-commit-row").forEach((el) => {
     el.addEventListener("click", () => {
       const hash = (el as HTMLElement).dataset.hash;
       if (!hash || !state.compare) return;
@@ -3300,6 +3416,8 @@ function setupCompareHandlers(): void {
       vscode.postMessage({ type: "fetch-commit-detail", hash });
       vscode.postMessage({ type: "fetch-branches-containing", hash });
 
+      // Selection class toggle still runs across the whole document — both
+      // panes share the single-selection invariant.
       document.querySelectorAll(".cmp-commit-row").forEach((r) => {
         const h = (r as HTMLElement).dataset.hash;
         r.classList.toggle("selected", h === hash);
@@ -3309,7 +3427,7 @@ function setupCompareHandlers(): void {
   });
 
   // Per-pane text/hash filter input — re-render just that pane on each keystroke.
-  document
+  scope
     .querySelectorAll<HTMLInputElement>(".cmp-filter-input")
     .forEach((input) => {
       input.addEventListener("input", () => {
@@ -3323,7 +3441,7 @@ function setupCompareHandlers(): void {
     });
 
   // Per-pane refresh — re-runs the same compare against the same branches.
-  document
+  scope
     .querySelectorAll<HTMLButtonElement>(".cmp-pane-refresh")
     .forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -3364,7 +3482,7 @@ function rerenderComparePane(which: "top" | "bottom"): void {
   const replacement = tmp.firstElementChild as HTMLElement | null;
   if (replacement) {
     paneEl.replaceWith(replacement);
-    setupCompareHandlers();
+    setupCompareHandlers(replacement);
     // Restore focus & caret to the just-edited input.
     const input = document.querySelector<HTMLInputElement>(
       `.cmp-filter-input[data-pane="${which}"]`,
@@ -3868,6 +3986,13 @@ interface DangerConfirmOptions {
   ref?: string;
   /** Override the default secondary line. */
   secondary?: string;
+  /**
+   * "danger" (default) styles the primary button red and shows a "!" icon.
+   * "info" reuses the dialog chrome for non-destructive confirms (e.g.
+   * Reset Soft/Mixed/Keep) so the entire confirm flow stays in the webview
+   * instead of falling back to VS Code's native warning modal.
+   */
+  severity?: "danger" | "info";
 }
 
 function showDangerConfirmDialog(
@@ -3885,9 +4010,17 @@ function showDangerConfirmDialog(
     const refHtml = opts.ref
       ? `<span class="quote">"${escapeHtml(opts.ref)}"</span>`
       : "";
+    const severity = opts.severity ?? "danger";
+    const isDanger = severity === "danger";
     const secondaryText =
       opts.secondary ??
-      "This action cannot be undone if the change has been pushed.";
+      (isDanger
+        ? "This action cannot be undone if the change has been pushed."
+        : "");
+    const iconHtml = isDanger ? `<div class="dialog-danger-icon">!</div>` : "";
+    const primaryClass = isDanger
+      ? "btn btn-primary modal-btn-primary danger"
+      : "btn btn-primary modal-btn-primary";
 
     const overlay = document.createElement("div");
     overlay.className = "modal-overlay";
@@ -3900,16 +4033,16 @@ function showDangerConfirmDialog(
         </div>
         <div class="modal-body">
           <div class="dialog-row">
-            <div class="dialog-danger-icon">!</div>
+            ${iconHtml}
             <div class="dialog-danger-text">
               ${escapeHtml(opts.message)}${hashHtml}${refHtml}
-              <span class="secondary">${escapeHtml(secondaryText)}</span>
+              ${secondaryText ? `<span class="secondary">${escapeHtml(secondaryText)}</span>` : ""}
             </div>
           </div>
         </div>
         <div class="modal-footer">
           <button class="btn modal-btn-secondary" id="btn-cancel-danger">Cancel</button>
-          <button class="btn btn-primary modal-btn-primary danger" id="btn-confirm-danger">${escapeHtml(opts.primaryLabel)}</button>
+          <button class="${primaryClass}" id="btn-confirm-danger">${escapeHtml(opts.primaryLabel)}</button>
         </div>
       </div>
     `;

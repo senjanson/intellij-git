@@ -1374,6 +1374,10 @@ body.vscode-light .commit-row.in-current-branch {
 .cmp-pane-body {
   flex: 1;
   overflow-y: auto;
+  /* Reserve scrollbar gutter so column widths still match the (non-scrolling)
+     header when the list overflows. Without this, the body shifts ~14px to
+     the left when a scrollbar appears and the columns visibly misalign. */
+  scrollbar-gutter: stable;
 }
 .cmp-pane-empty {
   flex: 1;
@@ -1391,7 +1395,6 @@ body.vscode-light .commit-row.in-current-branch {
   padding: 0 14px;
   font-size: 11.5px;
   cursor: pointer;
-  border-bottom: 1px solid var(--ig-row-divider);
   color: var(--ig-fg);
 }
 .cmp-commit-row:hover {
@@ -1408,6 +1411,22 @@ body.vscode-light .commit-row.in-current-branch {
 .cmp-commit-row.selected .cmp-col-date {
   color: var(--ig-sel-fg);
   opacity: 0.85;
+}
+.cmp-col-graph {
+  flex-shrink: 0;
+  width: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.cmp-col-graph .graph-svg {
+  display: block;
+}
+.cmp-commit-row:hover .graph-node {
+  fill: var(--ig-hover);
+}
+.cmp-commit-row.selected .graph-node {
+  fill: var(--ig-sel-bg);
 }
 .cmp-col-hash {
   flex-shrink: 0;

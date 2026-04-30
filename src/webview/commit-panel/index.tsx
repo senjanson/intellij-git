@@ -178,11 +178,11 @@ function render(): void {
         <div id="operation-banner"></div>
         <div class="changes-toolbar" id="changes-toolbar">
           <button class="icon-btn" id="btn-toolbar-refresh" title="Refresh"><span class="codicon codicon-refresh"></span></button>
-          <button class="icon-btn" id="btn-toolbar-commit" title="Commit"><span class="codicon codicon-check"></span></button>
+          <button class="icon-btn" id="btn-toolbar-commit" title="Commit (⌘K)"><span class="codicon codicon-check"></span></button>
           <button class="icon-btn" id="btn-toolbar-rollback" title="Rollback"><span class="codicon codicon-discard"></span></button>
           <button class="icon-btn" id="btn-toolbar-diff" title="Show Diff"><span class="codicon codicon-diff"></span></button>
           <button class="icon-btn" id="btn-toolbar-changelists" title="Changelists"><span class="codicon codicon-list-unordered"></span></button>
-          <button class="icon-btn" id="btn-toolbar-shelve" title="Shelve Silently"><span class="codicon codicon-archive"></span></button>
+          <button class="icon-btn" id="btn-toolbar-shelve" title="Shelve Silently (⌘⇧H)"><span class="codicon codicon-archive"></span></button>
           <span class="toolbar-separator"></span>
           <button class="icon-btn" id="btn-toolbar-view-options" title="View Options"><span class="codicon codicon-eye"></span></button>
           <span class="toolbar-separator"></span>
@@ -232,8 +232,8 @@ function render(): void {
             </label>
           </div>
           <div class="commit-buttons">
-            <button class="btn btn-primary" id="btn-commit">Commit</button>
-            <button class="btn btn-secondary" id="btn-commit-push">Commit && Push</button>
+            <button class="btn btn-primary" id="btn-commit" title="Commit (⌘K)">Commit</button>
+            <button class="btn btn-secondary" id="btn-commit-push" title="Commit and Push (⌘⇧K)">Commit && Push</button>
           </div>
         </div>
         <div id="shelf-area"></div>
@@ -1760,7 +1760,7 @@ const GLYPH_TO_CODICON: Record<string, string> = {
   "⤳": "git-merge",
   "↻": "sync",
   "⇆": "git-compare",
-  "⌘": "git-pull-request-create",
+  "⌘": "repo-pull",
   "⧉": "copy",
   "⌶": "comment",
   "↶": "discard",

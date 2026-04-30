@@ -260,6 +260,11 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       this._postStashList(),
       this._postSubmodules(),
       this._postWorktrees(),
+      // Status bar ahead/behind: any refresh implies HEAD or remote-tracking
+      // could have shifted (push/pull/merge/rebase/checkout/reset/...). Push
+      // the fast sync alongside `branches-loaded` so the toolbar arrows update
+      // the moment the operation completes, not 30s later on poll.
+      this._postBranchSync(),
     ]);
     // Also send operation state
     const opState = this._gitService.getOperationState();
@@ -639,21 +644,16 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       }
 
       case "reset-to-commit": {
-        const confirm = await vscode.window.showWarningMessage(
-          `Reset to ${msg.hash.substring(0, 8)} (${msg.mode})? This may be destructive.`,
-          { modal: true },
-          "Reset",
-        );
-        if (confirm === "Reset") {
-          try {
-            await this._gitService.resetToCommit(msg.hash, msg.mode);
-            vscode.window.showInformationMessage(
-              `Reset to ${msg.hash.substring(0, 8)} (${msg.mode})`,
-            );
-            await this.refresh();
-          } catch (e: any) {
-            vscode.window.showErrorMessage(`Reset failed: ${e.message}`);
-          }
+        // Webview already handles the confirm modal (info severity for
+        // soft/mixed, danger for hard). No native warning needed.
+        try {
+          await this._gitService.resetToCommit(msg.hash, msg.mode);
+          vscode.window.showInformationMessage(
+            `Reset to ${msg.hash.substring(0, 8)} (${msg.mode})`,
+          );
+          await this.refresh();
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Reset failed: ${e.message}`);
         }
         break;
       }
@@ -1651,15 +1651,8 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       // ── Push up to commit ──
 
       case "push-up-to-commit": {
+        // Webview already confirmed (danger severity). No native warning.
         const remote = await this._resolveRemote(msg.remote);
-        const confirm = await vscode.window.showWarningMessage(
-          `Force push '${remote}' so the current branch points to ${msg.hash.substring(0, 8)}? This rewrites remote history, but will use --force-with-lease for safety.`,
-          { modal: true },
-          "Force Push",
-        );
-        if (confirm !== "Force Push") {
-          break;
-        }
         try {
           await this._gitService.pushUpToCommit(msg.hash, remote);
           vscode.window.showInformationMessage(
@@ -2044,16 +2037,8 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       // ── Reset with mode (including keep) ──
 
       case "reset-to-commit-with-mode": {
-        // For "hard" mode the webview already shows a danger-confirm modal.
-        // Other modes (keep, etc.) keep the native warning prompt.
-        if (msg.mode !== "hard") {
-          const confirmReset = await vscode.window.showWarningMessage(
-            `Reset to ${msg.hash.substring(0, 8)} (${msg.mode})?`,
-            { modal: true },
-            "Reset",
-          );
-          if (confirmReset !== "Reset") break;
-        }
+        // Webview confirms all modes ("hard" with danger severity, "keep"
+        // with info severity). No native warning needed.
         try {
           if (msg.mode === "keep") {
             await this._gitService.resetToCommitKeep(msg.hash);

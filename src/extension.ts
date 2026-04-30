@@ -223,21 +223,28 @@ export function activate(context: vscode.ExtensionContext): void {
         `Git Blame ${blameProvider.enabled ? "enabled" : "disabled"}`,
       );
     }),
-    vscode.commands.registerCommand("intellijGit.showFileHistory", async () => {
-      try {
-        const editor = vscode.window.activeTextEditor;
-        if (!editor) {
-          return;
+    vscode.commands.registerCommand(
+      "intellijGit.showFileHistory",
+      async (filePathArg?: string) => {
+        try {
+          // Programmatic invocation (from CompareBranchesPanel etc.) passes
+          // the path explicitly; the keybinding/menu invocation falls back to
+          // the active editor.
+          let filePath = filePathArg;
+          if (!filePath) {
+            const editor = vscode.window.activeTextEditor;
+            if (!editor) return;
+            filePath = getRelativePathForUri(editor.document.uri);
+          }
+          await vscode.commands.executeCommand("intellijGit.gitLog.focus");
+          await gitLogProvider.showFileHistory(filePath);
+        } catch (e: any) {
+          vscode.window.showErrorMessage(
+            `Show file history failed: ${e?.message ?? e}`,
+          );
         }
-        const filePath = getRelativePathForUri(editor.document.uri);
-        await vscode.commands.executeCommand("intellijGit.gitLog.focus");
-        await gitLogProvider.showFileHistory(filePath);
-      } catch (e: any) {
-        vscode.window.showErrorMessage(
-          `Show file history failed: ${e?.message ?? e}`,
-        );
-      }
-    }),
+      },
+    ),
     vscode.commands.registerCommand("intellijGit.fetch", async () => {
       try {
         await vscode.window.withProgress(
