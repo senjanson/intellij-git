@@ -23,6 +23,7 @@ export class BlameDecorationProvider {
   private _enabled = false;
   private _disposables: vscode.Disposable[] = [];
   private _cachedBlames = new Map<string, BlameInfo[]>();
+  private _requestGeneration = 0;
 
   constructor(private readonly _gitServiceManager: GitServiceManager) {}
 
@@ -40,6 +41,7 @@ export class BlameDecorationProvider {
 
   enable(): void {
     this._enabled = true;
+    this._requestGeneration += 1;
     // Apply blame to current editor
     const editor = vscode.window.activeTextEditor;
     if (editor) {
@@ -76,6 +78,7 @@ export class BlameDecorationProvider {
 
   disable(): void {
     this._enabled = false;
+    this._requestGeneration += 1;
     this._cachedBlames.clear();
     // Clear decorations from all visible editors
     for (const editor of vscode.window.visibleTextEditors) {
@@ -88,11 +91,16 @@ export class BlameDecorationProvider {
   }
 
   private async _applyBlame(editor: vscode.TextEditor): Promise<void> {
+    if (!this._enabled) {
+      return;
+    }
     const fsPath = editor.document.uri.fsPath;
     if (editor.document.uri.scheme !== "file") {
       return;
     }
 
+    const requestGeneration = ++this._requestGeneration;
+    const documentVersion = editor.document.version;
     try {
       let blames = this._cachedBlames.get(fsPath);
       if (!blames) {
@@ -100,7 +108,22 @@ export class BlameDecorationProvider {
           editor.document.uri,
         );
         blames = await gitService.getBlame(fsPath);
+        if (
+          !this._enabled ||
+          requestGeneration !== this._requestGeneration ||
+          editor.document.version !== documentVersion
+        ) {
+          return;
+        }
         this._cachedBlames.set(fsPath, blames);
+      }
+
+      if (
+        !this._enabled ||
+        requestGeneration !== this._requestGeneration ||
+        editor.document.version !== documentVersion
+      ) {
+        return;
       }
 
       // Calculate age range for coloring
@@ -154,7 +177,13 @@ export class BlameDecorationProvider {
     } catch (error) {
       console.warn("[IntelliJ Git] Failed to load blame annotations:", error);
       // File might not be tracked
-      editor.setDecorations(BLAME_DECORATION_TYPE, []);
+      if (
+        this._enabled &&
+        requestGeneration === this._requestGeneration &&
+        editor.document.version === documentVersion
+      ) {
+        editor.setDecorations(BLAME_DECORATION_TYPE, []);
+      }
     }
   }
 

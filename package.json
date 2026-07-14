@@ -282,25 +282,25 @@
         "command": "intellijGit.commit",
         "key": "ctrl+k",
         "mac": "cmd+k",
-        "when": "intellijGitFocus"
+        "when": "workspaceFolderCount > 0 && !inputFocus"
       },
       {
         "command": "intellijGit.push",
         "key": "ctrl+shift+k",
         "mac": "cmd+shift+k",
-        "when": "intellijGitFocus"
+        "when": "workspaceFolderCount > 0 && !inputFocus"
       },
       {
         "command": "intellijGit.fetch",
         "key": "ctrl+t",
         "mac": "cmd+t",
-        "when": "intellijGitFocus"
+        "when": "workspaceFolderCount > 0 && !inputFocus"
       },
       {
         "command": "intellijGit.pull",
         "key": "ctrl+shift+a",
         "mac": "cmd+shift+a",
-        "when": "intellijGitFocus"
+        "when": "workspaceFolderCount > 0 && !inputFocus"
       },
       {
         "command": "intellijGit.openLog",

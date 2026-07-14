@@ -177,6 +177,65 @@ describe("ChangelistManager", () => {
     }
   });
 
+  it("迁移失败时保留并继续使用旧 changelist 数据", () => {
+    const freshRoot = makeTempGitRepo();
+    try {
+      const oldDir = path.join(freshRoot, ".intellij-git");
+      const oldPath = path.join(oldDir, "changelists.json");
+      fs.mkdirSync(oldDir, { recursive: true });
+      fs.writeFileSync(
+        oldPath,
+        JSON.stringify([
+          {
+            id: "legacy-cl",
+            name: "Legacy Safe",
+            files: ["safe.ts"],
+            isDefault: true,
+          },
+        ]),
+        "utf-8",
+      );
+      const destinationDir = path.join(freshRoot, ".git", "intellij-git");
+      fs.mkdirSync(destinationDir, { recursive: true });
+      fs.chmodSync(destinationDir, 0o555);
+
+      const mgr = new ChangelistManager(freshRoot);
+
+      fs.chmodSync(destinationDir, 0o755);
+      expect(mgr.getAll()[0].name).toBe("Legacy Safe");
+      expect(fs.existsSync(oldPath)).toBe(true);
+    } finally {
+      const destinationDir = path.join(freshRoot, ".git", "intellij-git");
+      if (fs.existsSync(destinationDir)) fs.chmodSync(destinationDir, 0o755);
+      cleanup(freshRoot);
+    }
+  });
+
+  it("支持 .git 文件形式的 linked worktree 元数据目录", () => {
+    const freshRoot = makeTempGitRepo();
+    try {
+      fs.rmSync(path.join(freshRoot, ".git"), { recursive: true, force: true });
+      const actualGitDir = path.join(freshRoot, "actual-git-dir");
+      fs.mkdirSync(actualGitDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(freshRoot, ".git"),
+        `gitdir: ${actualGitDir}\n`,
+        "utf-8",
+      );
+
+      const mgr = new ChangelistManager(freshRoot);
+      mgr.create("Worktree List");
+
+      expect(
+        fs.existsSync(
+          path.join(actualGitDir, "intellij-git", "changelists.json"),
+        ),
+      ).toBe(true);
+    } finally {
+      cleanup(freshRoot);
+    }
+  });
+
   it("损坏的 JSON 文件重置为默认 changelist", () => {
     const storePath = path.join(workspaceRoot, ".git", "intellij-git", "changelists.json");
     fs.writeFileSync(storePath, "not json", "utf-8");

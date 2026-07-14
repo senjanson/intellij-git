@@ -5,17 +5,17 @@
 
 /* ── Design Tokens ───────────────────────────────────────────── */
 :root,
-body.vscode-dark,
-body.vscode-high-contrast:not(.vscode-high-contrast-light) {
+body.vscode-dark {
   --ig-bg: #1f2123;
   --ig-panel: #26282b;
   --ig-header: #2b2d30;
   --ig-border: #34363a;
   --ig-border-soft: #2d2f33;
   --ig-fg: #dfe1e5;
-  --ig-fg-muted: #9ea1a8;
-  --ig-fg-dim: #6c707e;
-  --ig-accent: #3574f0;
+  --ig-fg-muted: #b0b3b9;
+  --ig-fg-dim: #92959c;
+  --ig-accent: #79a7ff;
+  --ig-primary-bg: #285dbb;
   --ig-accent-soft: rgba(53, 116, 240, 0.16);
   --ig-sel-bg: #2e436e;
   --ig-sel-fg: #ffffff;
@@ -23,8 +23,9 @@ body.vscode-high-contrast:not(.vscode-high-contrast-light) {
   --ig-add: #73be73;
   --ig-add-soft: rgba(98, 180, 98, 0.14);
   --ig-del: #d6636b;
+  --ig-danger-bg: #a5313b;
   --ig-del-soft: rgba(214, 99, 107, 0.14);
-  --ig-warn: #cfa45f;
+  --ig-warn: #e2b86b;
   --ig-info: #5e9bd6;
   --ig-row-divider: rgba(255, 255, 255, 0.04);
 
@@ -36,17 +37,17 @@ body.vscode-high-contrast:not(.vscode-high-contrast-light) {
   --ig-lane-6: #d6636b;
 }
 
-body.vscode-light,
-body.vscode-high-contrast-light {
+body.vscode-light {
   --ig-bg: #f7f8fa;
   --ig-panel: #ffffff;
   --ig-header: #ebecf0;
   --ig-border: #d9dadd;
   --ig-border-soft: #e8e9eb;
   --ig-fg: #1f2329;
-  --ig-fg-muted: #62656a;
-  --ig-fg-dim: #90939a;
-  --ig-accent: #2f6ad9;
+  --ig-fg-muted: #56595f;
+  --ig-fg-dim: #62656a;
+  --ig-accent: #1f59bf;
+  --ig-primary-bg: #245dbd;
   --ig-accent-soft: rgba(47, 106, 217, 0.10);
   --ig-sel-bg: #cfdef9;
   --ig-sel-fg: #1f2329;
@@ -54,8 +55,9 @@ body.vscode-high-contrast-light {
   --ig-add: #3a8c3a;
   --ig-add-soft: rgba(80, 160, 80, 0.10);
   --ig-del: #c43b43;
+  --ig-danger-bg: #a5313b;
   --ig-del-soft: rgba(214, 99, 107, 0.10);
-  --ig-warn: #a07520;
+  --ig-warn: #755109;
   --ig-info: #2f6ad9;
   --ig-row-divider: rgba(0, 0, 0, 0.05);
 
@@ -80,6 +82,18 @@ body.vscode-high-contrast-light {
   margin: 0;
   padding: 0;
   box-sizing: border-box;
+}
+
+.visually-hidden {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  padding: 0 !important;
+  margin: -1px !important;
+  overflow: hidden !important;
+  clip: rect(0, 0, 0, 0) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
 }
 
 body {
@@ -357,6 +371,10 @@ body {
   display: inline-flex;
 }
 
+.file-item:focus-within .file-actions {
+  display: inline-flex;
+}
+
 .file-item.hunk-selected {
   background: var(--ig-sel-bg);
   color: var(--ig-sel-fg);
@@ -615,6 +633,14 @@ body {
   font-family: var(--ig-font-mono);
   font-size: 12.5px;
   line-height: 1.45;
+  background-image: linear-gradient(
+    to right,
+    transparent calc(9px + 72ch),
+    var(--ig-border-soft) calc(9px + 72ch),
+    var(--ig-border-soft) calc(10px + 72ch),
+    transparent calc(10px + 72ch)
+  );
+  background-repeat: no-repeat;
 }
 
 .commit-message::placeholder {
@@ -716,14 +742,14 @@ body {
 }
 
 .btn-primary {
-  background: var(--ig-accent);
+  background: var(--ig-primary-bg);
   color: #ffffff;
-  border-color: var(--ig-accent);
+  border-color: var(--ig-primary-bg);
 }
 
 .btn-primary:hover {
-  background: var(--ig-accent);
-  border-color: var(--ig-accent);
+  background: var(--ig-primary-bg);
+  border-color: var(--ig-primary-bg);
   color: #ffffff;
   filter: brightness(1.08);
 }
@@ -797,6 +823,10 @@ body {
   display: flex;
 }
 
+.stash-entry:focus-within .stash-actions {
+  display: flex;
+}
+
 .shelf-entry {
   display: flex;
   align-items: center;
@@ -837,6 +867,10 @@ body {
 }
 
 .shelf-entry:hover .shelf-actions {
+  display: flex;
+}
+
+.shelf-entry:focus-within .shelf-actions {
   display: flex;
 }
 
@@ -1167,6 +1201,36 @@ body.vscode-light .commit-popup-menu {
   font-size: 11.5px;
   line-height: 1.45;
   color: var(--ig-fg);
+  contain: layout paint style;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 18px;
+}
+
+.hunk-load-more {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 26px;
+  padding: 3px 10px;
+  color: var(--ig-accent);
+  background: var(--ig-bg);
+  border: none;
+  border-top: 1px solid var(--ig-border-soft);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.hunk-load-more span {
+  margin-left: 4px;
+  color: var(--ig-fg-dim);
+}
+
+.hunk-load-more:hover,
+.hunk-load-more:focus-visible {
+  background: var(--ig-hover);
+  outline: none;
 }
 
 .diff-line-gutter {
@@ -1345,15 +1409,15 @@ body.vscode-light .modal-dialog {
 }
 
 .modal-btn-primary {
-  background: var(--ig-accent);
+  background: var(--ig-primary-bg);
   color: #ffffff;
-  border-color: var(--ig-accent);
+  border-color: var(--ig-primary-bg);
 }
 
 .modal-btn-primary:hover {
-  background: var(--ig-accent);
+  background: var(--ig-primary-bg);
   color: #ffffff;
-  border-color: var(--ig-accent);
+  border-color: var(--ig-primary-bg);
   filter: brightness(1.08);
 }
 
@@ -1365,6 +1429,24 @@ body.vscode-light .modal-dialog {
 
 .modal-btn-secondary:hover {
   background: var(--ig-hover);
+}
+
+.compact-confirm-dialog {
+  width: min(380px, calc(100vw - 24px));
+  min-width: 0;
+}
+
+.danger-confirm-button {
+  color: #ffffff;
+  background: var(--ig-danger-bg);
+  border-color: var(--ig-danger-bg);
+}
+
+.danger-confirm-button:hover {
+  color: #ffffff;
+  background: var(--ig-danger-bg);
+  border-color: var(--ig-danger-bg);
+  filter: brightness(1.08);
 }
 
 /* ── Context menu ────────────────────────────────────────────── */
@@ -1398,9 +1480,11 @@ body.vscode-light .context-menu {
   white-space: nowrap;
 }
 
-.context-menu-item:hover {
+.context-menu-item:hover,
+.context-menu-item:focus {
   background: var(--ig-accent-soft);
   color: var(--ig-accent);
+  outline: none;
 }
 
 .context-menu-separator {
@@ -1507,7 +1591,10 @@ body.vscode-light .context-menu {
 }
 .context-menu-item:hover .menu-icon,
 .context-menu-item:hover .menu-kbd,
-.context-menu-item:hover .menu-arrow {
+.context-menu-item:hover .menu-arrow,
+.context-menu-item:focus .menu-icon,
+.context-menu-item:focus .menu-kbd,
+.context-menu-item:focus .menu-arrow {
   color: var(--ig-sel-fg);
 }
 .context-menu-item.danger:hover {
@@ -1573,6 +1660,21 @@ body.vscode-light .context-menu {
   }
 }
 
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+
+  .codicon-modifier-spin {
+    animation: none !important;
+  }
+}
+
 /* ── Search highlight ────────────────────────────────────────── */
 mark,
 .search-highlight {
@@ -1607,4 +1709,902 @@ body.vscode-light ::-webkit-scrollbar-thumb {
 
 body.vscode-light ::-webkit-scrollbar-thumb:hover {
   background: rgba(0, 0, 0, 0.28);
+}
+
+/* ── IntelliJ Git staging layout alignment ──────────────────── */
+.icon-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+  pointer-events: none;
+}
+
+.stage-root-group {
+  background: var(--ig-bg);
+}
+
+.stage-root-header {
+  display: flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 7px 0 3px;
+  gap: 4px;
+  color: var(--ig-fg);
+  background: transparent;
+  cursor: pointer;
+  user-select: none;
+}
+
+.stage-root-header:hover {
+  background: var(--ig-hover);
+}
+
+.tree-expander,
+.tree-indent-spacer {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  min-width: 14px;
+  height: 18px;
+  color: var(--ig-fg-dim);
+  font-size: 11px;
+}
+
+.tree-checkbox-spacer {
+  width: 13px;
+  min-width: 13px;
+}
+
+.stage-root-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: normal;
+  text-transform: none;
+}
+
+.stage-root-count {
+  margin-left: 3px;
+  color: var(--ig-fg-dim);
+  font-family: var(--ig-font-ui);
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.stage-file-list {
+  padding-bottom: 2px;
+}
+
+.stage-empty-state {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 72px;
+  padding: 16px;
+  color: var(--ig-fg-dim);
+  font-size: 11.5px;
+}
+
+.file-item {
+  height: 24px;
+  padding: 0 7px 0 3px;
+  gap: 4px;
+  border-bottom: none;
+  outline: none;
+  font-family: var(--ig-font-ui);
+}
+
+.file-item:hover {
+  background: var(--ig-hover);
+}
+
+.file-item.selected,
+.file-item.selected:hover {
+  background: var(--ig-sel-bg);
+  color: var(--ig-sel-fg);
+}
+
+.file-item.selected .file-basename,
+.file-item.selected .file-dir,
+.file-item.selected .file-type-icon {
+  color: var(--ig-sel-fg);
+}
+
+.file-checkbox,
+.group-checkbox {
+  width: 13px;
+  min-width: 13px;
+  height: 13px;
+}
+
+.file-type-icon {
+  width: 16px;
+  min-width: 16px;
+  color: var(--ig-fg-muted);
+}
+
+.file-path {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  color: var(--ig-fg);
+  font-family: var(--ig-font-ui);
+  font-size: 12px;
+}
+
+.file-basename {
+  flex-shrink: 0;
+  max-width: 62%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-dir {
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ig-fg-dim);
+  font-size: 11px;
+}
+
+.status-modified .file-basename {
+  color: var(--ig-info);
+}
+
+.status-added .file-basename,
+.status-untracked .file-basename {
+  color: var(--ig-add);
+}
+
+.status-deleted .file-basename {
+  color: var(--ig-del);
+  text-decoration: line-through;
+}
+
+.status-renamed .file-basename {
+  color: var(--ig-warn);
+}
+
+.status-conflicted .file-basename {
+  color: var(--ig-del);
+  font-weight: 600;
+}
+
+.ignored-file-item {
+  height: 24px;
+  padding: 0 7px 0 3px;
+  gap: 4px;
+  border-bottom: none;
+  font-family: var(--ig-font-ui);
+}
+
+.ignored-file-item .file-path,
+.ignored-file-item .file-basename,
+.ignored-file-item .file-dir {
+  color: var(--ig-fg-dim);
+  font-style: normal;
+}
+
+.dir-group-header {
+  height: 24px;
+  padding: 0 7px 0 17px;
+  gap: 4px;
+  border-bottom: none;
+}
+
+.dir-group-name {
+  font-family: var(--ig-font-ui);
+  font-size: 11.5px;
+}
+
+.dir-group-files .file-item {
+  padding-left: 31px;
+}
+
+/* Commit editor: status row, persisted splitter, split action button. */
+.commit-splitter {
+  position: relative;
+  height: 5px;
+  min-height: 5px;
+  flex-shrink: 0;
+  cursor: ns-resize;
+  background: var(--ig-bg);
+  border-top: 1px solid var(--ig-border-soft);
+}
+
+.commit-splitter::after {
+  content: "";
+  position: absolute;
+  top: 1px;
+  right: 0;
+  bottom: 1px;
+  left: 0;
+  background: transparent;
+}
+
+.commit-splitter:hover::after {
+  background: color-mix(in srgb, var(--ig-accent) 42%, transparent);
+}
+
+body.commit-resizing,
+body.commit-resizing * {
+  cursor: ns-resize !important;
+  user-select: none !important;
+}
+
+.commit-area {
+  min-height: 132px;
+  max-height: 62vh;
+  gap: 6px;
+  padding: 0 10px 8px;
+  border-top: none;
+}
+
+.commit-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 24px;
+  gap: 8px;
+  color: var(--ig-fg-muted);
+  font-size: 11px;
+}
+
+.commit-status-left {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 5px;
+}
+
+.commit-mode-summary,
+.commit-change-summary {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.commit-change-summary {
+  color: var(--ig-fg-dim);
+  font-feature-settings: "tnum";
+}
+
+.commit-message-wrapper {
+  flex: 1;
+  min-height: 0;
+}
+
+.commit-message {
+  height: 100%;
+  min-height: 0;
+  max-height: none;
+  resize: none;
+  font-size: 12px;
+}
+
+.commit-action-row {
+  display: flex;
+  align-items: center;
+  min-height: 28px;
+}
+
+.commit-action-spacer {
+  flex: 1;
+}
+
+.commit-split-button {
+  display: inline-flex;
+}
+
+.commit-main-button {
+  min-width: 92px;
+  border-radius: 3px 0 0 3px;
+}
+
+.commit-dropdown-button {
+  width: 28px;
+  min-width: 28px;
+  padding: 0;
+  border-left-color: color-mix(in srgb, #ffffff 28%, transparent);
+  border-radius: 0 3px 3px 0;
+}
+
+.commit-dropdown-button .codicon {
+  font-size: 11px;
+}
+
+.commit-options-button {
+  width: 26px;
+  min-width: 26px;
+  height: 26px;
+}
+
+/* Commit action and options popups. */
+.commit-popup-action {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 28px;
+  padding: 5px 13px;
+  gap: 8px;
+  overflow: hidden;
+  color: var(--ig-fg);
+  background: transparent;
+  border: none;
+  font-family: var(--ig-font-ui);
+  font-size: 12px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.commit-popup-action:hover,
+.commit-popup-action:focus {
+  color: var(--ig-fg);
+  background: var(--ig-accent-soft);
+  outline: none;
+}
+
+.commit-option-select-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 5px 14px 7px 35px;
+  color: var(--ig-fg-muted);
+  font-size: 11px;
+}
+
+.commit-option-select-row select {
+  width: min(260px, calc(100vw - 52px));
+  max-width: 100%;
+  height: 24px;
+  padding: 0 5px;
+  color: var(--ig-fg);
+  background: var(--ig-bg);
+  border: 1px solid var(--ig-border);
+  border-radius: 3px;
+  font-family: var(--ig-font-ui);
+  font-size: 11px;
+}
+
+.commit-options-menu {
+  width: min(300px, calc(100vw - 8px));
+  min-width: min(200px, calc(100vw - 8px));
+}
+
+@media (max-width: 300px) {
+  .commit-option-select-row {
+    padding-left: 14px;
+  }
+}
+
+.commit-history-menu {
+  width: min(360px, calc(100vw - 8px));
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.commit-history-item {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.commit-popup-empty {
+  padding: 10px 14px;
+  color: var(--ig-fg-dim);
+  font-size: 11px;
+}
+
+/* Shelf and Stash share one compact switchable region. */
+.saved-work-area {
+  flex-shrink: 0;
+  background: var(--ig-bg);
+}
+
+.saved-work-tabs {
+  display: flex;
+  align-items: flex-end;
+  height: 29px;
+  padding: 0 5px;
+  gap: 2px;
+  border-top: 1px solid var(--ig-border);
+  border-bottom: 1px solid var(--ig-border-soft);
+}
+
+.saved-work-tab {
+  position: relative;
+  align-self: stretch;
+  padding: 0 9px;
+  color: var(--ig-fg-muted);
+  background: transparent;
+  border: none;
+  font-family: var(--ig-font-ui);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.saved-work-tab:hover {
+  color: var(--ig-fg);
+  background: var(--ig-hover);
+}
+
+.saved-work-tab.active {
+  color: var(--ig-fg);
+}
+
+.saved-work-tab.active::after {
+  content: "";
+  position: absolute;
+  right: 6px;
+  bottom: 0;
+  left: 6px;
+  height: 2px;
+  background: var(--ig-accent);
+}
+
+.saved-work-count {
+  color: var(--ig-fg-dim);
+  font-size: 10.5px;
+}
+
+.saved-work-panel[hidden] {
+  display: none !important;
+}
+
+.saved-work-panel.active {
+  display: block;
+  max-height: 180px;
+  overflow: auto;
+  border-bottom: 1px solid var(--ig-border-soft);
+}
+
+.saved-work-section,
+.saved-work-section.stash-section,
+.saved-work-section.shelf-section {
+  min-height: 40px;
+  border-top: none;
+  background: var(--ig-bg);
+}
+
+.saved-work-empty {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 12px;
+  color: var(--ig-fg-dim);
+  font-size: 11px;
+}
+
+.saved-work-panel-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 25px;
+  padding: 0 5px 0 11px;
+  border-bottom: 1px solid var(--ig-border-soft);
+}
+
+.saved-work-panel-hint {
+  color: var(--ig-fg-dim);
+  font-size: 10.5px;
+}
+
+.saved-work-panel-actions {
+  display: flex;
+  align-items: center;
+}
+
+.saved-work-panel .stash-list,
+.saved-work-panel .shelf-list {
+  max-height: 154px;
+}
+
+.saved-work-panel .stash-entry,
+.saved-work-panel .shelf-entry {
+  height: 24px;
+  padding: 0 6px;
+  border-bottom: none;
+}
+
+.shelf-entry-icon,
+.stash-entry-icon {
+  flex-shrink: 0;
+  color: var(--ig-fg-muted);
+  font-size: 12px;
+}
+
+.saved-work-panel .stash-name,
+.saved-work-panel .shelf-name {
+  font-family: var(--ig-font-ui);
+  font-size: 11.5px;
+}
+
+/* ── Complete staging interaction states ────────────────────── */
+.stage-loading-state,
+.stage-error-state {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 88px;
+  padding: 14px;
+  gap: 8px;
+  color: var(--ig-fg-muted);
+  text-align: center;
+}
+
+.stage-error-state {
+  color: var(--ig-del);
+  flex-wrap: wrap;
+}
+
+.stage-state-message {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.stage-state-action,
+.stage-root-link {
+  min-height: 20px;
+  padding: 0 7px;
+  color: var(--ig-accent);
+  background: transparent;
+  border: none;
+  border-radius: 3px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.stage-state-action:hover,
+.stage-root-link:hover {
+  color: var(--ig-sel-fg);
+  background: var(--ig-primary-bg);
+}
+
+.stage-root-link {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.stage-root-group:first-child .stage-root-name {
+  min-width: 0;
+}
+
+.stage-root-group:has(.status-conflicted) > .stage-root-header {
+  color: var(--ig-del);
+}
+
+.stage-root-group.stage-drop-active {
+  background: var(--ig-accent-soft);
+  box-shadow: inset 0 0 0 1px var(--ig-accent);
+}
+
+.dir-group-header {
+  cursor: pointer;
+  user-select: none;
+  outline: none;
+}
+
+.dir-group-header:hover,
+.dir-group-header:focus-visible {
+  color: var(--ig-fg);
+  background: var(--ig-hover);
+}
+
+.file-item.pending {
+  opacity: 0.72;
+}
+
+.file-pending-icon {
+  display: inline-flex;
+  width: 18px;
+  height: 18px;
+  align-items: center;
+  justify-content: center;
+  color: var(--ig-fg-muted);
+}
+
+.partial-badge {
+  flex-shrink: 0;
+  padding: 0 4px;
+  color: var(--ig-warn);
+  background: color-mix(in srgb, var(--ig-warn) 12%, transparent);
+  border-radius: 3px;
+  font-size: 9.5px;
+  line-height: 16px;
+}
+
+.rename-origin {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ig-fg-dim);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.status-copied .file-basename {
+  color: var(--ig-warn);
+}
+
+.file-item:focus-visible,
+.stage-root-header:focus-visible,
+.commit-splitter:focus-visible,
+.saved-work-tab:focus-visible,
+.shelf-entry:focus-visible,
+.stash-entry:focus-visible,
+.ignored-file-item:focus-visible {
+  outline: 1px solid var(--ig-accent);
+  outline-offset: -1px;
+}
+
+/* The hunk preview is a horizontal split below the changes tree. */
+#hunk-diff-panel {
+  flex: 0 0 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.hunk-resize-handle {
+  width: 100%;
+  height: 5px;
+  cursor: ns-resize;
+  border-top: 1px solid var(--ig-border-soft);
+}
+
+.hunk-resize-handle:hover {
+  background: color-mix(in srgb, var(--ig-accent) 42%, transparent);
+}
+
+.hunk-diff-panel {
+  width: 100%;
+  min-width: 0;
+  min-height: 120px;
+  max-height: min(520px, 62vh);
+  border-top: 1px solid var(--ig-border);
+  border-left: none;
+}
+
+/* Commit validation/progress mirrors IntelliJ's CommitProgressPanel. */
+.commit-validation-row {
+  display: flex;
+  align-items: center;
+  min-height: 15px;
+  gap: 5px;
+  overflow: hidden;
+  color: var(--ig-fg-muted);
+  font-size: 10.5px;
+  line-height: 15px;
+  white-space: nowrap;
+}
+
+.commit-validation-row > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.commit-validation-row.error {
+  color: var(--ig-del);
+}
+
+.commit-validation-row.busy {
+  color: var(--ig-fg-muted);
+}
+
+.commit-validation-row.hint {
+  color: var(--ig-fg-dim);
+}
+
+.commit-popup-action:disabled,
+.commit-popup-action:disabled:hover {
+  color: var(--ig-fg-dim);
+  background: transparent;
+  cursor: default;
+  opacity: 0.58;
+}
+
+.commit-popup-hint {
+  max-width: 280px;
+  padding: 3px 13px 7px 37px;
+  color: var(--ig-fg-dim);
+  font-size: 10.5px;
+  line-height: 1.35;
+  white-space: normal;
+}
+
+.changelist-popup-row > span:nth-child(2) {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.changelist-popup-count {
+  margin-left: auto;
+  color: var(--ig-fg-dim);
+  font-size: 10.5px;
+}
+
+/* Shelf and stash trees retain every operation without crowding Commit. */
+.shelf-tree-entry {
+  display: flex;
+  flex-direction: column;
+}
+
+.shelf-expander {
+  width: 14px;
+  flex-shrink: 0;
+  color: var(--ig-fg-dim);
+  font-size: 10px;
+}
+
+.shelf-file-count {
+  flex-shrink: 0;
+  color: var(--ig-fg-dim);
+  font-size: 10.5px;
+}
+
+.shelf-files {
+  padding-bottom: 2px;
+}
+
+.shelf-file-row {
+  display: flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px 0 31px;
+  gap: 7px;
+  color: var(--ig-fg-muted);
+  font-size: 11px;
+}
+
+.shelf-file-row:hover {
+  background: var(--ig-hover);
+}
+
+.shelf-file-row .file-basename {
+  max-width: 55%;
+  overflow: hidden;
+  color: var(--ig-fg);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.saved-work-empty.compact {
+  min-height: 24px;
+  padding-left: 31px;
+}
+
+.stash-ref {
+  flex-shrink: 0;
+  color: var(--ig-fg-dim);
+  font-family: var(--ig-font-mono);
+  font-size: 10px;
+}
+
+.stash-date {
+  flex-shrink: 0;
+  color: var(--ig-fg-dim);
+  font-size: 10px;
+}
+
+.op-label {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  gap: 6px;
+}
+
+.op-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* Narrow Commit tool windows stay usable; the toolbar scrolls instead of
+   dropping actions, and secondary metadata yields before filenames. */
+@media (max-width: 360px) {
+  .changes-toolbar {
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+
+  .changes-toolbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .commit-area {
+    padding-right: 6px;
+    padding-left: 6px;
+  }
+
+  .rename-origin,
+  .shelf-date,
+  .stash-date {
+    display: none;
+  }
+
+  .file-basename {
+    max-width: 72%;
+  }
+
+  .operation-banner {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .op-actions {
+    width: 100%;
+    overflow-x: auto;
+  }
+}
+
+@media (max-width: 300px) {
+  .commit-change-summary,
+  .op-hint {
+    display: none;
+  }
+
+  .partial-badge {
+    overflow: hidden;
+    width: 6px;
+    padding: 0;
+    color: transparent;
+    border-radius: 50%;
+  }
+}
+
+@media (max-height: 420px) {
+  .saved-work-panel.active {
+    max-height: 112px;
+  }
+
+  .commit-area {
+    min-height: 124px;
+  }
+}
+
+body.vscode-high-contrast .icon-btn:focus-visible,
+body.vscode-high-contrast-light .icon-btn:focus-visible,
+body.vscode-high-contrast .btn:focus-visible,
+body.vscode-high-contrast-light .btn:focus-visible {
+  outline: 1px solid var(--vscode-contrastActiveBorder, var(--ig-accent));
+  outline-offset: 1px;
+}
+
+body.vscode-high-contrast .commit-message-wrapper,
+body.vscode-high-contrast-light .commit-message-wrapper,
+body.vscode-high-contrast .commit-popup-menu,
+body.vscode-high-contrast-light .commit-popup-menu,
+body.vscode-high-contrast .context-menu,
+body.vscode-high-contrast-light .context-menu {
+  border-color: var(--vscode-contrastBorder, var(--ig-border));
+}
+
+body.vscode-high-contrast,
+body.vscode-high-contrast-light {
+  --ig-bg: var(--vscode-sideBar-background, var(--vscode-editor-background));
+  --ig-panel: var(--vscode-menu-background, var(--vscode-editor-background));
+  --ig-header: var(--vscode-sideBarSectionHeader-background, var(--ig-bg));
+  --ig-border: var(--vscode-contrastBorder, #ffffff);
+  --ig-border-soft: var(--vscode-contrastBorder, #ffffff);
+  --ig-fg: var(--vscode-foreground, #ffffff);
+  --ig-fg-muted: var(--vscode-descriptionForeground, var(--ig-fg));
+  --ig-fg-dim: var(--vscode-descriptionForeground, var(--ig-fg));
+  --ig-accent: var(--vscode-focusBorder, #ffffff);
+  --ig-accent-soft: var(--vscode-list-hoverBackground, transparent);
+  --ig-primary-bg: var(--vscode-button-background, #000000);
+  --ig-sel-bg: var(--vscode-list-activeSelectionBackground, #000000);
+  --ig-sel-fg: var(--vscode-list-activeSelectionForeground, #ffffff);
+  --ig-hover: var(--vscode-list-hoverBackground, transparent);
 }

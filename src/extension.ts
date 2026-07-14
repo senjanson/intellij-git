@@ -11,12 +11,166 @@ import { CommitPanelProvider } from "./providers/CommitPanelProvider";
 import { BlameDecorationProvider } from "./providers/BlameDecorationProvider";
 import { GitFileContentProvider } from "./providers/GitFileContentProvider";
 import { ShelfManager } from "./git/ShelfManager";
+import { resolveGitCommonDir, resolveGitDir } from "./git/GitPaths";
 
 let gitServiceManager: GitServiceManager;
 let gitService: GitService;
 let blameProvider: BlameDecorationProvider;
 
+function registerCloneRepositoryCommand(
+  context: vscode.ExtensionContext,
+): void {
+  context.subscriptions.push(
+    vscode.commands.registerCommand(
+      "intellijGit.cloneRepository",
+      async () => {
+        const url = await vscode.window.showInputBox({
+          title: "Clone Repository",
+          prompt: "Enter repository URL",
+          placeHolder: "https://github.com/user/repo.git",
+          validateInput: (value) =>
+            value.trim() ? undefined : "URL cannot be empty",
+        });
+        if (!url) return;
+
+        const activeWorkspaceRoot = vscode.window.activeTextEditor
+          ? vscode.workspace.getWorkspaceFolder(
+              vscode.window.activeTextEditor.document.uri,
+            )?.uri.fsPath
+          : undefined;
+        const workspaceRoot =
+          activeWorkspaceRoot ??
+          vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+        const defaultDir = workspaceRoot
+          ? path.dirname(workspaceRoot)
+          : require("os").homedir();
+        const repoName =
+          url
+            .replace(/\.git$/, "")
+            .split("/")
+            .pop() || "repo";
+        const destUri = await vscode.window.showOpenDialog({
+          canSelectFiles: false,
+          canSelectFolders: true,
+          canSelectMany: false,
+          openLabel: "Select Destination Folder",
+          defaultUri: vscode.Uri.file(defaultDir),
+        });
+        if (!destUri || destUri.length === 0) return;
+
+        const directory = path.join(destUri[0].fsPath, repoName);
+        const cloneDepth = await vscode.window.showQuickPick(
+          [
+            { label: "Full Clone", shallow: false },
+            { label: "Shallow Clone (--depth 1)", shallow: true },
+          ],
+          { placeHolder: "Clone depth" },
+        );
+        if (!cloneDepth) return;
+
+        try {
+          await vscode.window.withProgress(
+            {
+              location: vscode.ProgressLocation.Notification,
+              title: `Cloning ${url}...`,
+            },
+            async () => {
+              const cloneService = new GitService(destUri[0].fsPath);
+              await cloneService.cloneRepo(
+                url.trim(),
+                directory,
+                cloneDepth.shallow,
+              );
+            },
+          );
+          const openChoice = await vscode.window.showInformationMessage(
+            `Cloned to ${directory}`,
+            "Open",
+            "Open in New Window",
+          );
+          if (openChoice === "Open" || openChoice === "Open in New Window") {
+            await vscode.commands.executeCommand(
+              "vscode.openFolder",
+              vscode.Uri.file(directory),
+              openChoice === "Open in New Window",
+            );
+          }
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Clone failed: ${e.message}`);
+        }
+      },
+    ),
+  );
+}
+
+export async function runCommitAndPushCommand(
+  commandGitService: GitService,
+  refreshAfterCommit: () => void | Promise<void>,
+): Promise<void> {
+  let initialValue = "";
+  try {
+    initialValue = await commandGitService.getCommitMessageTemplate();
+  } catch {
+    // A missing or invalid commit template should not prevent committing.
+  }
+
+  const message = await vscode.window.showInputBox({
+    title: "Commit and Push",
+    prompt: "Enter commit message",
+    value: initialValue,
+    ignoreFocusOut: true,
+    validateInput: (value) =>
+      value.trim() ? undefined : "Commit message cannot be empty",
+  });
+  if (!message) {
+    return;
+  }
+
+  let hash: string;
+  try {
+    hash = await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: "Committing...",
+      },
+      () => commandGitService.commit(message),
+    );
+  } catch (e: any) {
+    vscode.window.showErrorMessage(`Commit failed: ${e?.message ?? e}`);
+    return;
+  }
+
+  // The local repository has changed even if the following push fails.
+  try {
+    await refreshAfterCommit();
+  } catch (e) {
+    console.error("[IntelliJ Git] Refresh after commit failed:", e);
+  }
+
+  try {
+    await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: "Pushing...",
+      },
+      () => commandGitService.push(),
+    );
+  } catch (e: any) {
+    const shortHash = hash.slice(0, 8);
+    vscode.window.showWarningMessage(
+      `Commit ${shortHash} succeeded locally, but push failed: ${e?.message ?? e}`,
+    );
+    return;
+  }
+
+  vscode.window.showInformationMessage("Commit and push complete");
+}
+
 export function activate(context: vscode.ExtensionContext): void {
+  // Clone is useful from an empty VS Code window, where no GitService-backed
+  // views can be initialized yet. Register it before the workspace guard.
+  registerCloneRepositoryCommand(context);
+
   if (!vscode.workspace.workspaceFolders?.length) {
     return;
   }
@@ -29,8 +183,10 @@ export function activate(context: vscode.ExtensionContext): void {
   blameProvider = new BlameDecorationProvider(gitServiceManager);
   void vscode.commands.executeCommand("setContext", "intellijGitFocus", false);
 
-  const getShelfManager = (): ShelfManager =>
-    new ShelfManager(gitService, gitService.workspaceRoot);
+  const getShelfManager = (): ShelfManager => {
+    const service = gitServiceManager.getGitService();
+    return new ShelfManager(service, service.workspaceRoot);
+  };
 
   const getRelativePathForUri = (uri: vscode.Uri): string => {
     gitServiceManager.setPreferredWorkspaceRootForUri(uri);
@@ -64,6 +220,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const commitPanelProvider = new CommitPanelProvider(
     context.extensionUri,
     gitService,
+    () => gitServiceManager.getGitService(),
   );
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(
@@ -110,26 +267,31 @@ export function activate(context: vscode.ExtensionContext): void {
       gitWatchDisposables.pop()?.dispose();
     }
     for (const workspaceRoot of gitServiceManager.getAllWorkspaceRoots()) {
-      const gitDir = path.join(workspaceRoot, ".git");
-      if (!fs.existsSync(gitDir)) {
-        continue;
-      }
-      try {
-        const gitDirWatcher = fs.watch(
-          gitDir,
-          { recursive: true },
-          (_event, filename) => gitFileFilter(filename),
-        );
-        gitWatchDisposables.push({ dispose: () => gitDirWatcher.close() });
-      } catch {
+      const gitDirs = new Set([
+        resolveGitDir(workspaceRoot),
+        resolveGitCommonDir(workspaceRoot),
+      ]);
+      for (const gitDir of gitDirs) {
+        if (!fs.existsSync(gitDir) || !fs.statSync(gitDir).isDirectory()) {
+          continue;
+        }
         try {
           const gitDirWatcher = fs.watch(
             gitDir,
+            { recursive: true },
             (_event, filename) => gitFileFilter(filename),
           );
           gitWatchDisposables.push({ dispose: () => gitDirWatcher.close() });
         } catch {
-          // fs.watch not available at all — continue without file watching
+          try {
+            const gitDirWatcher = fs.watch(
+              gitDir,
+              (_event, filename) => gitFileFilter(filename),
+            );
+            gitWatchDisposables.push({ dispose: () => gitDirWatcher.close() });
+          } catch {
+            // fs.watch not available at all — continue without file watching
+          }
         }
       }
     }
@@ -173,59 +335,49 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
   );
 
+  // Pin every command to the repository that was active when the command was
+  // invoked. The dynamic proxy then stays on that concrete service across
+  // Quick Picks, input boxes, progress callbacks, and other awaits.
+  const registerGitCommand = (
+    command: string,
+    handler: (...args: any[]) => unknown,
+  ): vscode.Disposable =>
+    vscode.commands.registerCommand(command, (...args: any[]) => {
+      const service = gitServiceManager.getGitService();
+      return gitServiceManager.runWithGitService(service, () => handler(...args));
+    });
+
   // Register commands
   context.subscriptions.push(
-    vscode.commands.registerCommand("intellijGit.openLog", () => {
+    registerGitCommand("intellijGit.openLog", () => {
       vscode.commands.executeCommand("intellijGit.gitLog.focus");
     }),
-    vscode.commands.registerCommand("intellijGit.refreshLog", () => {
+    registerGitCommand("intellijGit.refreshLog", () => {
       gitLogProvider.refresh();
     }),
-    vscode.commands.registerCommand("intellijGit.commit", () => {
+    registerGitCommand("intellijGit.commit", () => {
       vscode.commands.executeCommand("intellijGit.commitPanel.focus");
     }),
-    vscode.commands.registerCommand("intellijGit.commitAndPush", () => {
-      void (async () => {
-        const initialValue = await gitService.getCommitMessageTemplate();
-        const message = await vscode.window.showInputBox({
-          title: "Commit and Push",
-          prompt: "Enter commit message",
-          value: initialValue,
-          ignoreFocusOut: true,
-          validateInput: (value) =>
-            value.trim() ? undefined : "Commit message cannot be empty",
-        });
-        if (!message) {
-          return;
-        }
-        try {
-          await vscode.window.withProgress(
-            {
-              location: vscode.ProgressLocation.Notification,
-              title: "Committing and pushing...",
-            },
-            async () => {
-              await gitService.commit(message);
-              await gitService.push();
-            },
-          );
-          vscode.window.showInformationMessage("Commit and push complete");
-          gitLogProvider.refresh();
-          commitPanelProvider.refresh();
-        } catch (e: any) {
-          vscode.window.showErrorMessage(`Commit & Push failed: ${e.message}`);
-        }
-      })();
+    registerGitCommand("intellijGit.commitAndPush", () => {
+      // Resolve once so switching the active editor while a prompt/progress
+      // notification is open cannot move the operation to another repository.
+      const commandGitService = gitServiceManager.getGitService();
+      void runCommitAndPushCommand(commandGitService, async () => {
+        await Promise.all([
+          gitLogProvider.refresh(),
+          commitPanelProvider.refresh(),
+        ]);
+      });
     }),
-    vscode.commands.registerCommand("intellijGit.toggleBlame", () => {
+    registerGitCommand("intellijGit.toggleBlame", () => {
       blameProvider.toggle();
       vscode.window.showInformationMessage(
         `Git Blame ${blameProvider.enabled ? "enabled" : "disabled"}`,
       );
     }),
-    vscode.commands.registerCommand(
+    registerGitCommand(
       "intellijGit.showFileHistory",
-      async (filePathArg?: string) => {
+      async (filePathArg?: string, workspaceRootArg?: string) => {
         try {
           // Programmatic invocation (from CompareBranchesPanel etc.) passes
           // the path explicitly; the keybinding/menu invocation falls back to
@@ -236,8 +388,19 @@ export function activate(context: vscode.ExtensionContext): void {
             if (!editor) return;
             filePath = getRelativePathForUri(editor.document.uri);
           }
-          await vscode.commands.executeCommand("intellijGit.gitLog.focus");
-          await gitLogProvider.showFileHistory(filePath);
+          if (workspaceRootArg) {
+            gitServiceManager.setPreferredWorkspaceRoot(workspaceRootArg);
+          }
+          const commandGitService = workspaceRootArg
+            ? gitServiceManager.getGitServiceByRoot(workspaceRootArg)
+            : gitServiceManager.getGitService();
+          await gitServiceManager.runWithGitService(
+            commandGitService,
+            async () => {
+              await vscode.commands.executeCommand("intellijGit.gitLog.focus");
+              await gitLogProvider.showFileHistory(filePath, commandGitService);
+            },
+          );
         } catch (e: any) {
           vscode.window.showErrorMessage(
             `Show file history failed: ${e?.message ?? e}`,
@@ -245,7 +408,7 @@ export function activate(context: vscode.ExtensionContext): void {
         }
       },
     ),
-    vscode.commands.registerCommand("intellijGit.fetch", async () => {
+    registerGitCommand("intellijGit.fetch", async () => {
       try {
         await vscode.window.withProgress(
           {
@@ -262,7 +425,7 @@ export function activate(context: vscode.ExtensionContext): void {
         vscode.window.showErrorMessage(`Fetch failed: ${e.message}`);
       }
     }),
-    vscode.commands.registerCommand("intellijGit.pull", async () => {
+    registerGitCommand("intellijGit.pull", async () => {
       const strategy = await vscode.window.showQuickPick(
         ["Merge (default)", "Rebase"],
         { placeHolder: "Pull strategy" },
@@ -286,7 +449,7 @@ export function activate(context: vscode.ExtensionContext): void {
         vscode.window.showErrorMessage(`Pull failed: ${e.message}`);
       }
     }),
-    vscode.commands.registerCommand("intellijGit.push", async () => {
+    registerGitCommand("intellijGit.push", async () => {
       const option = await vscode.window.showQuickPick(
         ["Push", "Push (Force with Lease)", "Push & Set Upstream"],
         { placeHolder: "Push options" },
@@ -340,7 +503,7 @@ export function activate(context: vscode.ExtensionContext): void {
         vscode.window.showErrorMessage(`Push failed: ${e.message}`);
       }
     }),
-    vscode.commands.registerCommand("intellijGit.shelveChanges", () => {
+    registerGitCommand("intellijGit.shelveChanges", () => {
       void (async () => {
         try {
           const shelfManager = getShelfManager();
@@ -386,7 +549,7 @@ export function activate(context: vscode.ExtensionContext): void {
         }
       })();
     }),
-    vscode.commands.registerCommand("intellijGit.unshelveChanges", () => {
+    registerGitCommand("intellijGit.unshelveChanges", () => {
       void (async () => {
         try {
           const shelfManager = getShelfManager();
@@ -418,7 +581,7 @@ export function activate(context: vscode.ExtensionContext): void {
         }
       })();
     }),
-    vscode.commands.registerCommand(
+    registerGitCommand(
       "intellijGit.openCommitInLog",
       async (args: { hash: string }) => {
         if (!args?.hash) return;
@@ -428,7 +591,7 @@ export function activate(context: vscode.ExtensionContext): void {
     ),
 
     // ── Uncommit command ──
-    vscode.commands.registerCommand("intellijGit.uncommit", async () => {
+    registerGitCommand("intellijGit.uncommit", async () => {
       try {
         await gitService.uncommit();
         vscode.window.showInformationMessage(
@@ -441,79 +604,8 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }),
 
-    // ── Clone repository ──
-    vscode.commands.registerCommand("intellijGit.cloneRepository", async () => {
-      const url = await vscode.window.showInputBox({
-        title: "Clone Repository",
-        prompt: "Enter repository URL",
-        placeHolder: "https://github.com/user/repo.git",
-        validateInput: (v) => (v.trim() ? undefined : "URL cannot be empty"),
-      });
-      if (!url) return;
-
-      const preferredRoot = gitServiceManager.resolveWorkspaceRoot();
-      const defaultDir = preferredRoot
-        ? path.dirname(preferredRoot)
-        : require("os").homedir();
-      const repoName =
-        url
-          .replace(/\.git$/, "")
-          .split("/")
-          .pop() || "repo";
-      const destUri = await vscode.window.showOpenDialog({
-        canSelectFiles: false,
-        canSelectFolders: true,
-        canSelectMany: false,
-        openLabel: "Select Destination Folder",
-        defaultUri: vscode.Uri.file(defaultDir),
-      });
-      if (!destUri || destUri.length === 0) return;
-
-      const directory = path.join(destUri[0].fsPath, repoName);
-      const shallow = await vscode.window.showQuickPick(
-        [
-          { label: "Full Clone", shallow: false },
-          { label: "Shallow Clone (--depth 1)", shallow: true },
-        ],
-        { placeHolder: "Clone depth" },
-      );
-      if (!shallow) return;
-
-      try {
-        await vscode.window.withProgress(
-          {
-            location: vscode.ProgressLocation.Notification,
-            title: `Cloning ${url}...`,
-          },
-          async () => {
-            await gitService.cloneRepo(url.trim(), directory, shallow.shallow);
-          },
-        );
-        const openChoice = await vscode.window.showInformationMessage(
-          `Cloned to ${directory}`,
-          "Open",
-          "Open in New Window",
-        );
-        if (openChoice === "Open") {
-          await vscode.commands.executeCommand(
-            "vscode.openFolder",
-            vscode.Uri.file(directory),
-            false,
-          );
-        } else if (openChoice === "Open in New Window") {
-          await vscode.commands.executeCommand(
-            "vscode.openFolder",
-            vscode.Uri.file(directory),
-            true,
-          );
-        }
-      } catch (e: any) {
-        vscode.window.showErrorMessage(`Clone failed: ${e.message}`);
-      }
-    }),
-
     // ── Init repository ──
-    vscode.commands.registerCommand("intellijGit.initRepository", async () => {
+    registerGitCommand("intellijGit.initRepository", async () => {
       try {
         await gitService.initRepo();
         vscode.window.showInformationMessage("Git repository initialized");
@@ -525,7 +617,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
 
     // ── Configure remotes ──
-    vscode.commands.registerCommand(
+    registerGitCommand(
       "intellijGit.configureRemotes",
       async () => {
         try {
@@ -603,7 +695,7 @@ export function activate(context: vscode.ExtensionContext): void {
     ),
 
     // ── Merge dialog ──
-    vscode.commands.registerCommand("intellijGit.mergeBranch", async () => {
+    registerGitCommand("intellijGit.mergeBranch", async () => {
       try {
         const { branches } = await gitService.getBranches();
         const current = await gitService.getCurrentBranch();
@@ -661,7 +753,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
 
     // ── Create Tag ──
-    vscode.commands.registerCommand("intellijGit.createTag", async () => {
+    registerGitCommand("intellijGit.createTag", async () => {
       const name = await vscode.window.showInputBox({
         title: "Create Tag",
         prompt: "Enter tag name",
@@ -695,7 +787,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
 
     // ── Reset HEAD ──
-    vscode.commands.registerCommand("intellijGit.resetHead", async () => {
+    registerGitCommand("intellijGit.resetHead", async () => {
       const mode = await vscode.window.showQuickPick(
         [
           {
@@ -755,7 +847,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
 
     // ── Bisect ──
-    vscode.commands.registerCommand("intellijGit.bisectStart", async () => {
+    registerGitCommand("intellijGit.bisectStart", async () => {
       const bad = await vscode.window.showInputBox({
         title: "Bisect Start",
         prompt: "Bad commit (leave empty for HEAD)",
@@ -784,7 +876,7 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }),
 
-    vscode.commands.registerCommand("intellijGit.bisectGood", async () => {
+    registerGitCommand("intellijGit.bisectGood", async () => {
       try {
         const output = await gitService.bisectGood();
         vscode.window.showInformationMessage(output.trim().substring(0, 200));
@@ -795,7 +887,7 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }),
 
-    vscode.commands.registerCommand("intellijGit.bisectBad", async () => {
+    registerGitCommand("intellijGit.bisectBad", async () => {
       try {
         const output = await gitService.bisectBad();
         vscode.window.showInformationMessage(output.trim().substring(0, 200));
@@ -806,7 +898,7 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }),
 
-    vscode.commands.registerCommand("intellijGit.bisectReset", async () => {
+    registerGitCommand("intellijGit.bisectReset", async () => {
       try {
         await gitService.bisectReset();
         vscode.window.showInformationMessage("Bisect session ended");
@@ -818,7 +910,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
 
     // ── Submodule ──
-    vscode.commands.registerCommand("intellijGit.submoduleUpdate", async () => {
+    registerGitCommand("intellijGit.submoduleUpdate", async () => {
       try {
         await vscode.window.withProgress(
           {
@@ -838,7 +930,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
 
     // ── Worktree ──
-    vscode.commands.registerCommand("intellijGit.worktreeAdd", async () => {
+    registerGitCommand("intellijGit.worktreeAdd", async () => {
       const { branches } = await gitService.getBranches();
       const picked = await vscode.window.showQuickPick(
         branches
@@ -868,7 +960,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
 
     // ── Apply Patch ──
-    vscode.commands.registerCommand("intellijGit.applyPatch", async () => {
+    registerGitCommand("intellijGit.applyPatch", async () => {
       const fileUri = await vscode.window.showOpenDialog({
         canSelectFiles: true,
         canSelectFolders: false,
@@ -889,7 +981,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
 
     // ── Stash commands ──
-    vscode.commands.registerCommand("intellijGit.stashChanges", async () => {
+    registerGitCommand("intellijGit.stashChanges", async () => {
       const msg = await vscode.window.showInputBox({
         prompt: "Stash message (optional)",
         placeHolder: "Enter stash message",
@@ -904,7 +996,7 @@ export function activate(context: vscode.ExtensionContext): void {
         vscode.window.showErrorMessage(`Stash failed: ${e.message}`);
       }
     }),
-    vscode.commands.registerCommand("intellijGit.unstashChanges", async () => {
+    registerGitCommand("intellijGit.unstashChanges", async () => {
       try {
         const stashes = await gitService.stashList();
         if (stashes.length === 0) {
@@ -930,7 +1022,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
 
     // ── Merge / Rebase / Cherry-pick abort ──
-    vscode.commands.registerCommand("intellijGit.completeMerge", async () => {
+    registerGitCommand("intellijGit.completeMerge", async () => {
       try {
         await gitService.completeMerge();
         vscode.window.showInformationMessage("Merge commit created");
@@ -940,7 +1032,7 @@ export function activate(context: vscode.ExtensionContext): void {
         vscode.window.showErrorMessage(`Complete merge failed: ${e.message}`);
       }
     }),
-    vscode.commands.registerCommand("intellijGit.mergeAbort", async () => {
+    registerGitCommand("intellijGit.mergeAbort", async () => {
       try {
         await gitService.mergeAbort();
         vscode.window.showInformationMessage("Merge aborted");
@@ -950,7 +1042,7 @@ export function activate(context: vscode.ExtensionContext): void {
         vscode.window.showErrorMessage(`Merge abort failed: ${e.message}`);
       }
     }),
-    vscode.commands.registerCommand("intellijGit.rebaseContinue", async () => {
+    registerGitCommand("intellijGit.rebaseContinue", async () => {
       try {
         await gitService.rebaseContinue();
         vscode.window.showInformationMessage("Rebase continued");
@@ -960,7 +1052,7 @@ export function activate(context: vscode.ExtensionContext): void {
         vscode.window.showErrorMessage(`Rebase continue failed: ${e.message}`);
       }
     }),
-    vscode.commands.registerCommand("intellijGit.rebaseAbort", async () => {
+    registerGitCommand("intellijGit.rebaseAbort", async () => {
       try {
         await gitService.rebaseAbort();
         vscode.window.showInformationMessage("Rebase aborted");
@@ -970,7 +1062,7 @@ export function activate(context: vscode.ExtensionContext): void {
         vscode.window.showErrorMessage(`Rebase abort failed: ${e.message}`);
       }
     }),
-    vscode.commands.registerCommand("intellijGit.rebaseSkip", async () => {
+    registerGitCommand("intellijGit.rebaseSkip", async () => {
       try {
         await gitService.rebaseSkip();
         vscode.window.showInformationMessage("Rebase step skipped");
@@ -980,7 +1072,7 @@ export function activate(context: vscode.ExtensionContext): void {
         vscode.window.showErrorMessage(`Rebase skip failed: ${e.message}`);
       }
     }),
-    vscode.commands.registerCommand(
+    registerGitCommand(
       "intellijGit.cherryPickContinue",
       async () => {
         try {
@@ -995,7 +1087,7 @@ export function activate(context: vscode.ExtensionContext): void {
         }
       },
     ),
-    vscode.commands.registerCommand("intellijGit.cherryPickAbort", async () => {
+    registerGitCommand("intellijGit.cherryPickAbort", async () => {
       try {
         await gitService.cherryPickAbort();
         vscode.window.showInformationMessage("Cherry-pick aborted");
@@ -1009,7 +1101,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
 
     // ── Show block history (line history) ──
-    vscode.commands.registerCommand(
+    registerGitCommand(
       "intellijGit.showBlockHistory",
       async () => {
         const editor = vscode.window.activeTextEditor;
@@ -1034,7 +1126,7 @@ export function activate(context: vscode.ExtensionContext): void {
     ),
 
     // ── Cleanup merged branches ──
-    vscode.commands.registerCommand(
+    registerGitCommand(
       "intellijGit.cleanupMergedBranches",
       async () => {
         try {
@@ -1060,7 +1152,7 @@ export function activate(context: vscode.ExtensionContext): void {
     ),
 
     // ── Unshallow repository ──
-    vscode.commands.registerCommand("intellijGit.unshallow", async () => {
+    registerGitCommand("intellijGit.unshallow", async () => {
       try {
         const isShallow = await gitService.isShallow();
         if (!isShallow) {

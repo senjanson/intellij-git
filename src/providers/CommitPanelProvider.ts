@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
 import * as path from "path";
 import * as fs from "fs";
+import { AsyncLocalStorage } from "async_hooks";
 import { GitService } from "../git/GitService";
 import { ShelfManager } from "../git/ShelfManager";
 import { ChangelistManager } from "../git/ChangelistManager";
@@ -14,19 +15,43 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
   private _shelfManager?: ShelfManager;
   private _changelistManager?: ChangelistManager;
   private _managerWorkspaceRoot?: string;
+  private readonly _gitServiceContext = new AsyncLocalStorage<GitService>();
+  private readonly _fallbackGitService: GitService;
+  private readonly _resolveGitService: () => GitService;
   // Serializes git-mutating operations so parallel messages never race on
   // `.git/index.lock`. Each enqueued task runs strictly after the previous.
   private _gitOpChain: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly _extensionUri: vscode.Uri,
-    private readonly _gitService: GitService,
-  ) {}
+    gitService: GitService,
+    resolveGitService?: () => GitService,
+  ) {
+    this._fallbackGitService = gitService;
+    this._resolveGitService = resolveGitService ?? (() => gitService);
+  }
 
-  private _enqueueGitOp(task: () => Promise<void>): Promise<void> {
+  private get _gitService(): GitService {
+    return this._gitServiceContext.getStore() ?? this._fallbackGitService;
+  }
+
+  private async _runWithResolvedGitService<T>(
+    task: () => Promise<T>,
+  ): Promise<T> {
+    if (this._gitServiceContext.getStore()) {
+      return task();
+    }
+    const gitService = this._resolveGitService();
+    return this._gitServiceContext.run(gitService, task);
+  }
+
+  private _enqueueGitOp<T>(task: () => Promise<T>): Promise<T> {
     const next = this._gitOpChain.then(task, task);
     // Don't let a rejection from one task poison subsequent ones.
-    this._gitOpChain = next.catch(() => {});
+    this._gitOpChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
     return next;
   }
 
@@ -88,11 +113,21 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
   }
 
   async refresh(): Promise<void> {
-    this._ensureManagersForCurrentRoot();
-    await this._enqueueGitOp(() => this._refreshState(true, true));
+    await this._runWithResolvedGitService(async () => {
+      this._ensureManagersForCurrentRoot();
+      await this._enqueueGitOp(() => this._refreshState(true, true));
+    });
   }
 
   private async _handleMessage(msg: WebviewToExtensionMessage): Promise<void> {
+    await this._runWithResolvedGitService(() =>
+      this._handleMessageForService(msg),
+    );
+  }
+
+  private async _handleMessageForService(
+    msg: WebviewToExtensionMessage,
+  ): Promise<void> {
     this._ensureManagersForCurrentRoot();
     switch (msg.type) {
       case "webview-ready":
@@ -255,15 +290,31 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
           return;
         }
         await this._enqueueGitOp(async () => {
+          let hash: string;
           try {
-            const hash = await this._gitService.commit(msg.message, msg.amend);
-            await this._gitService.push();
-            this._postMessage({ type: "commit-success", hash });
-            await this._refreshState();
-            vscode.window.showInformationMessage(`Committed and pushed: ${hash}`);
+            hash = await this._gitService.commit(msg.message, msg.amend);
           } catch (e: any) {
             this._postMessage({ type: "commit-error", error: e.message });
-            vscode.window.showErrorMessage(`Commit & Push failed: ${e.message}`);
+            vscode.window.showErrorMessage(`Commit failed: ${e.message}`);
+            return;
+          }
+
+          this._postMessage({ type: "commit-success", hash });
+          try {
+            await this._refreshState();
+          } catch (e: any) {
+            this._postMessage({
+              type: "error",
+              message: `Commit ${hash} succeeded, but refreshing status failed: ${e?.message ?? e}`,
+            });
+          }
+          try {
+            await this._gitService.push();
+            vscode.window.showInformationMessage(`Committed and pushed: ${hash}`);
+          } catch (e: any) {
+            const error = `Commit ${hash} succeeded, but push failed: ${e.message}`;
+            this._postMessage({ type: "error", message: error });
+            vscode.window.showErrorMessage(error);
           }
         });
         break;
@@ -274,21 +325,37 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
           return;
         }
         await this._enqueueGitOp(async () => {
+          let hash: string;
           try {
-            const hash = await this._gitService.commit(
+            hash = await this._gitService.commit(
               msg.message,
               msg.amend,
               true,
             );
-            await this._gitService.push();
-            this._postMessage({ type: "commit-success", hash });
+          } catch (e: any) {
+            this._postMessage({ type: "commit-error", error: e.message });
+            vscode.window.showErrorMessage(`Commit failed: ${e.message}`);
+            return;
+          }
+
+          this._postMessage({ type: "commit-success", hash });
+          try {
             await this._refreshState();
+          } catch (e: any) {
+            this._postMessage({
+              type: "error",
+              message: `Commit ${hash} succeeded, but refreshing status failed: ${e?.message ?? e}`,
+            });
+          }
+          try {
+            await this._gitService.push();
             vscode.window.showInformationMessage(
               `Committed and pushed (no-verify): ${hash}`,
             );
           } catch (e: any) {
-            this._postMessage({ type: "commit-error", error: e.message });
-            vscode.window.showErrorMessage(`Commit & Push failed: ${e.message}`);
+            const error = `Commit ${hash} succeeded, but push failed: ${e.message}`;
+            this._postMessage({ type: "error", message: error });
+            vscode.window.showErrorMessage(error);
           }
         });
         break;
@@ -331,35 +398,41 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         break;
 
       case "shelve-files":
-        try {
-          await this._getShelfManager().shelveFiles(msg.filePaths, msg.name);
-          await this._refreshState(true);
-          vscode.window.showInformationMessage(
-            `Shelved ${msg.filePaths.length} file(s)`,
-          );
-        } catch (e: any) {
-          vscode.window.showErrorMessage(`Shelve failed: ${e.message}`);
-        }
+        await this._enqueueGitOp(async () => {
+          try {
+            await this._getShelfManager().shelveFiles(msg.filePaths, msg.name);
+            await this._refreshState(true);
+            vscode.window.showInformationMessage(
+              `Shelved ${msg.filePaths.length} file(s)`,
+            );
+          } catch (e: any) {
+            vscode.window.showErrorMessage(`Shelve failed: ${e.message}`);
+          }
+        });
         break;
 
       case "unshelve":
-        try {
-          await this._getShelfManager().unshelve(msg.id, true);
-          await this._refreshState(true);
-          vscode.window.showInformationMessage("Unshelved successfully");
-        } catch (e: any) {
-          vscode.window.showErrorMessage(`Unshelve failed: ${e.message}`);
-        }
+        await this._enqueueGitOp(async () => {
+          try {
+            await this._getShelfManager().unshelve(msg.id, true);
+            await this._refreshState(true);
+            vscode.window.showInformationMessage("Unshelved successfully");
+          } catch (e: any) {
+            vscode.window.showErrorMessage(`Unshelve failed: ${e.message}`);
+          }
+        });
         break;
 
       case "apply-shelf":
-        try {
-          await this._getShelfManager().unshelve(msg.id, false);
-          await this._refreshState(true);
-          vscode.window.showInformationMessage("Shelf applied (kept)");
-        } catch (e: any) {
-          vscode.window.showErrorMessage(`Apply shelf failed: ${e.message}`);
-        }
+        await this._enqueueGitOp(async () => {
+          try {
+            await this._getShelfManager().unshelve(msg.id, false);
+            await this._refreshState(true);
+            vscode.window.showInformationMessage("Shelf applied (kept)");
+          } catch (e: any) {
+            vscode.window.showErrorMessage(`Apply shelf failed: ${e.message}`);
+          }
+        });
         break;
 
       case "delete-shelf":
@@ -804,20 +877,34 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       }
 
       case "commit-amend-specific": {
-        await this._enqueueGitOp(async () => {
+        const created = await this._enqueueGitOp(async (): Promise<boolean> => {
           try {
             await this._gitService.createAmendFixup(
               msg.targetHash,
               msg.message,
             );
-            this._postMessage({ type: "commit-success" });
           } catch (e: any) {
+            this._postMessage({
+              type: "commit-error",
+              error: e?.message ?? String(e),
+            });
             vscode.window.showErrorMessage(
-              `Amend specific commit failed: ${e.message}`,
+              `Amend specific commit failed: ${e?.message ?? e}`,
             );
-            return;
+            return false;
           }
+          this._postMessage({ type: "commit-success" });
+          try {
+            await this._refreshState();
+          } catch (e: any) {
+            this._postMessage({
+              type: "error",
+              message: `Fixup commit succeeded, but refreshing status failed: ${e?.message ?? e}`,
+            });
+          }
+          return true;
         });
+        if (!created) break;
         // Show prompt outside the queue so it doesn't block other ops
         const choice = await vscode.window.showInformationMessage(
           `Created "amend!" fixup commit. Run interactive rebase with --autosquash to apply?`,
@@ -838,15 +925,15 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
                 true,
               );
               vscode.window.showInformationMessage("Rebase completed");
-              await this.refresh();
+              // Already running inside _gitOpChain. Calling refresh() here
+              // would enqueue behind this task and deadlock the queue.
+              await this._refreshState(true, true);
             } catch (e: any) {
               vscode.window.showErrorMessage(
                 `Autosquash rebase failed: ${e.message}`,
               );
             }
           });
-        } else {
-          await this.refresh();
         }
         break;
       }
@@ -913,7 +1000,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       }
 
       case "rollback-changes-dialog":
-        await this._showRollbackDialog();
+        await this._showRollbackDialog(msg.paths);
         break;
 
       case "open-file-in-editor": {
@@ -976,7 +1063,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
               "--",
               msg.path,
             ]);
-            this._postMessage({ type: "commit-success" });
+            this._postMessage({ type: "commit-success", preserveDraft: true });
             vscode.window.showInformationMessage(`Committed ${msg.path}`);
             await this._refreshState();
           } catch (e: any) {
@@ -1048,15 +1135,17 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
           ignoreFocusOut: true,
         });
         if (name === undefined) break;
-        try {
-          await this._getShelfManager().shelveFiles(msg.filePaths, name);
-          await this._refreshState(true);
-          vscode.window.showInformationMessage(
-            `Shelved ${msg.filePaths.length} file(s)`,
-          );
-        } catch (e: any) {
-          vscode.window.showErrorMessage(`Shelve failed: ${e?.message ?? e}`);
-        }
+        await this._enqueueGitOp(async () => {
+          try {
+            await this._getShelfManager().shelveFiles(msg.filePaths, name);
+            await this._refreshState(true);
+            vscode.window.showInformationMessage(
+              `Shelved ${msg.filePaths.length} file(s)`,
+            );
+          } catch (e: any) {
+            vscode.window.showErrorMessage(`Shelve failed: ${e?.message ?? e}`);
+          }
+        });
         break;
       }
 
@@ -1200,7 +1289,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
               "--",
               msg.path,
             ]);
-            this._postMessage({ type: "commit-success" });
+            this._postMessage({ type: "commit-success", preserveDraft: true });
             vscode.window.showInformationMessage(`Committed ${msg.path}`);
             await this._refreshState();
           } catch (e: any) {
@@ -1218,7 +1307,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private async _showRollbackDialog(): Promise<void> {
+  private async _showRollbackDialog(paths?: readonly string[]): Promise<void> {
     const { staged, unstaged } = await this._gitService.getStatus();
     // Deduplicate by path (a file can appear in both staged+unstaged), prefer
     // the staged status for display since it's the "more advanced" state.
@@ -1232,9 +1321,16 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
     for (const f of staged) {
       byPath.set(f.path, { path: f.path, status: f.status, staged: true });
     }
-    const allFiles = Array.from(byPath.values());
+    const requestedPaths = paths === undefined ? null : new Set(paths);
+    const allFiles = Array.from(byPath.values()).filter(
+      (file) => requestedPaths === null || requestedPaths.has(file.path),
+    );
     if (allFiles.length === 0) {
-      vscode.window.showInformationMessage("Nothing to rollback.");
+      vscode.window.showInformationMessage(
+        requestedPaths === null
+          ? "Nothing to rollback."
+          : "The selected changes are no longer available to rollback.",
+      );
       return;
     }
 
@@ -1326,6 +1422,8 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
     );
     if (confirm !== "Rollback") return;
 
+    const failures: Array<{ path: string; error: string }> = [];
+    let succeeded = 0;
     await this._enqueueGitOp(async () => {
       for (const p of picked) {
         try {
@@ -1335,16 +1433,33 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
           } else {
             await this._gitService.revertFile(p.filePath);
           }
+          succeeded += 1;
         } catch (e: any) {
-          vscode.window.showErrorMessage(
-            `Rollback failed for ${p.filePath}: ${e?.message ?? e}`,
-          );
+          failures.push({
+            path: p.filePath,
+            error: e?.message ?? String(e),
+          });
         }
       }
       await this._refreshState();
     });
-    vscode.window.showInformationMessage(
-      `Rolled back ${picked.length} file(s)`,
+
+    if (failures.length === 0) {
+      vscode.window.showInformationMessage(`Rolled back ${succeeded} file(s)`);
+      return;
+    }
+
+    const failedPaths = failures.map((failure) => failure.path).join(", ");
+    const firstError = failures[0].error;
+    if (succeeded === 0) {
+      vscode.window.showErrorMessage(
+        `Rollback failed for all ${picked.length} file(s): ${failedPaths}. ${firstError}`,
+      );
+      return;
+    }
+
+    vscode.window.showWarningMessage(
+      `Rolled back ${succeeded} of ${picked.length} file(s). Failed: ${failedPaths}. ${firstError}`,
     );
   }
 

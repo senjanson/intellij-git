@@ -72,4 +72,40 @@ describe("GitServiceManager", () => {
     expect(getFileAtRevision).toHaveBeenCalledWith("HEAD", "src/file.ts");
     expect(content).toBe("repo-b content");
   });
+
+  it("打开虚拟 Git 文档时保留最近一次真实工作区选择", async () => {
+    const { GitServiceManager } = await import("../git/GitServiceManager");
+    const manager = new GitServiceManager();
+
+    manager.setPreferredWorkspaceRootForUri({
+      fsPath: "/repo-b/src/file.ts",
+    } as any);
+    manager.setPreferredWorkspaceRootForUri({
+      fsPath: "/virtual/revision.ts",
+      scheme: "intellij-git",
+    } as any);
+
+    expect(manager.resolveWorkspaceRoot()).toBe("/repo-b");
+    expect(manager.getGitService().workspaceRoot).toBe("/repo-b");
+  });
+
+  it("命令上下文在 await 和活动编辑器切换后仍固定原仓库", async () => {
+    const { GitServiceManager, createGitServiceProxy } = await import(
+      "../git/GitServiceManager"
+    );
+    const manager = new GitServiceManager();
+    const serviceA = manager.getGitServiceByRoot("/repo-a");
+    const proxy = createGitServiceProxy(manager);
+
+    await manager.runWithGitService(serviceA, async () => {
+      manager.setPreferredWorkspaceRoot("/repo-b");
+      activeEditorUri = { fsPath: "/repo-b/src/other.ts" };
+      await Promise.resolve();
+
+      expect(proxy.workspaceRoot).toBe("/repo-a");
+      expect(manager.getGitService()).toBe(serviceA);
+    });
+
+    expect(manager.getGitService().workspaceRoot).toBe("/repo-b");
+  });
 });

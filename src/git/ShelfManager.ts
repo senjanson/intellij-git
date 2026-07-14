@@ -3,6 +3,7 @@ import * as fs from "fs";
 import * as crypto from "crypto";
 import { ShelfEntry, FileChange, ShelfPatchEntry } from "../types";
 import { GitService } from "./GitService";
+import { resolveGitDir } from "./GitPaths";
 
 function isBinaryBuffer(buf: Buffer): boolean {
   const len = Math.min(buf.length, 8000);
@@ -29,26 +30,34 @@ export class ShelfManager {
     private readonly _gitService: GitService,
     workspaceRoot: string,
   ) {
-    this._shelfDir = path.join(workspaceRoot, ".git", "intellij-git", "shelf");
+    this._shelfDir = path.join(
+      resolveGitDir(workspaceRoot),
+      "intellij-git",
+      "shelf",
+    );
 
     // One-time migration from old location
     const oldParentDir = path.join(workspaceRoot, ".intellij-git");
     const oldShelfDir = path.join(oldParentDir, "shelf");
+    let migrated = false;
     if (fs.existsSync(oldShelfDir) && !fs.existsSync(this._shelfDir)) {
       try {
         // Ensure parent directory exists before rename
         fs.mkdirSync(path.dirname(this._shelfDir), { recursive: true });
         fs.renameSync(oldShelfDir, this._shelfDir);
+        migrated = true;
       } catch {
-        /* ignore */
+        // Fall back to the legacy directory without deleting it. This keeps
+        // shelves usable even when the one-time migration cannot complete.
+        this._shelfDir = oldShelfDir;
       }
     }
-    // Clean up old directory regardless of migration outcome
-    if (fs.existsSync(oldShelfDir)) {
-      try { fs.rmSync(oldShelfDir, { recursive: true }); } catch { /* ignore */ }
-    }
-    if (fs.existsSync(oldParentDir)) {
-      try { fs.rmdirSync(oldParentDir); } catch { /* ignore – not empty yet */ }
+    if (migrated && fs.existsSync(oldParentDir)) {
+      try {
+        fs.rmdirSync(oldParentDir);
+      } catch {
+        /* keep unrelated legacy contents */
+      }
     }
 
     this._ensureDir();

@@ -3,6 +3,7 @@ import { promisify } from "util";
 import * as path from "path";
 import * as fs from "fs";
 import * as crypto from "crypto";
+import { resolveGitCommonDir, resolveGitDir } from "./GitPaths";
 import {
   CommitInfo,
   BranchInfo,
@@ -53,9 +54,12 @@ export class GitService {
     output: string,
     isError: boolean,
   ): void {
+    const readableOutput = output
+      .replace(/\x1e/g, "\n")
+      .replace(/\x1f/g, "\t");
     this._consoleLog.push({
       command: `git ${args.join(" ")}`,
-      output: output.substring(0, 4096), // truncate large outputs
+      output: readableOutput.substring(0, 4096), // truncate large outputs
       isError,
       timestamp: Date.now(),
     });
@@ -71,13 +75,22 @@ export class GitService {
     cwd?: string,
     extraEnv?: Record<string, string | undefined>,
   ): Promise<string> {
-    const { stdout } = await execFileAsync("git", args, {
-      cwd: cwd || this._workspaceRoot,
-      maxBuffer: MAX_BUFFER,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", ...extraEnv },
-    });
-    this._logToConsole(args, stdout, false);
-    return stdout;
+    try {
+      const { stdout } = await execFileAsync("git", args, {
+        cwd: cwd || this._workspaceRoot,
+        maxBuffer: MAX_BUFFER,
+        env: { ...process.env, GIT_TERMINAL_PROMPT: "0", ...extraEnv },
+      });
+      this._logToConsole(args, stdout, false);
+      return stdout;
+    } catch (error: any) {
+      const output = [error?.stdout, error?.stderr]
+        .filter((part): part is string => typeof part === "string" && !!part)
+        .join("\n")
+        .trim();
+      this._logToConsole(args, output || error?.message || "Unknown error", true);
+      throw error;
+    }
   }
 
   async gitAllowNonZero(
@@ -89,10 +102,8 @@ export class GitService {
       return await this.git(args, cwd, extraEnv);
     } catch (error: any) {
       if (typeof error?.stdout === "string") {
-        this._logToConsole(args, error.stdout, true);
         return error.stdout;
       }
-      this._logToConsole(args, error?.message || "Unknown error", true);
       throw error;
     }
   }
@@ -881,9 +892,24 @@ export class GitService {
     return this.git(args);
   }
 
-  async resetBranchToRemote(remote: string, branch: string): Promise<void> {
+  async resetBranchToRemote(
+    remote: string,
+    remoteBranch: string,
+    localBranch?: string,
+  ): Promise<void> {
     await this.git(["fetch", remote]);
-    await this.git(["reset", "--hard", `${remote}/${branch}`]);
+    const remoteRef = `${remote}/${remoteBranch}`;
+    const currentBranch = await this.getCurrentBranch();
+    const branchToReset = localBranch || currentBranch;
+    if (branchToReset === currentBranch) {
+      await this.git(["reset", "--hard", remoteRef]);
+      return;
+    }
+
+    // Updating a non-current branch must not touch the current worktree.
+    // `git branch -f` also safely refuses when that branch is checked out in
+    // another linked worktree.
+    await this.git(["branch", "-f", branchToReset, remoteRef]);
   }
 
   async updateTrackingBranch(
@@ -902,16 +928,29 @@ export class GitService {
     }
     const remote = upstreamTrimmed.split("/")[0];
     await this.git(["fetch", remote]);
-    if (strategy === "rebase") {
-      await this.git(["rebase", upstreamTrimmed, branchName]);
-    } else {
-      const current = await this.getCurrentBranch();
-      if (current !== branchName) {
-        await this.git(["checkout", branchName]);
+    const current = await this.getCurrentBranch();
+    const restoreRef =
+      current === "HEAD"
+        ? (await this.git(["rev-parse", "HEAD"])).trim()
+        : current;
+    const switched = current !== branchName;
+    if (switched) {
+      await this.git(["checkout", branchName]);
+    }
+
+    let completed = false;
+    try {
+      if (strategy === "rebase") {
+        await this.git(["rebase", upstreamTrimmed]);
+      } else {
+        await this.git(["merge", "--no-edit", upstreamTrimmed]);
       }
-      await this.git(["merge", "--ff-only", upstreamTrimmed]);
-      if (current !== branchName) {
-        await this.git(["checkout", current]);
+      completed = true;
+    } finally {
+      // Keep the updated branch checked out when Git stopped for conflicts.
+      // On success, restore the branch (or detached commit) the user started on.
+      if (switched && completed) {
+        await this.git(["checkout", restoreRef]);
       }
     }
   }
@@ -986,8 +1025,8 @@ export class GitService {
   private async _applyPatch(patch: string, extraArgs: string[]): Promise<void> {
     // Write patch to a temp file to avoid shell injection via stdin
     const tmpFile = path.join(
-      this._workspaceRoot,
-      `.git/.intellij-git-patch-${crypto.randomBytes(8).toString("hex")}.patch`,
+      resolveGitDir(this._workspaceRoot),
+      `.intellij-git-patch-${crypto.randomBytes(8).toString("hex")}.patch`,
     );
     fs.writeFileSync(tmpFile, patch, "utf8");
     try {
@@ -1249,63 +1288,69 @@ export class GitService {
   }
 
   async rewordCommit(hash: string, newMessage: string): Promise<void> {
+    await this._assertCommitOnCurrentBranch(hash, "reword");
     // For HEAD commit, use amend
     const headHash = (await this.git(["rev-parse", "HEAD"])).trim();
     if (hash === headHash) {
       await this.git(["commit", "--amend", "-m", newMessage]);
     } else {
+      const gitDir = resolveGitDir(this._workspaceRoot);
+      const suffix = crypto.randomBytes(8).toString("hex");
       const sequenceEditorPath = path.join(
-        this._workspaceRoot,
-        ".git",
-        "intellij-git-sequence-editor.cjs",
+        gitDir,
+        `intellij-git-sequence-editor-${suffix}.sh`,
       );
       const messageEditorPath = path.join(
-        this._workspaceRoot,
-        ".git",
-        "intellij-git-message-editor.cjs",
+        gitDir,
+        `intellij-git-message-editor-${suffix}.sh`,
+      );
+      const messagePath = path.join(
+        gitDir,
+        `intellij-git-reword-message-${suffix}.txt`,
       );
       const sequenceEditorScript = [
-        "const fs = require('fs');",
-        "const todoPath = process.argv[2];",
-        "const targetHash = process.argv[3];",
-        "const shortHash = targetHash.slice(0, 7);",
-        "const original = fs.readFileSync(todoPath, 'utf8');",
-        "const updated = original",
-        "  .split(/\\r?\\n/)",
-        "  .map((line) => {",
-        "    if (line.startsWith(`pick ${targetHash}`) || line.startsWith(`pick ${shortHash}`)) {",
-        "      return line.replace(/^pick\\b/, 'reword');",
-        "    }",
-        "    return line;",
-        "  })",
-        "  .join('\\n');",
-        "fs.writeFileSync(todoPath, updated, 'utf8');",
+        "#!/bin/sh",
+        'todo_path=$1',
+        'tmp_path="${todo_path}.intellij-git.$$"',
+        'target_hash=${INTELLIJ_GIT_REWORD_HASH-}',
+        ': > "$tmp_path" || exit 1',
+        'while IFS= read -r line || [ -n "$line" ]; do',
+        '  case "$line" in',
+        '    pick\\ *)',
+        '      rest=${line#pick }',
+        '      abbreviated=${rest%% *}',
+        '      case "$target_hash" in',
+        '        "$abbreviated"*) line="reword $rest" ;;',
+        "      esac",
+        "      ;;",
+        "  esac",
+        '  printf \'%s\\n\' "$line" >> "$tmp_path" || exit 1',
+        'done < "$todo_path"',
+        'mv "$tmp_path" "$todo_path"',
       ].join("\n");
       const messageEditorScript = [
-        "const fs = require('fs');",
-        "const filePath = process.argv[2];",
-        "fs.writeFileSync(filePath, process.env.INTELLIJ_GIT_REWORD_MESSAGE || '', 'utf8');",
+        "#!/bin/sh",
+        'cat "$INTELLIJ_GIT_REWORD_MESSAGE_FILE" > "$1"',
       ].join("\n");
       fs.writeFileSync(sequenceEditorPath, sequenceEditorScript, "utf-8");
       fs.writeFileSync(messageEditorPath, messageEditorScript, "utf-8");
+      fs.writeFileSync(messagePath, newMessage, "utf-8");
       try {
-        const sequenceEditorCommand = `${this._quoteShellArg(process.execPath)} ${this._quoteShellArg(sequenceEditorPath)} ${this._quoteShellArg(hash)}`;
-        const messageEditorCommand = `${this._quoteShellArg(process.execPath)} ${this._quoteShellArg(messageEditorPath)}`;
-        await this.git(["rebase", "-i", `${hash}~1`], undefined, {
+        const sequenceEditorCommand = this._shellEditorCommand(sequenceEditorPath);
+        const messageEditorCommand = this._shellEditorCommand(messageEditorPath);
+        await this.git(["rebase", "-i", "--rebase-merges", `${hash}~1`], undefined, {
           GIT_SEQUENCE_EDITOR: sequenceEditorCommand,
           GIT_EDITOR: messageEditorCommand,
-          INTELLIJ_GIT_REWORD_MESSAGE: newMessage,
+          INTELLIJ_GIT_REWORD_HASH: hash,
+          INTELLIJ_GIT_REWORD_MESSAGE_FILE: messagePath,
         });
       } finally {
-        try {
-          fs.unlinkSync(sequenceEditorPath);
-        } catch {
-          /* ignore */
-        }
-        try {
-          fs.unlinkSync(messageEditorPath);
-        } catch {
-          /* ignore */
+        for (const tempPath of [sequenceEditorPath, messageEditorPath, messagePath]) {
+          try {
+            fs.unlinkSync(tempPath);
+          } catch {
+            /* ignore */
+          }
         }
       }
     }
@@ -1318,14 +1363,58 @@ export class GitService {
     if (!/^[a-f0-9]{4,40}$/i.test(targetHash)) {
       throw new Error(`Invalid commit hash: ${targetHash}`);
     }
-    // Creates "amend! <original-subject>" commit from staged changes
-    // Works with git rebase --autosquash to amend the target commit
-    const args = ["commit", `--fixup=amend:${targetHash}`];
-    if (stagedMessage) {
-      // Override message via -m if user provided one
-      args.push("-m", stagedMessage);
+    await this._assertCommitOnCurrentBranch(targetHash, "amend");
+    // `-m` cannot be combined with `--fixup=amend`. Keep Git's generated
+    // `amend! <subject>` marker and replace only the autosquash message body.
+    // A tiny shell editor avoids launching the much heavier extension-host
+    // Node binary from inside Git, which can stall under high process load.
+    if (stagedMessage === undefined) {
+      await this.git(["commit", `--fixup=amend:${targetHash}`], undefined, {
+        GIT_EDITOR: ":",
+      });
+      return;
     }
-    await this.git(args);
+
+    const gitDir = resolveGitDir(this._workspaceRoot);
+    const suffix = crypto.randomBytes(8).toString("hex");
+    const editorPath = path.join(gitDir, `intellij-git-amend-editor-${suffix}.sh`);
+    const messagePath = path.join(gitDir, `intellij-git-amend-message-${suffix}.txt`);
+    const editorScript = [
+      "#!/bin/sh",
+      'message_path=$1',
+      'tmp_path="${message_path}.intellij-git.$$"',
+      'IFS= read -r marker < "$message_path" || exit 1',
+      "{",
+      '  printf \'%s\\n\\n\' "$marker"',
+      '  cat "$INTELLIJ_GIT_AMEND_MESSAGE_FILE"',
+      "  printf '\\n'",
+      '} > "$tmp_path" || exit 1',
+      'mv "$tmp_path" "$message_path"',
+    ].join("\n");
+    fs.writeFileSync(editorPath, editorScript, "utf-8");
+    fs.writeFileSync(messagePath, stagedMessage, "utf-8");
+    try {
+      const env: Record<string, string> = {
+        GIT_EDITOR: this._shellEditorCommand(editorPath),
+        INTELLIJ_GIT_AMEND_MESSAGE_FILE: messagePath,
+      };
+      await this.git(
+        ["commit", `--fixup=amend:${targetHash}`],
+        undefined,
+        env,
+      );
+    } finally {
+      try {
+        fs.unlinkSync(editorPath);
+      } catch {
+        /* ignore */
+      }
+      try {
+        fs.unlinkSync(messagePath);
+      } catch {
+        /* ignore */
+      }
+    }
   }
 
   async squashCommits(hashes: string[], message?: string): Promise<void> {
@@ -1344,6 +1433,7 @@ export class GitService {
   }
 
   async dropCommit(hash: string): Promise<void> {
+    await this._assertCommitOnCurrentBranch(hash, "drop");
     await this.git(["rebase", "--onto", `${hash}~1`, hash]);
   }
 
@@ -1474,7 +1564,7 @@ export class GitService {
     type: "none" | "merge" | "rebase" | "cherry-pick" | "revert";
     detail?: string;
   } {
-    const gitDir = path.join(this._workspaceRoot, ".git");
+    const gitDir = resolveGitDir(this._workspaceRoot);
     if (fs.existsSync(path.join(gitDir, "MERGE_HEAD"))) {
       return { type: "merge" };
     }
@@ -1596,9 +1686,8 @@ export class GitService {
 
   async applyPatch(patchContent: string): Promise<void> {
     const tmpPath = path.join(
-      this._workspaceRoot,
-      ".git",
-      `tmp_patch_${Date.now()}.patch`,
+      resolveGitDir(this._workspaceRoot),
+      `tmp_patch_${crypto.randomBytes(8).toString("hex")}.patch`,
     );
     fs.writeFileSync(tmpPath, patchContent, "utf-8");
     try {
@@ -1713,8 +1802,7 @@ export class GitService {
 
   async openExcludeFile(): Promise<string> {
     const excludePath = path.join(
-      this._workspaceRoot,
-      ".git",
+      resolveGitCommonDir(this._workspaceRoot),
       "info",
       "exclude",
     );
@@ -1836,7 +1924,7 @@ export class GitService {
     if (!diff.trim()) return;
 
     // Build a selective patch keeping only the selected line numbers
-    const patch = this._buildSelectivePatch(diff, lineRefs);
+    const patch = this._buildSelectivePatch(diff, lineRefs, isStaged);
     if (!patch) return;
 
     if (isStaged) {
@@ -1849,6 +1937,7 @@ export class GitService {
   private _buildSelectivePatch(
     fullDiff: string,
     lineRefs: string[],
+    reverse: boolean,
   ): string | null {
     const lines = fullDiff.split("\n");
     const lineSet = new Set(lineRefs);
@@ -1925,10 +2014,14 @@ export class GitService {
           hunkNewCount++;
           hunkSelectedCount++;
         } else {
-          // Convert to context line
-          result.push(" " + line.substring(1));
-          hunkOldCount++;
-          hunkNewCount++;
+          // For reverse application the added line exists in the source
+          // (the index), so keep it as context. For forward staging it does
+          // not exist in the source and must be omitted.
+          if (reverse) {
+            result.push(" " + line.substring(1));
+            hunkOldCount++;
+            hunkNewCount++;
+          }
         }
         currentNewLine++;
       } else if (line.startsWith("-")) {
@@ -1937,12 +2030,17 @@ export class GitService {
           hunkOldCount++;
           hunkSelectedCount++;
         } else {
-          // Convert to context line
-          result.push(" " + line.substring(1));
-          hunkOldCount++;
-          hunkNewCount++;
+          // Symmetric rule for deleted lines: they exist in the forward
+          // source but not in the reverse source.
+          if (!reverse) {
+            result.push(" " + line.substring(1));
+            hunkOldCount++;
+            hunkNewCount++;
+          }
         }
         currentOldLine++;
+      } else if (line.startsWith("\\ No newline at end of file")) {
+        result.push(line);
       } else {
         result.push(line);
         currentOldLine++;
@@ -2025,14 +2123,9 @@ export class GitService {
 
     // Write a GIT_SEQUENCE_EDITOR script that outputs our todo
     const rand = crypto.randomBytes(8).toString("hex");
-    const tmpTodo = path.join(
-      this._workspaceRoot,
-      `.git/.intellij-git-rebase-todo-${rand}`,
-    );
-    const tmpScript = path.join(
-      this._workspaceRoot,
-      `.git/.intellij-git-rebase-editor-${rand}.sh`,
-    );
+    const gitDir = resolveGitDir(this._workspaceRoot);
+    const tmpTodo = path.join(gitDir, `.intellij-git-rebase-todo-${rand}`);
+    const tmpScript = path.join(gitDir, `.intellij-git-rebase-editor-${rand}.sh`);
     fs.writeFileSync(tmpTodo, todoContent, "utf8");
     // Shell-escape tmpTodo by wrapping in single quotes and escaping any single quotes inside
     const shellQuoted = `'${tmpTodo.replace(/'/g, "'\\''")}'`;
@@ -2267,8 +2360,31 @@ export class GitService {
     }
   }
 
+  private async _assertCommitOnCurrentBranch(
+    hash: string,
+    operation: string,
+  ): Promise<void> {
+    if (!/^[a-f0-9]{4,40}$/i.test(hash)) {
+      throw new Error(`Invalid commit hash: ${hash}`);
+    }
+    try {
+      await this.git(["merge-base", "--is-ancestor", hash, "HEAD"]);
+    } catch {
+      throw new Error(
+        `Cannot ${operation} commit ${hash.substring(0, 8)} because it is not part of the current branch`,
+      );
+    }
+  }
+
   private _quoteShellArg(arg: string): string {
-    return JSON.stringify(arg);
+    return `'${arg.replace(/'/g, `'\\''`)}'`;
+  }
+
+  private _shellEditorCommand(scriptPath: string): string {
+    // Git already invokes editor command strings through its bundled POSIX
+    // shell. Source the helper in that shell so no second interpreter process
+    // (especially the extension-host Node binary) needs to start.
+    return `. ${this._quoteShellArg(scriptPath)}`;
   }
 }
 

@@ -49,17 +49,62 @@ let state = {
   changelists: [] as Changelist[],
   changelistCollapsed: {} as Record<string, boolean>, // id -> collapsed
   selectedLines: new Set<string>(), // for line-level staging
+  hunkVisibleLines: {} as Record<string, number>,
   // View options (Stage 3)
   groupByDir: false,
   showIgnored: false,
   ignoredFiles: [] as string[],
+  commitPanelHeight: 190,
+  savedWorkTab: null as "shelf" | "stash" | null,
+  // Transient view state.  Arrays are used instead of Set so VS Code can
+  // serialise the state without silently losing multi-selection.
+  selectedFileKeys: [] as string[],
+  selectionAnchorKey: null as string | null,
+  pendingPaths: [] as string[],
+  statusLoaded: false,
+  statusLoading: true,
+  statusError: null as string | null,
+  committing: false,
+  commitSlow: false,
+  directoryCollapsed: {} as Record<string, boolean>,
+  hunkPanelHeight: 240,
+  expandedShelfIds: [] as string[],
 };
+
+let commitWatchdog: number | null = null;
+
+function setCommitInProgress(inProgress: boolean): void {
+  state.committing = inProgress;
+  state.commitSlow = false;
+  if (commitWatchdog !== null) {
+    window.clearTimeout(commitWatchdog);
+    commitWatchdog = null;
+  }
+  if (inProgress) {
+    commitWatchdog = window.setTimeout(() => {
+      commitWatchdog = null;
+      // Keep the action disabled until the extension reports success/failure.
+      // Re-enabling here can queue a duplicate commit while hooks still run.
+      state.commitSlow = true;
+      updateCommitStatusRow();
+    }, 45_000);
+  }
+}
 
 // Restore state
 const saved = vscode.getState();
 if (saved) {
   state = { ...state, ...saved };
 }
+if (!Array.isArray(state.selectedFileKeys)) state.selectedFileKeys = [];
+if (!Array.isArray(state.pendingPaths)) state.pendingPaths = [];
+if (!Array.isArray(state.expandedShelfIds)) state.expandedShelfIds = [];
+state.statusLoaded = false;
+state.statusLoading = true;
+state.statusError = null;
+state.committing = false;
+state.commitSlow = false;
+state.pendingPaths = [];
 
 document.addEventListener("DOMContentLoaded", () => {
   render();
@@ -70,6 +115,9 @@ document.addEventListener("DOMContentLoaded", () => {
   vscode.postMessage({ type: "fetch-stash-list" });
   vscode.postMessage({ type: "fetch-operation-state" });
   vscode.postMessage({ type: "fetch-changelists" });
+  if (state.amend) {
+    vscode.postMessage({ type: "fetch-recent-commits" });
+  }
   if (state.showIgnored) {
     vscode.postMessage({ type: "fetch-ignored-files" });
   }
@@ -81,48 +129,91 @@ window.addEventListener("message", (event) => {
     case "staged-files-updated":
       state.staged = msg.staged;
       state.unstaged = msg.unstaged;
-      if (
-        state.selectedFile &&
-        ![...state.staged, ...state.unstaged].some(
-          (file) => file.path === state.selectedFile?.path,
-        )
-      ) {
-        state.selectedFile = null;
-        state.hunkFile = null;
-        state.hunkStaged = false;
-        state.requestedHunkDiff = null;
-        state.hunkDiff = null;
-        state.hunkLoading = false;
+      state.statusLoaded = true;
+      state.statusLoading = false;
+      state.statusError = null;
+      state.pendingPaths = [];
+      if (state.selectedFile) {
+        const selectedCollection = state.selectedFile.staged
+          ? state.staged
+          : state.unstaged;
+        const otherCollection = state.selectedFile.staged
+          ? state.unstaged
+          : state.staged;
+        if (!selectedCollection.some((file) => file.path === state.selectedFile?.path)) {
+          if (otherCollection.some((file) => file.path === state.selectedFile?.path)) {
+            state.selectedFile = {
+              path: state.selectedFile.path,
+              staged: !state.selectedFile.staged,
+            };
+          } else {
+            state.selectedFile = null;
+            state.hunkFile = null;
+            state.hunkStaged = false;
+            state.requestedHunkDiff = null;
+            state.hunkDiff = null;
+            state.hunkLoading = false;
+          }
+        }
       }
+      if (state.hunkFile) {
+        const hunkCollection = state.hunkStaged ? state.staged : state.unstaged;
+        if (!hunkCollection.some((file) => file.path === state.hunkFile)) {
+          state.hunkFile = null;
+          state.hunkDiff = null;
+          state.hunkLoading = false;
+          state.requestedHunkDiff = null;
+          state.selectedLines = new Set<string>();
+        }
+      }
+      reconcileFileSelection();
       renderFileLists();
+      updateCommitStatusRow();
       renderHunkDiffPanel();
+      renderOperationBanner();
       break;
     case "recent-commits-loaded":
       state.recentCommits = msg.commits;
       render();
       break;
     case "commit-success":
-      if (state.commitMessage) {
-        state.messageHistory.unshift(state.commitMessage);
-        if (state.messageHistory.length > 50) state.messageHistory.pop();
+      if (!msg.preserveDraft) {
+        if (state.commitMessage) {
+          state.messageHistory.unshift(state.commitMessage);
+          if (state.messageHistory.length > 50) state.messageHistory.pop();
+        }
+        state.commitMessage = "";
+        state.amend = false;
+        state.amendTargetHash = "HEAD";
+        state.recentCommits = [];
+        state.historyIndex = -1;
       }
-      state.commitMessage = "";
-      state.amend = false;
-      state.amendTargetHash = "HEAD";
-      state.recentCommits = [];
-      state.historyIndex = -1;
+      setCommitInProgress(false);
+      state.statusError = null;
       saveState();
       render();
       break;
     case "commit-error":
+      setCommitInProgress(false);
+      state.statusError = msg.error;
+      updateCommitStatusRow();
       showError(msg.error);
       break;
+    case "loading":
+      state.statusLoading = !!msg.loading;
+      renderFileLists();
+      updateCommitStatusRow();
+      break;
     case "error":
+      state.statusLoading = false;
+      state.statusError = msg.message;
+      renderFileLists();
+      updateCommitStatusRow();
       showError(msg.message);
       break;
     case "shelves-loaded":
       state.shelves = msg.shelves;
-      renderShelf();
+      renderSavedWorkArea();
       break;
     case "commit-message-template":
       if (msg.template && !state.commitMessage) {
@@ -138,23 +229,22 @@ window.addEventListener("message", (event) => {
       break;
     case "stash-list-loaded":
       state.stashes = msg.entries;
-      renderStashArea();
+      renderSavedWorkArea();
       break;
     case "operation-state":
       state.operationState = msg.state;
       renderOperationBanner();
+      updateCommitStatusRow();
       break;
     case "file-diff-loaded":
       state.hunkLoading = false;
       if (
-        state.requestedHunkDiff &&
-        msg.filePath === state.requestedHunkDiff.path &&
-        msg.staged === state.requestedHunkDiff.staged &&
         msg.filePath === state.hunkFile &&
         msg.staged === state.hunkStaged
       ) {
         state.hunkDiff = parseHunks(msg.filePath, msg.diff, msg.staged);
         state.selectedLines = new Set<string>();
+        state.hunkVisibleLines = {};
         state.requestedHunkDiff = null;
         renderHunkDiffPanel();
       }
@@ -170,108 +260,152 @@ window.addEventListener("message", (event) => {
   }
 });
 
+window.addEventListener("resize", () => {
+  applyCommitPanelHeight();
+});
+
 function render(): void {
   const root = document.getElementById("root")!;
   root.innerHTML = `
     <div class="commit-toolwindow">
       <div class="commit-panel">
-        <div id="operation-banner"></div>
-        <div class="changes-toolbar" id="changes-toolbar">
-          <button class="icon-btn" id="btn-toolbar-refresh" title="Refresh"><span class="codicon codicon-refresh"></span></button>
-          <button class="icon-btn" id="btn-toolbar-commit" title="Commit (⌘K)"><span class="codicon codicon-check"></span></button>
-          <button class="icon-btn" id="btn-toolbar-rollback" title="Rollback"><span class="codicon codicon-discard"></span></button>
+        <div id="operation-banner" role="status" aria-live="polite"></div>
+        <div class="changes-toolbar" id="changes-toolbar" role="toolbar" aria-label="Local changes actions">
           <button class="icon-btn" id="btn-toolbar-diff" title="Show Diff"><span class="codicon codicon-diff"></span></button>
-          <button class="icon-btn" id="btn-toolbar-changelists" title="Changelists"><span class="codicon codicon-list-unordered"></span></button>
-          <button class="icon-btn" id="btn-toolbar-shelve" title="Shelve Silently (⌘⇧H)"><span class="codicon codicon-archive"></span></button>
+          <button class="icon-btn" id="btn-toolbar-refresh" title="Refresh"><span class="codicon codicon-refresh"></span></button>
+          <button class="icon-btn" id="btn-toolbar-stage-all" title="Stage All Files"><span class="codicon codicon-add"></span></button>
+          <button class="icon-btn" id="btn-toolbar-unstage-all" title="Unstage All Files"><span class="codicon codicon-remove"></span></button>
+          <button class="icon-btn" id="btn-toolbar-stash" title="Stash Changes"><span class="codicon codicon-archive"></span></button>
           <span class="toolbar-separator"></span>
-          <button class="icon-btn" id="btn-toolbar-view-options" title="View Options"><span class="codicon codicon-eye"></span></button>
+          <button class="icon-btn" id="btn-toolbar-view-options" title="View Options" aria-haspopup="menu" aria-expanded="false"><span class="codicon codicon-eye"></span></button>
           <span class="toolbar-separator"></span>
           <button class="icon-btn" id="btn-toolbar-locate" title="Select File in Project"><span class="codicon codicon-target"></span></button>
           <button class="icon-btn" id="btn-toolbar-expand-all" title="Expand All"><span class="codicon codicon-expand-all"></span></button>
           <button class="icon-btn" id="btn-toolbar-collapse-all" title="Collapse All"><span class="codicon codicon-collapse-all"></span></button>
+          <button class="icon-btn" id="btn-toolbar-more" title="More Actions" aria-haspopup="menu" aria-expanded="false"><span class="codicon codicon-ellipsis"></span></button>
         </div>
-        <div class="file-lists" id="file-lists"></div>
+        <div class="file-lists" id="file-lists" role="tree" aria-label="Local changes"></div>
         <div id="hunk-diff-panel"></div>
+        <div class="commit-splitter" id="commit-splitter" role="separator" aria-orientation="horizontal" aria-label="Resize commit message area" tabindex="0" title="Resize commit message area"></div>
         <div class="commit-area">
-          <div class="commit-editor-header">
-            <span class="commit-editor-title">Commit Message</span>
-            <span class="commit-editor-hint">Ctrl/Cmd+Enter</span>
+          <div class="commit-status-row" id="commit-status-row">
+            <div class="commit-status-left">
+              <button class="icon-btn compact-icon-btn" id="btn-message-history" title="Commit Message History" aria-haspopup="menu" aria-expanded="false"><span class="codicon codicon-history"></span></button>
+              <span class="commit-mode-summary" id="commit-mode-summary"></span>
+            </div>
+            <span class="commit-change-summary" id="commit-change-summary"></span>
           </div>
+          <div class="commit-validation-row" id="commit-validation-row" role="status" aria-live="polite"></div>
           <div class="commit-message-wrapper">
+            <label class="visually-hidden" for="commit-message">Commit Message</label>
             <textarea
               id="commit-message"
               class="commit-message"
+              aria-label="Commit Message"
               placeholder="Commit Message"
               rows="4"
             >${escapeHtml(state.commitMessage)}</textarea>
-            <div class="message-info" id="message-info"></div>
           </div>
-          <div class="commit-options">
-            <label class="checkbox-label">
-              <input type="checkbox" id="amend-checkbox" ${state.amend ? "checked" : ""}>
-              Amend
-            </label>
-            ${state.amend ? `
-            <div class="amend-target" style="margin-top:4px;font-size:11px">
-              <label style="opacity:0.7">Amend which commit:</label>
-              <select id="amend-target-select" style="width:100%;margin-top:2px;background:var(--vscode-input-background);color:var(--vscode-input-foreground);border:1px solid var(--vscode-input-border);padding:2px 4px;font-size:11px">
-                <option value="HEAD" ${state.amendTargetHash === "HEAD" ? "selected" : ""}>HEAD (latest commit)</option>
-                ${state.recentCommits.slice(0, 15).map((c) => `
-                  <option value="${escapeHtml(c.hash)}" ${state.amendTargetHash === c.hash ? "selected" : ""}>${escapeHtml(c.hash.substring(0, 8))} ${escapeHtml(c.subject.substring(0, 50))}</option>
-                `).join("")}
-              </select>
+          <div class="commit-action-row">
+            <div class="commit-split-button">
+              <button class="btn btn-primary commit-main-button" id="btn-commit" title="Commit (Ctrl/Cmd+Enter)">${state.amend ? "Amend Commit" : "Commit"}</button>
+              <button class="btn btn-primary commit-dropdown-button" id="btn-commit-more" title="More Commit Actions" aria-haspopup="menu" aria-expanded="false"><span class="codicon codicon-chevron-down"></span></button>
             </div>
-            ` : ""}
-            <label class="checkbox-label">
-              <input type="checkbox" id="no-verify" ${state.noVerify ? "checked" : ""}>
-              Skip Hooks (--no-verify)
-            </label>
-            <label class="checkbox-label">
-              <input type="checkbox" id="sign-commit" ${state.signCommit ? "checked" : ""}>
-              Sign (GPG)
-            </label>
-          </div>
-          <div class="commit-buttons">
-            <button class="btn btn-primary" id="btn-commit" title="Commit (⌘K)">Commit</button>
-            <button class="btn btn-secondary" id="btn-commit-push" title="Commit and Push (⌘⇧K)">Commit && Push</button>
+            <span class="commit-action-spacer"></span>
+            <button class="icon-btn commit-options-button" id="btn-commit-options" title="Commit Options" aria-haspopup="menu" aria-expanded="false"><span class="codicon codicon-settings-gear"></span></button>
           </div>
         </div>
-        <div id="shelf-area"></div>
-        <div id="stash-area"></div>
+        <div class="saved-work-area" id="saved-work-area">
+          <div class="saved-work-tabs" role="tablist" aria-label="Saved work">
+            <button class="saved-work-tab" id="tab-shelf" role="tab">Shelf <span class="saved-work-count" id="shelf-count"></span></button>
+            <button class="saved-work-tab" id="tab-stash" role="tab">Stashes <span class="saved-work-count" id="stash-count"></span></button>
+          </div>
+          <div class="saved-work-panel" id="shelf-area" role="tabpanel" aria-labelledby="tab-shelf"></div>
+          <div class="saved-work-panel" id="stash-area" role="tabpanel" aria-labelledby="tab-stash"></div>
+        </div>
       </div>
     </div>
   `;
 
   renderFileLists();
   renderHunkDiffPanel();
-  renderShelf();
-  renderStashArea();
+  renderSavedWorkArea();
   renderOperationBanner();
+  applyCommitPanelHeight();
+  updateCommitStatusRow();
   setupEventHandlers();
 }
 
-// Build the tracked-file list: merge staged + unstaged-tracked by path
-// (a partially staged file appears in both `state.staged` and `state.unstaged`
-// — show it once and treat it as staged so the commit checkbox reflects that
-// at least some of its content will go into the commit), then sort by path.
-//
-// Sorting matters: without it the rendered order is "all staged, then all
-// unstaged", which means clicking a file's checkbox makes the row jump to a
-// different position on re-render — visually it looks like the clicked row
-// didn't change and a different row toggled instead.
-function mergeTracked(
-  staged: FileChange[],
-  unstaged: FileChange[],
-): Array<FileChange & { __staged: boolean }> {
-  const map = new Map<string, FileChange & { __staged: boolean }>();
-  for (const f of unstaged) {
-    if (f.status === "untracked") continue;
-    map.set(f.path, { ...f, __staged: false });
+function fileSelectionKey(filePath: string, staged: boolean): string {
+  return `${staged ? "staged" : "unstaged"}:${filePath}`;
+}
+
+function parseFileSelectionKey(
+  key: string,
+): { path: string; staged: boolean } | null {
+  if (key.startsWith("staged:")) {
+    return { path: key.slice("staged:".length), staged: true };
   }
-  for (const f of staged) {
-    map.set(f.path, { ...f, __staged: true });
+  if (key.startsWith("unstaged:")) {
+    return { path: key.slice("unstaged:".length), staged: false };
   }
-  return Array.from(map.values()).sort((a, b) => a.path.localeCompare(b.path));
+  return null;
+}
+
+function reconcileFileSelection(): void {
+  const valid = new Set<string>();
+  state.staged.forEach((file) => valid.add(fileSelectionKey(file.path, true)));
+  state.unstaged.forEach((file) =>
+    valid.add(fileSelectionKey(file.path, false)),
+  );
+  state.selectedFileKeys = state.selectedFileKeys.filter((key) => valid.has(key));
+
+  if (state.selectedFile) {
+    const primaryKey = fileSelectionKey(
+      state.selectedFile.path,
+      state.selectedFile.staged,
+    );
+    if (valid.has(primaryKey) && !state.selectedFileKeys.includes(primaryKey)) {
+      state.selectedFileKeys.push(primaryKey);
+    }
+  }
+
+  if (state.selectedFileKeys.length === 0) {
+    state.selectionAnchorKey = null;
+    if (
+      state.selectedFile &&
+      !valid.has(
+        fileSelectionKey(state.selectedFile.path, state.selectedFile.staged),
+      )
+    ) {
+      state.selectedFile = null;
+    }
+  } else if (!state.selectedFile) {
+    state.selectedFile = parseFileSelectionKey(
+      state.selectedFileKeys[state.selectedFileKeys.length - 1],
+    );
+  }
+}
+
+function markPathsPending(paths: string[]): void {
+  state.pendingPaths = Array.from(new Set([...state.pendingPaths, ...paths]));
+}
+
+function moveSelectionStage(paths: string[], shouldStage: boolean): void {
+  const pathSet = new Set(paths);
+  state.selectedFileKeys = state.selectedFileKeys.map((key) => {
+    const selected = parseFileSelectionKey(key);
+    return selected && pathSet.has(selected.path)
+      ? fileSelectionKey(selected.path, shouldStage)
+      : key;
+  });
+  state.selectedFileKeys = Array.from(new Set(state.selectedFileKeys));
+  if (state.selectedFile && pathSet.has(state.selectedFile.path)) {
+    state.selectedFile = {
+      path: state.selectedFile.path,
+      staged: shouldStage,
+    };
+  }
 }
 
 // Move a file between `state.staged` and `state.unstaged` to reflect the
@@ -301,232 +435,264 @@ function renderFileLists(): void {
   const container = document.getElementById("file-lists");
   if (!container) return;
 
-  // IntelliJ-style: single tree. Each file gets a checkbox — checked means
-  // "will be included in next commit" (= staged). Tracked files (staged +
-  // unstaged) are grouped together; untracked files go under "Unversioned Files".
-  const unstagedUntracked = state.unstaged.filter((f) => f.status === "untracked");
-  const tracked = mergeTracked(state.staged, state.unstaged);
+  if (state.statusLoading && !state.statusLoaded) {
+    container.innerHTML = `
+      <div class="stage-loading-state" role="status">
+        <span class="codicon codicon-loading codicon-modifier-spin"></span>
+        <span>Loading local changes…</span>
+      </div>
+    `;
+    updateChangesToolbarState();
+    return;
+  }
 
-  const changelists = state.changelists;
-  const hasMultipleChangelists = changelists.length > 1;
+  if (state.statusError && !state.statusLoaded) {
+    container.innerHTML = `
+      <div class="stage-error-state" role="alert">
+        <span class="codicon codicon-error"></span>
+        <span class="stage-state-message">${escapeHtml(state.statusError)}</span>
+        <button class="stage-state-action" id="btn-status-retry" type="button">Retry</button>
+      </div>
+    `;
+    document.getElementById("btn-status-retry")?.addEventListener("click", () => {
+      state.statusLoading = true;
+      state.statusError = null;
+      renderFileLists();
+      vscode.postMessage({ type: "fetch-status" });
+    });
+    updateChangesToolbarState();
+    return;
+  }
 
-  // Helper: resolve the list of files for a group id from LIVE state (not
-  // render-time snapshots). This is read fresh on every click so rapid
-  // clicks between re-renders still see the latest stage/unstage results.
-  function getGroupFiles(
-    groupId: string,
-  ): Array<FileChange & { __staged: boolean }> {
-    const liveTracked = mergeTracked(state.staged, state.unstaged);
-    const liveUntracked = state.unstaged.filter(
-      (f) => f.status === "untracked",
-    );
-    const liveChangelists = state.changelists;
+  type StagingFile = FileChange & {
+    __staged: boolean;
+    __partial?: boolean;
+    __stageable?: boolean;
+  };
+  const byPath = (a: FileChange, b: FileChange) =>
+    a.path.localeCompare(b.path);
+  const stagedPathSet = new Set(state.staged.map((file) => file.path));
+  const unstagedPathSet = new Set(state.unstaged.map((file) => file.path));
+  const partialPaths = new Set(
+    [...stagedPathSet].filter((path) => unstagedPathSet.has(path)),
+  );
+  const conflictedByPath = new Map<string, FileChange>();
+  for (const file of [...state.staged, ...state.unstaged]) {
+    if (file.status === "conflicted") conflictedByPath.set(file.path, file);
+  }
+  const conflicts: StagingFile[] = [...conflictedByPath.values()]
+    .sort(byPath)
+    .map((file) => ({ ...file, __staged: false, __stageable: false }));
+  const staged: StagingFile[] = state.staged
+    .filter((file) => file.status !== "conflicted")
+    .sort(byPath)
+    .map((file) => ({
+      ...file,
+      __staged: true,
+      __partial: partialPaths.has(file.path),
+      __stageable: true,
+    }));
+  const unstagedTracked: StagingFile[] = state.unstaged
+    .filter(
+      (file) => file.status !== "untracked" && file.status !== "conflicted",
+    )
+    .sort(byPath)
+    .map((file) => ({
+      ...file,
+      __staged: false,
+      __partial: partialPaths.has(file.path),
+      __stageable: true,
+    }));
+  const unversioned: StagingFile[] = state.unstaged
+    .filter((file) => file.status === "untracked")
+    .sort(byPath)
+    .map((file) => ({ ...file, __staged: false, __stageable: true }));
 
-    if (groupId === "__changes__") return liveTracked;
-    if (groupId === "__untracked__")
-      return liveUntracked.map((f) => ({ ...f, __staged: false }));
-    if (groupId === "__unassigned__") {
-      const assigned = new Set(liveChangelists.flatMap((cl) => cl.files));
-      return liveTracked.filter((f) => !assigned.has(f.path));
+  function getGroupFiles(groupId: string): StagingFile[] {
+    if (groupId === "__staged__") {
+      return staged;
     }
-    if (groupId.startsWith("cl_")) {
-      const clId = groupId.slice(3);
-      const cl = liveChangelists.find((c) => c.id === clId);
-      if (!cl) return [];
-      return liveTracked.filter((f) => cl.files.includes(f.path));
+    if (groupId === "__unstaged__") {
+      return unstagedTracked;
+    }
+    if (groupId === "__untracked__") {
+      return unversioned;
     }
     return [];
   }
 
-  // Helper: render files optionally grouped by parent directory
-  function renderFileListContent(
-    files: Array<FileChange & { __staged: boolean }>,
-    emptyHint: string,
-  ): string {
-    if (files.length === 0) return `<div class="empty-hint changelist-drop-hint">${emptyHint}</div>`;
-    if (!state.groupByDir) return files.map((f) => renderFileItem(f, f.__staged)).join("");
-
-    // Group by parent directory
-    const dirMap = new Map<string, Array<FileChange & { __staged: boolean }>>();
-    for (const f of files) {
-      const slashIdx = f.path.lastIndexOf("/");
-      const dir = slashIdx >= 0 ? f.path.substring(0, slashIdx) : "";
-      if (!dirMap.has(dir)) dirMap.set(dir, []);
-      dirMap.get(dir)!.push(f);
+  function renderFileListContent(files: StagingFile[], groupId: string): string {
+    if (!state.groupByDir) {
+      return files
+        .map((file) =>
+          renderFileItem(file, file.__staged, {
+            partial: file.__partial,
+            stageable: file.__stageable !== false,
+          }),
+        )
+        .join("");
     }
-    const dirs = Array.from(dirMap.keys()).sort();
-    return dirs
-      .map((dir) => {
-        const dirFiles = dirMap.get(dir)!;
-        const dirLabel = dir || "(root)";
+
+    const directoryMap = new Map<string, StagingFile[]>();
+    for (const file of files) {
+      const slashIndex = file.path.lastIndexOf("/");
+      const directory = slashIndex >= 0 ? file.path.slice(0, slashIndex) : "";
+      const directoryFiles = directoryMap.get(directory) ?? [];
+      directoryFiles.push(file);
+      directoryMap.set(directory, directoryFiles);
+    }
+
+    return [...directoryMap.entries()]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([directory, directoryFiles]) => {
+        const directoryKey = `${groupId}:${directory || "."}`;
+        const collapsed = !!state.directoryCollapsed[directoryKey];
         return `
-          <div class="dir-group">
-            <div class="dir-group-header">
-              <span class="codicon codicon-folder"></span>
-              <span class="dir-group-name">${escapeHtml(dirLabel)}</span>
-            </div>
-            <div class="dir-group-files">
-              ${dirFiles.map((f) => renderFileItem(f, f.__staged)).join("")}
-            </div>
-          </div>`;
+        <div class="dir-group">
+          <div class="dir-group-header" data-directory-key="${escapeHtml(directoryKey)}" role="treeitem" aria-expanded="${!collapsed}" tabindex="0">
+            <span class="codicon ${collapsed ? "codicon-chevron-right" : "codicon-chevron-down"} tree-expander"></span>
+            <span class="codicon codicon-folder"></span>
+            <span class="dir-group-name">${escapeHtml(directory || "Project Root")}</span>
+            <span class="stage-root-count">${directoryFiles.length}</span>
+          </div>
+          <div class="dir-group-files" ${collapsed ? "hidden" : ""}>
+            ${directoryFiles
+              .map((file) =>
+                renderFileItem(file, file.__staged, {
+                  partial: file.__partial,
+                  stageable: file.__stageable !== false,
+                }),
+              )
+              .join("")}
+          </div>
+        </div>
+      `;
       })
       .join("");
   }
 
-  // Helper: render a changelist-like group (header with tri-state checkbox + file list)
-  function renderGroup(opts: {
+  function renderRootGroup(options: {
     id: string;
     name: string;
-    files: Array<FileChange & { __staged: boolean }>;
-    collapsible: boolean;
-    isDefault?: boolean;
-    clId?: string;
-    isDefaultChangelist?: boolean;
+    files: StagingFile[];
+    stageable?: boolean;
+    showEmpty?: boolean;
+    resolve?: boolean;
   }): string {
-    const isCollapsed = !!state.changelistCollapsed[opts.id];
-    const chevron = isCollapsed ? "codicon-chevron-right" : "codicon-chevron-down";
-    const stagedCount = opts.files.filter((f) => f.__staged).length;
-    // Tri-state: all / none / some
-    let checkState: "checked" | "unchecked" | "indeterminate";
-    if (opts.files.length === 0) checkState = "unchecked";
-    else if (stagedCount === opts.files.length) checkState = "checked";
-    else if (stagedCount === 0) checkState = "unchecked";
-    else checkState = "indeterminate";
-    const clAttr = opts.clId
-      ? ` data-changelist-id="${opts.clId}" data-is-default="${!!opts.isDefaultChangelist}"`
-      : "";
+    if (options.files.length === 0 && !options.showEmpty) return "";
+    const collapsed = !!state.changelistCollapsed[options.id];
+    const checked = options.files.every((file) => file.__staged);
+    const stageable = options.stageable !== false && options.files.length > 0;
+    const pending = options.files.some((file) =>
+      state.pendingPaths.includes(file.path),
+    );
+    const dropTarget =
+      options.id === "__staged__"
+        ? "stage"
+        : options.id === "__unstaged__" || options.id === "__untracked__"
+          ? "unstage"
+          : "";
     return `
-      <div class="changelist-group" ${opts.clId ? `data-changelist-id="${opts.clId}"` : ""}>
-        <div class="changelist-header${opts.isDefault ? " changelist-default" : ""}"${clAttr} data-group-id="${opts.id}">
-          <input type="checkbox" class="group-checkbox" data-group-id="${opts.id}" ${checkState === "checked" ? "checked" : ""} data-state="${checkState}">
-          ${opts.collapsible ? `<span class="codicon ${chevron} changelist-chevron"></span>` : ""}
-          <span class="changelist-name">${escapeHtml(opts.name)}</span>
-          <span class="changelist-count">(${opts.files.length})</span>
+      <div class="stage-root-group"${dropTarget ? ` data-stage-target="${dropTarget}"` : ""}>
+        <div class="stage-root-header" data-group-id="${options.id}" role="treeitem" aria-expanded="${!collapsed}" tabindex="0">
+          <span class="codicon ${collapsed ? "codicon-chevron-right" : "codicon-chevron-down"} tree-expander"></span>
+          ${stageable ? `<input type="checkbox" class="group-checkbox" data-group-id="${options.id}" aria-label="${checked ? "Unstage" : "Stage"} all files in ${escapeHtml(options.name)}" ${checked ? "checked" : ""} ${pending ? "disabled" : ""}>` : '<span class="tree-checkbox-spacer"></span>'}
+          <span class="stage-root-name">${escapeHtml(options.name)}</span>
+          <span class="stage-root-count">${options.files.length}</span>
+          ${options.resolve ? '<button class="stage-root-link" id="btn-resolve-conflicts" type="button">Resolve</button>' : ""}
         </div>
-        ${
-          isCollapsed
-            ? ""
-            : `<div class="file-list changelist-file-list"${opts.clId ? ` data-cl-files="${opts.clId}"` : ""}>
-          ${renderFileListContent(opts.files, opts.clId ? "Drop files here" : "No files")}
-        </div>`
-        }
+        ${collapsed || options.files.length === 0 ? "" : `<div class="file-list stage-file-list">${renderFileListContent(options.files, options.id)}</div>`}
       </div>
     `;
   }
 
-  let trackedHtml = "";
-  if (hasMultipleChangelists) {
-    for (const cl of changelists) {
-      const clFiles = tracked.filter((f) => cl.files.includes(f.path));
-      trackedHtml += renderGroup({
-        id: `cl_${cl.id}`,
-        name: cl.name,
-        files: clFiles,
-        collapsible: true,
-        isDefault: cl.isDefault,
-        clId: cl.id,
-        isDefaultChangelist: cl.isDefault,
-      });
-    }
-    const assignedFiles = new Set(changelists.flatMap((cl) => cl.files));
-    const unassigned = tracked.filter((f) => !assignedFiles.has(f.path));
-    if (unassigned.length > 0) {
-      trackedHtml += renderGroup({
-        id: "__unassigned__",
-        name: "Unassigned",
-        files: unassigned,
-        collapsible: true,
-      });
-    }
-  } else {
-    trackedHtml += renderGroup({
-      id: "__changes__",
-      name: "Changes",
-      files: tracked,
-      collapsible: true,
-    });
-  }
+  const hasAnyChanges =
+    conflicts.length + staged.length + unstagedTracked.length + unversioned.length >
+    0;
+  const roots = [
+    renderRootGroup({
+      id: "__conflicted__",
+      name: "Merge Conflicts",
+      files: conflicts,
+      stageable: false,
+      resolve: true,
+    }),
+    renderRootGroup({
+      id: "__staged__",
+      name: "Staged",
+      files: staged,
+      showEmpty: hasAnyChanges,
+    }),
+    renderRootGroup({
+      id: "__unstaged__",
+      name: "Unstaged",
+      files: unstagedTracked,
+      showEmpty: hasAnyChanges,
+    }),
+    renderRootGroup({
+      id: "__untracked__",
+      name: "Unversioned Files",
+      files: unversioned,
+    }),
+  ];
 
-  const untrackedHtml =
-    unstagedUntracked.length > 0
-      ? renderGroup({
-          id: "__untracked__",
-          name: "Unversioned Files",
-          files: unstagedUntracked.map((f) => ({ ...f, __staged: false })),
-          collapsible: true,
-        })
-      : "";
-
-  // Ignored files group (shown only when Show Ignored Files is enabled)
-  let ignoredHtml = "";
   if (state.showIgnored && state.ignoredFiles.length > 0) {
-    const isCollapsed = !!state.changelistCollapsed["__ignored__"];
-    const chevron = isCollapsed ? "codicon-chevron-right" : "codicon-chevron-down";
-    ignoredHtml = `
-      <div class="changelist-group changelist-group-ignored">
-        <div class="changelist-header" data-group-id="__ignored__">
-          <span class="codicon ${chevron} changelist-chevron"></span>
-          <span class="changelist-name">Ignored Files</span>
-          <span class="changelist-count">(${state.ignoredFiles.length})</span>
+    const collapsed = !!state.changelistCollapsed.__ignored__;
+    roots.push(`
+      <div class="stage-root-group ignored-root-group">
+        <div class="stage-root-header" data-group-id="__ignored__" role="treeitem" aria-expanded="${!collapsed}" tabindex="0">
+          <span class="codicon ${collapsed ? "codicon-chevron-right" : "codicon-chevron-down"} tree-expander"></span>
+          <span class="tree-checkbox-spacer"></span>
+          <span class="stage-root-name">Ignored Files</span>
+          <span class="stage-root-count">${state.ignoredFiles.length}</span>
         </div>
-        ${isCollapsed ? "" : `
-          <div class="file-list">
-            ${state.ignoredFiles.map((fp) => {
-              const fileName = fp.split("/").pop() || fp;
-              const dirPath = fp.substring(0, fp.length - fileName.length);
-              return `
-                <div class="ignored-file-item" data-path="${escapeHtml(fp)}">
-                  <span class="file-status-icon">I</span>
-                  <span class="file-type-icon">${getCommitFileIcon(fileName)}</span>
-                  <span class="file-path" title="${escapeHtml(fp)}">
-                    ${dirPath ? `<span class="file-dir">${escapeHtml(dirPath)}</span>` : ""}
-                    <span class="file-basename">${escapeHtml(fileName)}</span>
-                  </span>
-                </div>
-              `;
-            }).join("")}
+        ${collapsed ? "" : `
+          <div class="file-list stage-file-list ignored-file-list">
+            ${[...state.ignoredFiles]
+              .sort((left, right) => left.localeCompare(right))
+              .map(renderIgnoredFileItem)
+              .join("")}
           </div>
         `}
       </div>
-    `;
+    `);
   }
 
-  container.innerHTML = `
-    <div class="file-section">
-      ${trackedHtml}
-      ${untrackedHtml}
-      ${ignoredHtml}
+  const rootsHtml = roots.filter(Boolean).join("");
+  container.innerHTML = rootsHtml || `
+    <div class="stage-empty-state">
+      <span class="codicon codicon-check"></span>
+      <span>No local changes</span>
     </div>
   `;
 
-  // Set indeterminate state on group checkboxes (can't be done via HTML attribute)
-  container.querySelectorAll<HTMLInputElement>(".group-checkbox").forEach((cb) => {
-    if (cb.dataset.state === "indeterminate") {
-      cb.indeterminate = true;
+  document.getElementById("btn-resolve-conflicts")?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    const firstConflict = conflicts[0];
+    if (firstConflict) {
+      state.selectedFile = { path: firstConflict.path, staged: false };
+      showFileContextMenu(event as MouseEvent, firstConflict.path, false);
     }
   });
 
-  // Group checkbox click → stage/unstage all files in the group.
-  // IMPORTANT: send one batched message instead of N parallel messages —
-  // parallel `git add`/`git reset` calls race on `.git/index.lock` and fail.
-  container.querySelectorAll<HTMLInputElement>(".group-checkbox").forEach((cb) => {
-    cb.addEventListener("mousedown", (e) => e.stopPropagation());
-    cb.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const groupId = cb.dataset.groupId!;
-      const shouldStage = cb.checked;
-      const groupFiles = getGroupFiles(groupId);
-      const toStage = groupFiles.filter((f) => !f.__staged).map((f) => f.path);
-      const toUnstage = groupFiles.filter((f) => f.__staged).map((f) => f.path);
-      const paths = shouldStage ? toStage : toUnstage;
-      if (paths.length === 0) {
-        cb.indeterminate = false;
-        return;
-      }
-      // Optimistic update for all affected files.
-      for (const p of paths) applyOptimisticStage(p, shouldStage);
-      cb.indeterminate = false;
+  container.querySelectorAll<HTMLInputElement>(".group-checkbox").forEach((checkbox) => {
+    checkbox.addEventListener("mousedown", (event) => event.stopPropagation());
+    checkbox.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const groupId = checkbox.dataset.groupId;
+      if (!groupId) return;
+      const shouldStage = checkbox.checked;
+      const files = getGroupFiles(groupId);
+      const paths = files
+        .filter((file) => file.__staged !== shouldStage)
+        .map((file) => file.path);
+      if (paths.length === 0) return;
+
+      markPathsPending(paths);
+      for (const path of paths) applyOptimisticStage(path, shouldStage);
+      moveSelectionStage(paths, shouldStage);
       renderFileLists();
+      updateCommitStatusRow();
       vscode.postMessage({
         type: shouldStage ? "stage-files" : "unstage-files",
         paths,
@@ -534,218 +700,410 @@ function renderFileLists(): void {
     });
   });
 
-  // Attach file handlers
-  container.querySelectorAll(".file-item").forEach((el) => {
-    const filePath = (el as HTMLElement).dataset.path!;
-    const isStaged = (el as HTMLElement).dataset.staged === "true";
+  const rows = [...container.querySelectorAll<HTMLElement>(".file-item")];
+  rows.forEach((row) => {
+    const filePath = row.dataset.path;
+    if (!filePath) return;
+    const isStaged = row.dataset.staged === "true";
+    const checkbox = row.querySelector<HTMLInputElement>(".file-checkbox");
 
-    const checkbox = el.querySelector<HTMLInputElement>(".file-checkbox");
-    if (checkbox) {
-      // Parent has draggable="true" — a mousedown on the checkbox would
-      // otherwise bubble up and arm HTML5 drag detection, which on a slight
-      // pointer jitter fires `dragstart` instead of `click`, silently
-      // swallowing the toggle. Stopping mousedown propagation keeps clicks
-      // reliable.
-      checkbox.addEventListener("mousedown", (e) => e.stopPropagation());
-      checkbox.addEventListener("click", (e) => {
-        e.stopPropagation();
-        const cb = e.currentTarget as HTMLInputElement;
-        const shouldStage = cb.checked;
-        // Optimistic local state update so the UI reflects the user's
-        // intent immediately and subsequent re-renders (from unrelated
-        // messages) don't visually bounce the checkbox back.
-        applyOptimisticStage(filePath, shouldStage);
-        renderFileLists();
-        vscode.postMessage({
-          type: shouldStage ? "stage-file" : "unstage-file",
-          path: filePath,
-        });
-      });
-    }
-
-    const revertBtn = el.querySelector<HTMLButtonElement>(".file-revert-btn");
-    if (revertBtn) {
-      revertBtn.addEventListener("mousedown", (e) => e.stopPropagation());
-      revertBtn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        vscode.postMessage({ type: "revert-file", path: filePath });
-      });
-    }
-
-    el.addEventListener("click", (e) => {
-      // Defensive: if the click originated from the checkbox or an action
-      // button, don't open the diff. stopPropagation on those handlers
-      // should already cover this, but belt-and-suspenders.
-      const target = e.target as HTMLElement;
-      if (target.closest(".file-checkbox, .file-revert-btn")) return;
-
-      state.selectedFile = { path: filePath, staged: isStaged };
-      container
-        .querySelectorAll(".file-item.hunk-selected")
-        .forEach((node) => node.classList.remove("hunk-selected"));
-      (el as HTMLElement).classList.add("hunk-selected");
-
-      const file =
-        state.staged.find((f) => f.path === filePath) ||
-        state.unstaged.find((f) => f.path === filePath);
-      const status = file?.status;
-
-      let leftRef = "HEAD";
-      let rightRef: string | undefined;
-      if (status === "untracked" || status === "added") {
-        leftRef = "__empty__";
-      } else if (status === "deleted") {
-        rightRef = "__empty__";
-      }
-
-      vscode.postMessage({
-        type: "open-diff",
-        filePath,
-        leftRef,
-        rightRef,
-        title: `${filePath} (Working Tree)`,
-      });
-    });
-
-    el.addEventListener("contextmenu", (e) => {
-      e.preventDefault();
-      showFileContextMenu(e as MouseEvent, filePath, isStaged);
-    });
-
-    el.addEventListener("dragstart", (e) => {
-      const de = e as DragEvent;
-      const target = de.target as HTMLElement;
-      // Don't start a drag when the pointer is on an interactive control.
-      if (target.closest(".file-checkbox, .file-revert-btn")) {
-        de.preventDefault();
-        return;
-      }
-      de.dataTransfer?.setData("text/plain", filePath);
-      de.dataTransfer?.setData("application/x-staged", String(isStaged));
-      (el as HTMLElement).classList.add("dragging");
-    });
-    el.addEventListener("dragend", () => {
-      (el as HTMLElement).classList.remove("dragging");
-    });
-  });
-
-  // Group header: click toggles collapse (all groups, not just changelists)
-  container.querySelectorAll(".changelist-header[data-group-id]").forEach((header) => {
-    header.addEventListener("click", (e) => {
-      const target = e.target as HTMLElement;
-      // Don't collapse when clicking the checkbox or action buttons
-      if (target.closest(".group-checkbox") || target.closest(".changelist-actions")) return;
-      const groupId = (header as HTMLElement).dataset.groupId!;
-      state.changelistCollapsed[groupId] = !state.changelistCollapsed[groupId];
+    checkbox?.addEventListener("mousedown", (event) => event.stopPropagation());
+    checkbox?.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const shouldStage = (event.currentTarget as HTMLInputElement).checked;
+      markPathsPending([filePath]);
+      applyOptimisticStage(filePath, shouldStage);
+      state.selectedFile = { path: filePath, staged: shouldStage };
+      state.selectedFileKeys = [fileSelectionKey(filePath, shouldStage)];
+      state.selectionAnchorKey = fileSelectionKey(filePath, shouldStage);
+      moveSelectionStage([filePath], shouldStage);
       renderFileLists();
+      updateCommitStatusRow();
+      vscode.postMessage({
+        type: shouldStage ? "stage-file" : "unstage-file",
+        path: filePath,
+      });
     });
-  });
 
-  // Changelist header (changelist-specific) right-click menu
-  container.querySelectorAll(".changelist-header[data-changelist-id]").forEach((header) => {
+    const revertButton = row.querySelector<HTMLButtonElement>(".file-revert-btn");
+    revertButton?.addEventListener("mousedown", (event) => event.stopPropagation());
+    revertButton?.addEventListener("click", (event) => {
+      event.stopPropagation();
+      vscode.postMessage({ type: "revert-file", path: filePath });
+    });
 
-    header.addEventListener("contextmenu", (e) => {
-      e.preventDefault();
-      const clId = (header as HTMLElement).dataset.changelistId!;
-      const isDefault = (header as HTMLElement).dataset.isDefault === "true";
-      const cl = state.changelists.find((c) => c.id === clId);
-      if (!cl) return;
-
-      const items: MenuItem[] = [
-        {
-          label: "New Changelist...",
-          icon: "+",
-          action: () => vscode.postMessage({ type: "new-changelist-dialog" }),
-        },
-        {
-          label: "Rename...",
-          icon: "✎",
-          action: () =>
-            vscode.postMessage({ type: "edit-changelist-dialog", id: clId }),
-        },
-      ];
-      if (!isDefault) {
-        items.push(
-          {
-            label: "Set as Default",
-            action: () => vscode.postMessage({ type: "set-default-changelist", id: clId }),
-          },
-          { kind: "separator" },
-          {
-            label: "Remove",
-            icon: "✕",
-            danger: true,
-            action: () =>
-              vscode.postMessage({ type: "delete-changelist-dialog", id: clId }),
-          },
+    row.addEventListener("click", (event) => {
+      const target = event.target as HTMLElement;
+      if (target.closest(".file-checkbox, .file-revert-btn")) return;
+      selectFileRow(container, row, filePath, isStaged, true, {
+        additive: event.ctrlKey || event.metaKey,
+        range: event.shiftKey,
+      });
+    });
+    row.addEventListener("dblclick", (event) => {
+      const target = event.target as HTMLElement;
+      if (target.closest(".file-checkbox, .file-revert-btn")) return;
+      event.preventDefault();
+      selectFileRow(container, row, filePath, isStaged);
+      openSelectedFileDiff();
+    });
+    row.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        if (!state.selectedFileKeys.includes(fileSelectionKey(filePath, isStaged))) {
+          selectFileRow(container, row, filePath, isStaged, false);
+        }
+        openSelectedFileDiff();
+      } else if (event.key === " ") {
+        event.preventDefault();
+        if (event.ctrlKey || event.metaKey) {
+          selectFileRow(container, row, filePath, isStaged, true, {
+            additive: true,
+          });
+        } else {
+          checkbox?.click();
+        }
+      } else if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+        event.preventDefault();
+        const currentIndex = rows.indexOf(row);
+        const direction = event.key === "ArrowUp" ? -1 : 1;
+        const nextRow = rows[currentIndex + direction];
+        if (!nextRow) return;
+        const nextPath = nextRow.dataset.path;
+        if (!nextPath) return;
+        selectFileRow(
+          container,
+          nextRow,
+          nextPath,
+          nextRow.dataset.staged === "true",
+          true,
+          { range: event.shiftKey },
         );
-      }
-      showContextMenu(
-        (e as MouseEvent).clientX,
-        (e as MouseEvent).clientY,
-        items,
-        { caption: "Changelist", branch: cl.name },
-      );
-    });
-
-    // Drag-over / drop onto changelist header → move file to this changelist
-    header.addEventListener("dragover", (e) => {
-      e.preventDefault();
-      (header as HTMLElement).classList.add("changelist-drag-over");
-    });
-    header.addEventListener("dragleave", () => {
-      (header as HTMLElement).classList.remove("changelist-drag-over");
-    });
-    header.addEventListener("drop", (e) => {
-      e.preventDefault();
-      (header as HTMLElement).classList.remove("changelist-drag-over");
-      const de = e as DragEvent;
-      const filePath = de.dataTransfer?.getData("text/plain");
-      const clId = (header as HTMLElement).dataset.changelistId!;
-      if (filePath && clId) {
-        vscode.postMessage({ type: "move-to-changelist", filePath, changelistId: clId });
-      }
-    });
-  });
-
-  // Drag-over / drop onto changelist file lists
-  container.querySelectorAll(".changelist-file-list[data-cl-files]").forEach((fileList) => {
-    fileList.addEventListener("dragover", (e) => {
-      e.preventDefault();
-      (fileList as HTMLElement).classList.add("changelist-drag-over");
-    });
-    fileList.addEventListener("dragleave", () => {
-      (fileList as HTMLElement).classList.remove("changelist-drag-over");
-    });
-    fileList.addEventListener("drop", (e) => {
-      e.preventDefault();
-      (fileList as HTMLElement).classList.remove("changelist-drag-over");
-      const de = e as DragEvent;
-      const filePath = de.dataTransfer?.getData("text/plain");
-      const clId = (fileList as HTMLElement).dataset.clFiles;
-      if (filePath && clId) {
-        vscode.postMessage({ type: "move-to-changelist", filePath, changelistId: clId });
-      }
-    });
-  });
-
-  // Changelist stage-all buttons
-  container.querySelectorAll(".btn-stage-changelist").forEach((btn) => {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const clId = (btn as HTMLElement).dataset.changelistId;
-      const cl = state.changelists.find((c) => c.id === clId);
-      if (cl) {
-        // Stage files that are currently unstaged
-        const toStage = cl.files.filter((fp) => state.unstaged.some((f) => f.path === fp));
-        for (const fp of toStage) {
-          vscode.postMessage({ type: "stage-file", path: fp });
+      } else if (event.key === "Home" || event.key === "End") {
+        event.preventDefault();
+        const targetRow = event.key === "Home" ? rows[0] : rows[rows.length - 1];
+        const targetPath = targetRow?.dataset.path;
+        if (targetRow && targetPath) {
+          selectFileRow(
+            container,
+            targetRow,
+            targetPath,
+            targetRow.dataset.staged === "true",
+          );
         }
       }
     });
+    row.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      if (!state.selectedFileKeys.includes(fileSelectionKey(filePath, isStaged))) {
+        selectFileRow(container, row, filePath, isStaged, false);
+      } else {
+        state.selectedFile = { path: filePath, staged: isStaged };
+      }
+      row.focus({ preventScroll: true });
+      showFileContextMenu(event as MouseEvent, filePath, isStaged);
+    });
+    row.addEventListener("dragstart", (event) => {
+      const dragEvent = event as DragEvent;
+      const target = dragEvent.target as HTMLElement;
+      if (target.closest(".file-checkbox, .file-revert-btn")) {
+        dragEvent.preventDefault();
+        return;
+      }
+      if (!state.selectedFileKeys.includes(fileSelectionKey(filePath, isStaged))) {
+        selectFileRow(container, row, filePath, isStaged, false);
+      }
+      const dragged = state.selectedFileKeys
+        .map(parseFileSelectionKey)
+        .filter((entry): entry is { path: string; staged: boolean } => !!entry);
+      dragEvent.dataTransfer?.setData("text/plain", filePath);
+      dragEvent.dataTransfer?.setData(
+        "application/x-intellij-git-files",
+        JSON.stringify(dragged),
+      );
+      dragEvent.dataTransfer?.setData("application/x-staged", String(isStaged));
+      if (dragEvent.dataTransfer) dragEvent.dataTransfer.effectAllowed = "move";
+      row.classList.add("dragging");
+    });
+    row.addEventListener("dragend", () => row.classList.remove("dragging"));
+  });
+
+  container.querySelectorAll<HTMLElement>(".stage-root-header[data-group-id]").forEach((header) => {
+    const toggle = () => {
+      const groupId = header.dataset.groupId;
+      if (!groupId) return;
+      state.changelistCollapsed[groupId] = !state.changelistCollapsed[groupId];
+      saveState();
+      renderFileLists();
+    };
+    header.addEventListener("click", (event) => {
+      if ((event.target as HTMLElement).closest(".group-checkbox, .stage-root-link")) return;
+      toggle();
+    });
+    header.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        toggle();
+      } else if (event.key === "ArrowRight" && header.getAttribute("aria-expanded") === "false") {
+        event.preventDefault();
+        toggle();
+      } else if (event.key === "ArrowLeft" && header.getAttribute("aria-expanded") === "true") {
+        event.preventDefault();
+        toggle();
+      }
+    });
+  });
+
+  container.querySelectorAll<HTMLElement>(".dir-group-header[data-directory-key]").forEach((header) => {
+    const toggle = () => {
+      const key = header.dataset.directoryKey;
+      if (!key) return;
+      state.directoryCollapsed[key] = !state.directoryCollapsed[key];
+      saveState();
+      renderFileLists();
+    };
+    header.addEventListener("click", toggle);
+    header.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        toggle();
+      }
+    });
+  });
+
+  container.querySelectorAll<HTMLElement>(".stage-root-group[data-stage-target]").forEach((group) => {
+    group.addEventListener("dragover", (event) => {
+      const payload = (event as DragEvent).dataTransfer?.types;
+      if (!payload?.includes("application/x-intellij-git-files")) return;
+      event.preventDefault();
+      group.classList.add("stage-drop-active");
+    });
+    group.addEventListener("dragleave", (event) => {
+      if (!group.contains((event as DragEvent).relatedTarget as Node | null)) {
+        group.classList.remove("stage-drop-active");
+      }
+    });
+    group.addEventListener("drop", (event) => {
+      event.preventDefault();
+      group.classList.remove("stage-drop-active");
+      const raw = (event as DragEvent).dataTransfer?.getData(
+        "application/x-intellij-git-files",
+      );
+      if (!raw) return;
+      let dragged: Array<{ path: string; staged: boolean }> = [];
+      try {
+        dragged = JSON.parse(raw);
+      } catch {
+        return;
+      }
+      const shouldStage = group.dataset.stageTarget === "stage";
+      const paths = Array.from(
+        new Set(
+          dragged
+            .filter((entry) => entry.staged !== shouldStage)
+            .map((entry) => entry.path),
+        ),
+      );
+      if (paths.length === 0) return;
+      markPathsPending(paths);
+      paths.forEach((path) => applyOptimisticStage(path, shouldStage));
+      moveSelectionStage(paths, shouldStage);
+      renderFileLists();
+      updateCommitStatusRow();
+      vscode.postMessage({
+        type: shouldStage ? "stage-files" : "unstage-files",
+        paths,
+      });
+    });
+  });
+
+  container.querySelectorAll<HTMLElement>(".ignored-file-item").forEach((row) => {
+    row.tabIndex = 0;
+    const openExclude = () => vscode.postMessage({ type: "open-exclude-file" });
+    row.addEventListener("dblclick", openExclude);
+    row.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") openExclude();
+    });
+    row.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      row.focus({ preventScroll: true });
+      showContextMenu(event.clientX, event.clientY, [
+        {
+          label: "Edit Ignored Files…",
+          icon: "✎",
+          action: openExclude,
+        },
+      ], { caption: "Ignored", branch: row.dataset.path });
+    });
+  });
+
+  updateChangesToolbarState();
+}
+
+function renderIgnoredFileItem(filePath: string): string {
+  const fileName = filePath.split("/").pop() || filePath;
+  const parentPath = filePath.slice(0, filePath.length - fileName.length).replace(/\/$/, "");
+  return `
+    <div class="ignored-file-item" data-path="${escapeHtml(filePath)}">
+      <span class="tree-indent-spacer"></span>
+      <span class="tree-checkbox-spacer"></span>
+      <span class="file-type-icon">${getCommitFileIcon(fileName)}</span>
+      <span class="file-path" title="${escapeHtml(filePath)}">
+        <span class="file-basename">${escapeHtml(fileName)}</span>
+        ${parentPath ? `<span class="file-dir">${escapeHtml(parentPath)}</span>` : ""}
+      </span>
+    </div>
+  `;
+}
+
+function selectFileRow(
+  container: HTMLElement,
+  row: HTMLElement,
+  filePath: string,
+  isStaged: boolean,
+  focus = true,
+  modifiers: { additive?: boolean; range?: boolean } = {},
+): void {
+  const key = fileSelectionKey(filePath, isStaged);
+  const rows = [...container.querySelectorAll<HTMLElement>(".file-item")];
+
+  if (modifiers.range && state.selectionAnchorKey) {
+    const anchorIndex = rows.findIndex(
+      (candidate) =>
+        fileSelectionKey(
+          candidate.dataset.path || "",
+          candidate.dataset.staged === "true",
+        ) === state.selectionAnchorKey,
+    );
+    const currentIndex = rows.indexOf(row);
+    if (anchorIndex >= 0 && currentIndex >= 0) {
+      const [start, end] =
+        anchorIndex < currentIndex
+          ? [anchorIndex, currentIndex]
+          : [currentIndex, anchorIndex];
+      const rangeKeys = rows.slice(start, end + 1).map((candidate) =>
+        fileSelectionKey(
+          candidate.dataset.path || "",
+          candidate.dataset.staged === "true",
+        ),
+      );
+      state.selectedFileKeys = modifiers.additive
+        ? Array.from(new Set([...state.selectedFileKeys, ...rangeKeys]))
+        : rangeKeys;
+    }
+  } else if (modifiers.additive) {
+    if (state.selectedFileKeys.includes(key)) {
+      state.selectedFileKeys = state.selectedFileKeys.filter(
+        (selectedKey) => selectedKey !== key,
+      );
+    } else {
+      state.selectedFileKeys = [...state.selectedFileKeys, key];
+    }
+    state.selectionAnchorKey = key;
+  } else {
+    state.selectedFileKeys = [key];
+    state.selectionAnchorKey = key;
+  }
+
+  if (state.selectedFileKeys.includes(key)) {
+    state.selectedFile = { path: filePath, staged: isStaged };
+  } else {
+    state.selectedFile = state.selectedFileKeys.length
+      ? parseFileSelectionKey(
+          state.selectedFileKeys[state.selectedFileKeys.length - 1],
+        )
+      : null;
+  }
+
+  const primaryKey = state.selectedFile
+    ? fileSelectionKey(state.selectedFile.path, state.selectedFile.staged)
+    : null;
+  rows.forEach((candidate) => {
+    const candidateKey = fileSelectionKey(
+      candidate.dataset.path || "",
+      candidate.dataset.staged === "true",
+    );
+    const selected = state.selectedFileKeys.includes(candidateKey);
+    candidate.classList.toggle("selected", selected);
+    candidate.setAttribute("aria-selected", String(selected));
+    candidate.tabIndex = candidateKey === primaryKey ? 0 : -1;
+  });
+  if (focus) row.focus({ preventScroll: true });
+  saveState();
+  updateChangesToolbarState();
+}
+
+function openSelectedFileDiff(): void {
+  const selected = state.selectedFile;
+  if (!selected) return;
+  vscode.postMessage(
+    buildCommitPanelDiffMessage(selected.path, selected.staged),
+  );
+}
+
+function openPartialStagingView(filePath: string, isStaged: boolean): void {
+  state.selectedFile = { path: filePath, staged: isStaged };
+  state.hunkFile = filePath;
+  state.hunkStaged = isStaged;
+  state.requestedHunkDiff = { path: filePath, staged: isStaged };
+  state.hunkLoading = true;
+  state.hunkDiff = null;
+  state.hunkVisibleLines = {};
+  renderHunkDiffPanel();
+  vscode.postMessage({
+    type: "get-file-diff",
+    path: filePath,
+    staged: isStaged,
   });
 }
 
+function scheduleHunkRecovery(filePath: string, staged: boolean): void {
+  window.setTimeout(() => {
+    if (
+      !state.hunkLoading ||
+      state.hunkFile !== filePath ||
+      state.hunkStaged !== staged
+    ) {
+      return;
+    }
+    state.requestedHunkDiff = { path: filePath, staged };
+    vscode.postMessage({ type: "get-file-diff", path: filePath, staged });
+  }, 8_000);
+}
+
+function updateChangesToolbarState(): void {
+  const hasSelection = !!state.selectedFile;
+  const diffButton = document.getElementById(
+    "btn-toolbar-diff",
+  ) as HTMLButtonElement | null;
+  const locateButton = document.getElementById(
+    "btn-toolbar-locate",
+  ) as HTMLButtonElement | null;
+  const stageAllButton = document.getElementById(
+    "btn-toolbar-stage-all",
+  ) as HTMLButtonElement | null;
+  const unstageAllButton = document.getElementById(
+    "btn-toolbar-unstage-all",
+  ) as HTMLButtonElement | null;
+  if (diffButton) diffButton.disabled = !hasSelection;
+  if (locateButton) locateButton.disabled = !hasSelection;
+  if (stageAllButton) {
+    stageAllButton.disabled =
+      state.statusLoading ||
+      state.pendingPaths.length > 0 ||
+      !state.unstaged.some((file) => file.status !== "conflicted");
+  }
+  if (unstageAllButton) {
+    unstageAllButton.disabled =
+      state.statusLoading ||
+      state.pendingPaths.length > 0 ||
+      state.staged.length === 0;
+  }
+  const refreshIcon = document.querySelector<HTMLElement>(
+    "#btn-toolbar-refresh .codicon",
+  );
+  refreshIcon?.classList.toggle("codicon-modifier-spin", state.statusLoading);
+}
 // ── Hunk Diff Parser ──
 
 function parseHunks(
@@ -792,11 +1150,7 @@ function parseHunks(
         break;
       }
       // Stop at next file diff header
-      if (
-        line.startsWith("diff --git") ||
-        line.startsWith("--- ") ||
-        line.startsWith("+++ ")
-      ) {
+      if (line.startsWith("diff --git")) {
         break;
       }
       rawLines.push(line);
@@ -858,9 +1212,23 @@ function renderHunkDiffPanel(): void {
   } else if (!state.hunkDiff || state.hunkDiff.length === 0) {
     body = '<div class="hunk-diff-loading">No diff available</div>';
   } else {
+    let remainingInitialLineBudget = 400;
     body = state.hunkDiff
       .map((hunk, hunkIdx) => {
+        const configuredLineCount = state.hunkVisibleLines[String(hunkIdx)];
+        const visibleLineCount =
+          configuredLineCount === undefined
+            ? Math.min(hunk.lines.length, remainingInitialLineBudget)
+            : Math.min(hunk.lines.length, configuredLineCount);
+        if (configuredLineCount === undefined) {
+          remainingInitialLineBudget = Math.max(
+            0,
+            remainingInitialLineBudget - visibleLineCount,
+          );
+        }
+        const remainingLineCount = hunk.lines.length - visibleLineCount;
         const linesHtml = hunk.lines
+          .slice(0, visibleLineCount)
           .map((ln, lineIdx) => {
             const cls =
               ln.type === "add"
@@ -879,7 +1247,7 @@ function renderHunkDiffPanel(): void {
                 : `${hunkIdx}:del:${ln.oldNum ?? lineIdx}`;
             const checked = state.selectedLines.has(lineKey);
             const checkbox = isChangeLine
-              ? `<input type="checkbox" class="line-checkbox" data-hunk="${hunkIdx}" data-line-key="${lineKey}" ${checked ? "checked" : ""}>`
+              ? `<input type="checkbox" class="line-checkbox" data-hunk="${hunkIdx}" data-line-key="${lineKey}" aria-label="Select ${ln.type === "add" ? "added" : "deleted"} line ${lineNum || lineIdx + 1}" ${checked ? "checked" : ""}>`
               : '<span class="line-checkbox-spacer"></span>';
             return `<div class="diff-line ${cls}">
               ${checkbox}
@@ -898,13 +1266,14 @@ function renderHunkDiffPanel(): void {
               </div>
             </div>
             <div class="diff-hunk-lines">${linesHtml}</div>
+            ${remainingLineCount > 0 ? `<button class="hunk-load-more" type="button" data-hunk-idx="${hunkIdx}" data-visible-lines="${visibleLineCount}">Show ${Math.min(300, remainingLineCount)} more lines <span>(${remainingLineCount} remaining)</span></button>` : ""}
           </div>`;
       })
       .join("");
   }
 
   container.innerHTML = `
-    <div class="hunk-resize-handle" id="hunk-resize-handle"></div>
+    <div class="hunk-resize-handle" id="hunk-resize-handle" role="separator" aria-orientation="horizontal" aria-label="Resize partial staging preview" aria-valuemin="120" aria-valuemax="520" aria-valuenow="${Math.round(state.hunkPanelHeight)}" tabindex="0"></div>
     <div class="hunk-diff-panel">
       <div class="hunk-diff-header">
         <span class="hunk-diff-filename">${escapeHtml(state.hunkFile)}</span>
@@ -920,12 +1289,17 @@ function renderHunkDiffPanel(): void {
       <div class="hunk-diff-body">${body}</div>
     </div>
   `;
+  const panel = container.querySelector<HTMLElement>(".hunk-diff-panel");
+  if (panel) {
+    panel.style.height = `${Math.max(120, Math.min(520, state.hunkPanelHeight))}px`;
+  }
 
   // Close button
   document.getElementById("btn-hunk-close")?.addEventListener("click", () => {
     state.hunkFile = null;
     state.hunkDiff = null;
     state.hunkLoading = false;
+    state.hunkVisibleLines = {};
     const fileListsEl = document.getElementById("file-lists");
     fileListsEl
       ?.querySelectorAll(".file-item.hunk-selected")
@@ -940,11 +1314,29 @@ function renderHunkDiffPanel(): void {
       const idx = parseInt((btn as HTMLElement).dataset.hunkIdx!, 10);
       const hunk = state.hunkDiff?.[idx];
       if (!hunk || !state.hunkFile) return;
+      state.hunkLoading = true;
+      renderHunkDiffPanel();
       vscode.postMessage({
         type: isStaged ? "unstage-hunk" : "stage-hunk",
         path: state.hunkFile,
         patch: hunk.patch,
       });
+      scheduleHunkRecovery(state.hunkFile, isStaged);
+    });
+  });
+
+  container.querySelectorAll<HTMLElement>(".hunk-load-more").forEach((button) => {
+    button.addEventListener("click", () => {
+      const hunkIndex = Number(button.dataset.hunkIdx);
+      const visibleLines = Number(button.dataset.visibleLines);
+      if (!Number.isFinite(hunkIndex) || !Number.isFinite(visibleLines)) return;
+      state.hunkVisibleLines[String(hunkIndex)] = visibleLines + 300;
+      renderHunkDiffPanel();
+      container
+        .querySelector<HTMLElement>(
+          `.hunk-load-more[data-hunk-idx="${hunkIndex}"]`,
+        )
+        ?.focus();
     });
   });
 
@@ -971,12 +1363,17 @@ function renderHunkDiffPanel(): void {
   document.getElementById("btn-stage-lines")?.addEventListener("click", () => {
     if (!state.hunkFile || state.selectedLines.size === 0) return;
     const lineRefs = Array.from(state.selectedLines);
+    const filePath = state.hunkFile;
     vscode.postMessage({
       type: isStaged ? "unstage-lines" : "stage-lines",
-      filePath: state.hunkFile,
+      filePath,
       lineRefs,
     });
     state.selectedLines = new Set<string>();
+    state.hunkVisibleLines = {};
+    state.hunkLoading = true;
+    renderHunkDiffPanel();
+    scheduleHunkRecovery(filePath, isStaged);
   });
 
   // Vertical resize for hunk panel
@@ -998,38 +1395,83 @@ function setupHunkResize(): void {
     startHeight = panel.offsetHeight;
     const onMove = (ev: MouseEvent) => {
       const delta = startY - ev.clientY;
-      const newH = Math.max(80, Math.min(500, startHeight + delta));
-      panel.style.maxHeight = `${newH}px`;
-      panel.style.minHeight = `${newH}px`;
+      const newH = Math.max(120, Math.min(520, startHeight + delta));
+      state.hunkPanelHeight = newH;
+      panel.style.height = `${newH}px`;
+      handle.setAttribute("aria-valuenow", String(Math.round(newH)));
     };
     const onUp = () => {
       document.removeEventListener("mousemove", onMove);
       document.removeEventListener("mouseup", onUp);
+      saveState();
     };
     document.addEventListener("mousemove", onMove);
     document.addEventListener("mouseup", onUp);
+  });
+  handle.addEventListener("dblclick", () => {
+    state.hunkPanelHeight = 240;
+    panel.style.height = "240px";
+    handle.setAttribute("aria-valuenow", "240");
+    saveState();
+  });
+  handle.addEventListener("keydown", (event) => {
+    const step = event.shiftKey ? 60 : 20;
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      state.hunkPanelHeight = Math.min(520, state.hunkPanelHeight + step);
+    } else if (event.key === "ArrowDown") {
+      event.preventDefault();
+      state.hunkPanelHeight = Math.max(120, state.hunkPanelHeight - step);
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      state.hunkPanelHeight = 120;
+    } else if (event.key === "End") {
+      event.preventDefault();
+      state.hunkPanelHeight = 520;
+    } else {
+      return;
+    }
+    panel.style.height = `${state.hunkPanelHeight}px`;
+    handle.setAttribute("aria-valuenow", String(state.hunkPanelHeight));
+    saveState();
   });
 }
 
 // ── File Lists ──
 
-function renderFileItem(file: FileChange, isStaged: boolean): string {
-  const statusChar = getStatusChar(file.status);
+function renderFileItem(
+  file: FileChange,
+  isStaged: boolean,
+  options: { partial?: boolean; stageable?: boolean } = {},
+): string {
   const statusClass = `status-${file.status}`;
   const fileName = file.path.split("/").pop() || file.path;
-  const dirPath = file.path.substring(0, file.path.length - fileName.length);
+  const parentPath = file.path
+    .substring(0, file.path.length - fileName.length)
+    .replace(/\/$/, "");
+  const selectionKey = fileSelectionKey(file.path, isStaged);
+  const selected = state.selectedFileKeys.includes(selectionKey);
+  const primary =
+    state.selectedFile?.path === file.path &&
+    state.selectedFile.staged === isStaged;
+  const pending = state.pendingPaths.includes(file.path);
+  const stageable = options.stageable !== false;
+  const statusLabel = getStatusLabel(file.status);
+  const oldPathText = file.oldPath ? `, renamed from ${file.oldPath}` : "";
 
   return `
-    <div class="file-item ${statusClass}${isStaged ? " staged" : ""}" data-path="${escapeHtml(file.path)}" data-staged="${isStaged}" draggable="true">
-      <input type="checkbox" class="file-checkbox" ${isStaged ? "checked" : ""}>
-      <span class="file-status-icon">${statusChar}</span>
+    <div class="file-item ${statusClass}${isStaged ? " staged" : ""}${options.partial ? " partially-staged" : ""}${selected ? " selected" : ""}${pending ? " pending" : ""}" data-path="${escapeHtml(file.path)}" data-staged="${isStaged}" draggable="${stageable}" tabindex="${primary ? "0" : "-1"}" role="treeitem" aria-selected="${selected}" aria-label="${escapeHtml(`${file.path}, ${statusLabel}${options.partial ? ", partially staged" : ""}${oldPathText}`)}">
+      <span class="tree-indent-spacer"></span>
+      ${stageable ? `<input type="checkbox" class="file-checkbox" aria-label="${isStaged ? "Unstage" : "Stage"} ${escapeHtml(file.path)}" ${isStaged ? "checked" : ""} ${pending ? "disabled" : ""}>` : '<span class="tree-checkbox-spacer"></span>'}
       <span class="file-type-icon">${getCommitFileIcon(fileName)}</span>
       <span class="file-path" title="${escapeHtml(file.path)}">
-        ${dirPath ? `<span class="file-dir">${escapeHtml(dirPath)}</span>` : ""}
         <span class="file-basename">${escapeHtml(fileName)}</span>
+        ${parentPath ? `<span class="file-dir">${escapeHtml(parentPath)}</span>` : ""}
+        ${options.partial ? '<span class="partial-badge" title="Partially staged">partial</span>' : ""}
+        ${file.oldPath ? `<span class="rename-origin" title="Renamed from ${escapeHtml(file.oldPath)}">← ${escapeHtml(file.oldPath)}</span>` : ""}
       </span>
       <div class="file-actions">
-        ${!isStaged ? `<button class="file-revert-btn" title="Revert"><span class="codicon codicon-discard"></span></button>` : ""}
+        ${pending ? '<span class="codicon codicon-loading codicon-modifier-spin file-pending-icon" title="Updating index"></span>' : !isStaged && file.status !== "conflicted" ? `<button class="file-revert-btn" title="Rollback…"><span class="codicon codicon-discard"></span></button>` : ""}
       </div>
     </div>
   `;
@@ -1038,210 +1480,358 @@ function renderFileItem(file: FileChange, isStaged: boolean): string {
 function setupEventHandlers(): void {
   const textarea = document.getElementById(
     "commit-message",
-  ) as HTMLTextAreaElement;
-  const messageInfo = document.getElementById("message-info")!;
+  ) as HTMLTextAreaElement | null;
 
   if (textarea) {
     textarea.addEventListener("input", () => {
       state.commitMessage = textarea.value;
-      updateMessageInfo(textarea.value, messageInfo);
+      state.statusError = null;
       saveState();
+      updateCommitStatusRow();
     });
 
-    textarea.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-        e.preventDefault();
+    textarea.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+        event.preventDefault();
         doCommit();
+        return;
       }
-      // History navigation with Alt+Up/Down
-      if (e.altKey && e.key === "ArrowUp" && state.messageHistory.length > 0) {
-        e.preventDefault();
+
+      if (
+        event.altKey &&
+        event.key === "ArrowUp" &&
+        state.messageHistory.length > 0
+      ) {
+        event.preventDefault();
         state.historyIndex = Math.min(
           state.historyIndex + 1,
           state.messageHistory.length - 1,
         );
         textarea.value = state.messageHistory[state.historyIndex];
         state.commitMessage = textarea.value;
-      }
-      if (e.altKey && e.key === "ArrowDown" && state.historyIndex >= 0) {
-        e.preventDefault();
+        saveState();
+        updateCommitStatusRow();
+      } else if (
+        event.altKey &&
+        event.key === "ArrowDown" &&
+        state.historyIndex >= 0
+      ) {
+        event.preventDefault();
         state.historyIndex--;
         textarea.value =
           state.historyIndex >= 0
             ? state.messageHistory[state.historyIndex]
             : "";
         state.commitMessage = textarea.value;
+        saveState();
+        updateCommitStatusRow();
       }
     });
-
-    updateMessageInfo(textarea.value, messageInfo);
   }
-
-  document.getElementById("amend-checkbox")?.addEventListener("change", (e) => {
-    state.amend = (e.target as HTMLInputElement).checked;
-    saveState();
-    if (state.amend) {
-      state.amendTargetHash = "HEAD";
-      vscode.postMessage({ type: "fetch-recent-commits" });
-    } else {
-      state.amendTargetHash = "HEAD";
-      state.recentCommits = [];
-    }
-    render();
-  });
-
-  document.getElementById("no-verify")?.addEventListener("change", (e) => {
-    state.noVerify = (e.target as HTMLInputElement).checked;
-    saveState();
-  });
-
-  document.getElementById("sign-commit")?.addEventListener("change", (e) => {
-    state.signCommit = (e.target as HTMLInputElement).checked;
-    saveState();
-  });
-
-  document.getElementById("root")?.addEventListener("change", (e) => {
-    const target = e.target as HTMLElement;
-    if (target.id === "amend-target-select") {
-      state.amendTargetHash = (target as HTMLSelectElement).value;
-    }
-  });
 
   document.getElementById("btn-commit")?.addEventListener("click", doCommit);
   document
-    .getElementById("btn-commit-push")
-    ?.addEventListener("click", doCommitAndPush);
+    .getElementById("btn-commit-more")
+    ?.addEventListener("click", (event) =>
+      showCommitExecutorsPopup(event as MouseEvent),
+    );
+  document
+    .getElementById("btn-commit-options")
+    ?.addEventListener("click", (event) =>
+      showCommitOptionsPopup(event as MouseEvent),
+    );
+  document
+    .getElementById("btn-message-history")
+    ?.addEventListener("click", (event) =>
+      showMessageHistoryPopup(event as MouseEvent),
+    );
 
   setupChangesToolbarHandlers();
+  setupCommitSplitter();
 }
-
 function setupChangesToolbarHandlers(): void {
-  document.getElementById("btn-toolbar-refresh")?.addEventListener("click", () => {
-    vscode.postMessage({ type: "refresh" });
-    if (state.showIgnored) {
-      vscode.postMessage({ type: "fetch-ignored-files" });
-    }
+  document
+    .getElementById("btn-toolbar-refresh")
+    ?.addEventListener("click", () => {
+      state.statusLoading = true;
+      updateChangesToolbarState();
+      vscode.postMessage({ type: "refresh" });
+      if (state.showIgnored) {
+        vscode.postMessage({ type: "fetch-ignored-files" });
+      }
+    });
+
+  document
+    .getElementById("btn-toolbar-diff")
+    ?.addEventListener("click", openSelectedFileDiff);
+
+  document
+    .getElementById("btn-toolbar-stage-all")
+    ?.addEventListener("click", () => {
+      const paths = state.unstaged
+        .filter((file) => file.status !== "conflicted")
+        .map((file) => file.path);
+      if (paths.length === 0) return;
+      markPathsPending(paths);
+      for (const path of paths) applyOptimisticStage(path, true);
+      moveSelectionStage(paths, true);
+      renderFileLists();
+      updateCommitStatusRow();
+      vscode.postMessage({ type: "stage-files", paths });
+    });
+
+  document
+    .getElementById("btn-toolbar-unstage-all")
+    ?.addEventListener("click", () => {
+      const paths = state.staged
+        .filter((file) => file.status !== "conflicted")
+        .map((file) => file.path);
+      if (paths.length === 0) return;
+      markPathsPending(paths);
+      for (const path of paths) applyOptimisticStage(path, false);
+      moveSelectionStage(paths, false);
+      renderFileLists();
+      updateCommitStatusRow();
+      vscode.postMessage({ type: "unstage-files", paths });
+    });
+
+  document.getElementById("btn-toolbar-stash")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "stash-all-dialog" });
   });
 
-  document.getElementById("btn-toolbar-commit")?.addEventListener("click", doCommit);
+  document
+    .getElementById("btn-toolbar-view-options")
+    ?.addEventListener("click", (event) => {
+      showViewOptionsPopup(event as MouseEvent);
+    });
 
-  document.getElementById("btn-toolbar-rollback")?.addEventListener("click", () => {
-    vscode.postMessage({ type: "rollback-changes-dialog" });
-  });
+  document
+    .getElementById("btn-toolbar-more")
+    ?.addEventListener("click", (event) => {
+      showChangesActionsPopup(event as MouseEvent);
+    });
 
-  document.getElementById("btn-toolbar-diff")?.addEventListener("click", () => {
-    const target = state.selectedFile;
-    if (!target) return;
-    state.hunkFile = target.path;
-    state.hunkStaged = target.staged;
-    state.requestedHunkDiff = { path: target.path, staged: target.staged };
-    state.hunkLoading = true;
-    state.hunkDiff = null;
-    renderHunkDiffPanel();
+  document.getElementById("btn-toolbar-locate")?.addEventListener("click", () => {
+    if (!state.selectedFile) return;
     vscode.postMessage({
-      type: "get-file-diff",
-      path: target.path,
-      staged: target.staged,
+      type: "reveal-file",
+      path: state.selectedFile.path,
     });
   });
 
-  document.getElementById("btn-toolbar-changelists")?.addEventListener("click", (e) => {
-    showChangelistsPopup(e as MouseEvent);
-  });
+  document
+    .getElementById("btn-toolbar-expand-all")
+    ?.addEventListener("click", () => {
+      state.changelistCollapsed = {};
+      state.directoryCollapsed = {};
+      saveState();
+      renderFileLists();
+    });
 
-  document.getElementById("btn-toolbar-shelve")?.addEventListener("click", () => {
-    const paths = [...state.staged, ...state.unstaged].map((f) => f.path);
-    if (paths.length === 0) return;
-    vscode.postMessage({ type: "shelve-file-dialog", filePaths: paths });
-  });
+  document
+    .getElementById("btn-toolbar-collapse-all")
+    ?.addEventListener("click", () => {
+      for (const id of [
+        "__conflicted__",
+        "__staged__",
+        "__unstaged__",
+        "__untracked__",
+        "__ignored__",
+      ]) {
+        state.changelistCollapsed[id] = true;
+      }
+      document
+        .querySelectorAll<HTMLElement>("[data-directory-key]")
+        .forEach((header) => {
+          const key = header.dataset.directoryKey;
+          if (key) state.directoryCollapsed[key] = true;
+        });
+      saveState();
+      renderFileLists();
+    });
 
-  document.getElementById("btn-toolbar-view-options")?.addEventListener("click", (e) => {
-    showViewOptionsPopup(e as MouseEvent);
-  });
-
-  document.getElementById("btn-toolbar-locate")?.addEventListener("click", () => {
-    if (state.hunkFile) {
-      vscode.postMessage({ type: "reveal-file", path: state.hunkFile });
-    }
-  });
-
-  document.getElementById("btn-toolbar-expand-all")?.addEventListener("click", () => {
-    state.changelistCollapsed = {};
-    renderFileLists();
-  });
-
-  document.getElementById("btn-toolbar-collapse-all")?.addEventListener("click", () => {
-    for (const cl of state.changelists) {
-      state.changelistCollapsed[`cl_${cl.id}`] = true;
-    }
-    state.changelistCollapsed["__changes__"] = true;
-    state.changelistCollapsed["__untracked__"] = true;
-    state.changelistCollapsed["__ignored__"] = true;
-    state.changelistCollapsed["__unassigned__"] = true;
-    renderFileLists();
-  });
+  updateChangesToolbarState();
 }
-
-function showChangelistsPopup(e: MouseEvent): void {
-  // Remove any existing popup
-  document.querySelectorAll(".commit-popup-menu").forEach((el) => el.remove());
-
+function showChangelistsPopup(source: MouseEvent | HTMLElement): void {
+  const selectedPath = state.selectedFile?.path;
+  const current =
+    state.changelists.find((changelist) =>
+      selectedPath ? changelist.files.includes(selectedPath) : false,
+    ) ||
+    state.changelists.find((changelist) => changelist.isDefault) ||
+    state.changelists[0];
   const menu = document.createElement("div");
   menu.className = "commit-popup-menu";
+  menu.setAttribute("role", "menu");
   menu.innerHTML = `
-    <div class="commit-popup-item" data-action="new">New Changelist…</div>
-    <div class="commit-popup-item" data-action="rename">Rename Active Changelist…</div>
-    <div class="commit-popup-item" data-action="remove">Remove Active Changelist</div>
-    <div class="commit-popup-item" data-action="set-default">Set Active as Default</div>
+    <div class="commit-popup-section-title">Changelists</div>
+    ${state.changelists
+      .map(
+        (changelist) => `
+          <button class="commit-popup-action changelist-popup-row" type="button" data-set-default="${escapeHtml(changelist.id)}" ${changelist.isDefault ? "disabled" : ""}>
+            <span class="codicon ${changelist.isDefault ? "codicon-check" : "codicon-blank"}"></span>
+            <span>${escapeHtml(changelist.name)}</span>
+            <span class="changelist-popup-count">${changelist.files.length}</span>
+          </button>
+        `,
+      )
+      .join("") || '<div class="commit-popup-empty">No changelists</div>'}
+    <div class="commit-popup-separator"></div>
+    <button class="commit-popup-action" type="button" data-action="new"><span class="codicon codicon-add"></span><span>New Changelist…</span></button>
+    <button class="commit-popup-action" type="button" data-action="rename" ${current ? "" : "disabled"}><span class="codicon codicon-edit"></span><span>Rename ${current ? escapeHtml(`\"${current.name}\"`) : "Changelist"}…</span></button>
+    <button class="commit-popup-action" type="button" data-action="remove" ${!current || current.isDefault ? "disabled" : ""}><span class="codicon codicon-trash"></span><span>Remove ${current ? escapeHtml(`\"${current.name}\"`) : "Changelist"}</span></button>
   `;
-  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-  menu.style.position = "fixed";
-  menu.style.top = `${rect.bottom + 2}px`;
-  menu.style.left = `${rect.left}px`;
-  document.body.appendChild(menu);
+  const anchor =
+    source instanceof HTMLElement
+      ? source
+      : (source.currentTarget as HTMLElement);
+  const close = mountCommitPopup(menu, anchor);
 
-  const close = () => {
-    menu.remove();
-    document.removeEventListener("mousedown", onDocMouseDown, true);
-  };
-  const onDocMouseDown = (ev: MouseEvent) => {
-    if (!menu.contains(ev.target as Node)) close();
-  };
-  setTimeout(() => document.addEventListener("mousedown", onDocMouseDown, true), 0);
-
-  menu.querySelectorAll(".commit-popup-item").forEach((item) => {
+  menu.querySelectorAll<HTMLElement>("[data-set-default]").forEach((item) => {
     item.addEventListener("click", () => {
-      const action = (item as HTMLElement).dataset.action;
+      const id = item.dataset.setDefault;
+      if (!id) return;
+      close();
+      vscode.postMessage({ type: "set-default-changelist", id });
+    });
+  });
+  menu.querySelectorAll<HTMLElement>("[data-action]").forEach((item) => {
+    item.addEventListener("click", () => {
+      const action = item.dataset.action;
       close();
       if (action === "new") {
         vscode.postMessage({ type: "new-changelist-dialog" });
       } else if (action === "rename") {
-        const cl =
-          state.changelists.find((c) => c.isDefault) || state.changelists[0];
-        if (!cl) return;
-        vscode.postMessage({ type: "edit-changelist-dialog", id: cl.id });
+        if (!current) return;
+        vscode.postMessage({ type: "edit-changelist-dialog", id: current.id });
       } else if (action === "remove") {
-        const cl = state.changelists.find((c) => !c.isDefault);
-        if (!cl) {
+        if (!current || current.isDefault) {
           showError("Cannot remove the default changelist.");
           return;
         }
-        vscode.postMessage({ type: "delete-changelist-dialog", id: cl.id });
-      } else if (action === "set-default") {
-        const cl = state.changelists.find((c) => !c.isDefault);
-        if (cl) {
-          vscode.postMessage({ type: "set-default-changelist", id: cl.id });
-        }
+        vscode.postMessage({ type: "delete-changelist-dialog", id: current.id });
       }
     });
   });
 }
 
-function showViewOptionsPopup(e: MouseEvent): void {
-  document.querySelectorAll(".commit-popup-menu").forEach((el) => el.remove());
+function showChangesActionsPopup(event: MouseEvent): void {
+  const anchor = event.currentTarget as HTMLElement;
+  const menu = document.createElement("div");
+  menu.className = "commit-popup-menu changes-actions-menu";
+  menu.setAttribute("role", "menu");
+  menu.innerHTML = `
+    <button class="commit-popup-action" type="button" data-action="stage-all" ${state.unstaged.some((file) => file.status !== "conflicted") ? "" : "disabled"}>
+      <span class="codicon codicon-add"></span>
+      <span>Stage All</span>
+    </button>
+    <button class="commit-popup-action" type="button" data-action="unstage-all" ${state.staged.length > 0 ? "" : "disabled"}>
+      <span class="codicon codicon-remove"></span>
+      <span>Unstage All</span>
+    </button>
+    <div class="commit-popup-separator"></div>
+    <button class="commit-popup-action" type="button" data-action="rollback">
+      <span class="codicon codicon-discard"></span>
+      <span>Rollback Changes…</span>
+    </button>
+    <button class="commit-popup-action" type="button" data-action="changelists">
+      <span class="codicon codicon-list-unordered"></span>
+      <span>Changelists…</span>
+    </button>
+    <button class="commit-popup-action" type="button" data-action="shelve">
+      <span class="codicon codicon-archive"></span>
+      <span>Shelve Changes…</span>
+    </button>
+    <button class="commit-popup-action" type="button" data-action="stash">
+      <span class="codicon codicon-repo-push"></span>
+      <span>Stash Changes…</span>
+    </button>
+    <button class="commit-popup-action" type="button" data-action="shelf-view">
+      <span class="codicon codicon-layers"></span>
+      <span>Show Shelf</span>
+    </button>
+    <button class="commit-popup-action" type="button" data-action="stash-view">
+      <span class="codicon codicon-git-commit"></span>
+      <span>Show Stashes</span>
+    </button>
+    <div class="commit-popup-separator"></div>
+    <button class="commit-popup-action" type="button" data-action="edit-ignored">
+      <span class="codicon codicon-edit"></span>
+      <span>Edit Ignored Files…</span>
+    </button>
+  `;
+  const close = mountCommitPopup(menu, anchor);
 
+  menu
+    .querySelector<HTMLElement>('[data-action="stage-all"]')
+    ?.addEventListener("click", () => {
+      close();
+      document.getElementById("btn-toolbar-stage-all")?.click();
+    });
+  menu
+    .querySelector<HTMLElement>('[data-action="unstage-all"]')
+    ?.addEventListener("click", () => {
+      close();
+      document.getElementById("btn-toolbar-unstage-all")?.click();
+    });
+
+  menu
+    .querySelector<HTMLElement>('[data-action="rollback"]')
+    ?.addEventListener("click", () => {
+      close();
+      vscode.postMessage({ type: "rollback-changes-dialog" });
+    });
+  menu
+    .querySelector<HTMLElement>('[data-action="changelists"]')
+    ?.addEventListener("click", () => {
+      close();
+      showChangelistsPopup(anchor);
+    });
+  menu
+    .querySelector<HTMLElement>('[data-action="shelve"]')
+    ?.addEventListener("click", () => {
+      close();
+      const paths = Array.from(
+        new Set([...state.staged, ...state.unstaged].map((file) => file.path)),
+      );
+      if (paths.length > 0) {
+        vscode.postMessage({ type: "shelve-file-dialog", filePaths: paths });
+      }
+    });
+  menu
+    .querySelector<HTMLElement>('[data-action="shelf-view"]')
+    ?.addEventListener("click", () => {
+      close();
+      state.savedWorkTab = "shelf";
+      saveState();
+      renderSavedWorkArea();
+    });
+  menu
+    .querySelector<HTMLElement>('[data-action="stash"]')
+    ?.addEventListener("click", () => {
+      close();
+      vscode.postMessage({ type: "stash-all-dialog" });
+    });
+  menu
+    .querySelector<HTMLElement>('[data-action="stash-view"]')
+    ?.addEventListener("click", () => {
+      close();
+      state.savedWorkTab = "stash";
+      saveState();
+      renderSavedWorkArea();
+    });
+  menu
+    .querySelector<HTMLElement>('[data-action="edit-ignored"]')
+    ?.addEventListener("click", () => {
+      close();
+      vscode.postMessage({ type: "open-exclude-file" });
+    });
+}
+
+function showViewOptionsPopup(e: MouseEvent): void {
   const menu = document.createElement("div");
   menu.className = "commit-popup-menu view-options-menu";
+  menu.setAttribute("role", "menu");
   menu.innerHTML = `
     <div class="commit-popup-section-title">Group By</div>
     <label class="commit-popup-check-item">
@@ -1255,20 +1845,7 @@ function showViewOptionsPopup(e: MouseEvent): void {
     </label>
   `;
   const btn = e.currentTarget as HTMLElement;
-  const rect = btn.getBoundingClientRect();
-  menu.style.position = "fixed";
-  menu.style.top = `${rect.bottom + 2}px`;
-  menu.style.left = `${rect.left}px`;
-  document.body.appendChild(menu);
-
-  const close = () => {
-    menu.remove();
-    document.removeEventListener("mousedown", onDocMouseDown, true);
-  };
-  const onDocMouseDown = (ev: MouseEvent) => {
-    if (!menu.contains(ev.target as Node)) close();
-  };
-  setTimeout(() => document.addEventListener("mousedown", onDocMouseDown, true), 0);
+  mountCommitPopup(menu, btn);
 
   menu.querySelector<HTMLInputElement>("#vopt-group-dir")?.addEventListener("change", (ev) => {
     state.groupByDir = (ev.target as HTMLInputElement).checked;
@@ -1288,11 +1865,434 @@ function showViewOptionsPopup(e: MouseEvent): void {
   });
 }
 
+function updateCommitStatusRow(): void {
+  const modeSummary = document.getElementById("commit-mode-summary");
+  const changeSummary = document.getElementById("commit-change-summary");
+  const mainButton = document.getElementById(
+    "btn-commit",
+  ) as HTMLButtonElement | null;
+  const moreButton = document.getElementById(
+    "btn-commit-more",
+  ) as HTMLButtonElement | null;
+  const validationRow = document.getElementById("commit-validation-row");
+
+  const modes: string[] = [];
+  if (state.amend) {
+    modes.push(
+      state.amendTargetHash === "HEAD"
+        ? "Amending HEAD"
+        : `Amending ${state.amendTargetHash.slice(0, 8)}`,
+    );
+  }
+  if (state.signCommit) modes.push("GPG signed");
+  if (state.noVerify) modes.push("Hooks skipped");
+
+  if (modeSummary) modeSummary.textContent = modes.join(" · ");
+  if (changeSummary) {
+    const unstagedCount = state.unstaged.filter(
+      (file) => file.status !== "untracked" && file.status !== "conflicted",
+    ).length;
+    const unversionedCount = state.unstaged.filter(
+      (file) => file.status === "untracked",
+    ).length;
+    const conflictCount = new Set(
+      [...state.staged, ...state.unstaged]
+        .filter((file) => file.status === "conflicted")
+        .map((file) => file.path),
+    ).size;
+    const parts = [
+      `${state.staged.filter((file) => file.status !== "conflicted").length} staged`,
+      `${unstagedCount} unstaged`,
+    ];
+    if (conflictCount > 0) {
+      parts.push(`${conflictCount} conflict${conflictCount === 1 ? "" : "s"}`);
+    }
+    if (unversionedCount > 0) {
+      parts.push(`${unversionedCount} unversioned`);
+    }
+    changeSummary.textContent = parts.join(" · ");
+  }
+
+  const hasConflicts = [...state.staged, ...state.unstaged].some(
+    (file) => file.status === "conflicted",
+  );
+  const hasCommitContent =
+    state.amend || state.staged.some((file) => file.status !== "conflicted");
+  const hasMessage = state.commitMessage.trim().length > 0;
+  const updatingIndex = state.pendingPaths.length > 0;
+  const commitEnabled =
+    hasCommitContent &&
+    hasMessage &&
+    !hasConflicts &&
+    !state.committing &&
+    !updatingIndex &&
+    !state.statusLoading;
+  if (mainButton) {
+    mainButton.textContent = state.committing
+      ? "Committing…"
+      : state.amend
+        ? "Amend Commit"
+        : "Commit";
+    mainButton.disabled = !commitEnabled;
+  }
+  if (moreButton) moreButton.disabled = !commitEnabled;
+
+  if (validationRow) {
+    validationRow.className = "commit-validation-row";
+    if (state.committing) {
+      validationRow.classList.add("busy");
+      validationRow.innerHTML = `<span class="codicon codicon-loading codicon-modifier-spin"></span><span>${
+        state.commitSlow
+          ? "Commit is still running… Check Git Output for hook progress."
+          : "Running commit checks…"
+      }</span>`;
+    } else if (updatingIndex || state.statusLoading) {
+      validationRow.classList.add("busy");
+      validationRow.innerHTML =
+        '<span class="codicon codicon-loading codicon-modifier-spin"></span><span>Updating staging area…</span>';
+    } else if (hasConflicts) {
+      validationRow.classList.add("error");
+      validationRow.innerHTML =
+        '<span class="codicon codicon-error"></span><span>Resolve merge conflicts before committing</span>';
+    } else if (state.statusError) {
+      validationRow.classList.add("error");
+      validationRow.innerHTML = `<span class="codicon codicon-error"></span><span>${escapeHtml(state.statusError)}</span>`;
+    } else if (!hasCommitContent) {
+      validationRow.classList.add("hint");
+      validationRow.textContent = "No staged changes to commit";
+    } else if (!hasMessage) {
+      validationRow.classList.add("hint");
+      validationRow.textContent = "Enter a commit message";
+    } else {
+      validationRow.textContent = "";
+    }
+  }
+}
+
+function applyCommitPanelHeight(): void {
+  const commitArea = document.querySelector<HTMLElement>(".commit-area");
+  if (!commitArea) return;
+  const maxHeight = Math.max(132, Math.floor(window.innerHeight * 0.62));
+  state.commitPanelHeight = Math.max(
+    132,
+    Math.min(maxHeight, state.commitPanelHeight || 190),
+  );
+  commitArea.style.height = `${state.commitPanelHeight}px`;
+  const splitter = document.getElementById("commit-splitter");
+  splitter?.setAttribute("aria-valuemin", "132");
+  splitter?.setAttribute("aria-valuemax", String(maxHeight));
+  splitter?.setAttribute("aria-valuenow", String(Math.round(state.commitPanelHeight)));
+}
+
+function setupCommitSplitter(): void {
+  const splitter = document.getElementById("commit-splitter");
+  const commitArea = document.querySelector<HTMLElement>(".commit-area");
+  if (!splitter || !commitArea) return;
+
+  splitter.addEventListener("mousedown", (event) => {
+    const mouseEvent = event as MouseEvent;
+    mouseEvent.preventDefault();
+    const startY = mouseEvent.clientY;
+    const startHeight = commitArea.getBoundingClientRect().height;
+    document.body.classList.add("commit-resizing");
+
+    const onMove = (moveEvent: MouseEvent) => {
+      const maxHeight = Math.max(132, Math.floor(window.innerHeight * 0.62));
+      state.commitPanelHeight = Math.max(
+        132,
+        Math.min(maxHeight, startHeight + startY - moveEvent.clientY),
+      );
+      commitArea.style.height = `${state.commitPanelHeight}px`;
+      splitter.setAttribute(
+        "aria-valuenow",
+        String(Math.round(state.commitPanelHeight)),
+      );
+    };
+    const onUp = () => {
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+      document.body.classList.remove("commit-resizing");
+      saveState();
+    };
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+  });
+
+  splitter.addEventListener("dblclick", () => {
+    state.commitPanelHeight = 190;
+    applyCommitPanelHeight();
+    saveState();
+  });
+
+  splitter.addEventListener("keydown", (event) => {
+    const maxHeight = Math.max(132, Math.floor(window.innerHeight * 0.62));
+    const step = event.shiftKey ? 40 : 10;
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      state.commitPanelHeight = Math.min(maxHeight, state.commitPanelHeight + step);
+    } else if (event.key === "ArrowDown") {
+      event.preventDefault();
+      state.commitPanelHeight = Math.max(132, state.commitPanelHeight - step);
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      state.commitPanelHeight = 132;
+    } else if (event.key === "End") {
+      event.preventDefault();
+      state.commitPanelHeight = maxHeight;
+    } else {
+      return;
+    }
+    commitArea.style.height = `${state.commitPanelHeight}px`;
+    splitter.setAttribute("aria-valuenow", String(state.commitPanelHeight));
+    saveState();
+  });
+}
+
+function mountCommitPopup(
+  menu: HTMLElement,
+  anchor: HTMLElement,
+  preferAbove = false,
+): () => void {
+  document.querySelectorAll(".commit-popup-menu").forEach((el) => el.remove());
+  menu.style.position = "fixed";
+  menu.style.visibility = "hidden";
+  document.body.appendChild(menu);
+
+  const anchorRect = anchor.getBoundingClientRect();
+  const menuRect = menu.getBoundingClientRect();
+  const margin = 4;
+  let top = preferAbove
+    ? anchorRect.top - menuRect.height - margin
+    : anchorRect.bottom + margin;
+  if (top < margin) top = anchorRect.bottom + margin;
+  if (top + menuRect.height > window.innerHeight - margin) {
+    top = Math.max(margin, window.innerHeight - menuRect.height - margin);
+  }
+  const left = Math.max(
+    margin,
+    Math.min(anchorRect.right - menuRect.width, window.innerWidth - menuRect.width - margin),
+  );
+  menu.style.top = `${top}px`;
+  menu.style.left = `${left}px`;
+  menu.style.visibility = "visible";
+  if (anchor.hasAttribute("aria-haspopup")) {
+    anchor.setAttribute("aria-expanded", "true");
+  }
+
+  const close = () => {
+    menu.remove();
+    if (anchor.hasAttribute("aria-haspopup")) {
+      anchor.setAttribute("aria-expanded", "false");
+    }
+    document.removeEventListener("mousedown", onDocumentMouseDown, true);
+    document.removeEventListener("keydown", onDocumentKeyDown, true);
+  };
+  const onDocumentMouseDown = (event: MouseEvent) => {
+    if (!menu.contains(event.target as Node)) close();
+  };
+  const focusableItems = () =>
+    [...menu.querySelectorAll<HTMLElement>(
+      'button:not(:disabled), input:not(:disabled), select:not(:disabled), [role="menuitem"]',
+    )];
+  const onDocumentKeyDown = (event: KeyboardEvent) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      close();
+      anchor.focus();
+      return;
+    }
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    const items = focusableItems();
+    if (items.length === 0) return;
+    event.preventDefault();
+    const currentIndex = items.indexOf(document.activeElement as HTMLElement);
+    const delta = event.key === "ArrowDown" ? 1 : -1;
+    const nextIndex =
+      currentIndex < 0
+        ? delta > 0
+          ? 0
+          : items.length - 1
+        : (currentIndex + delta + items.length) % items.length;
+    items[nextIndex].focus();
+  };
+  setTimeout(
+    () => {
+      document.addEventListener("mousedown", onDocumentMouseDown, true);
+      document.addEventListener("keydown", onDocumentKeyDown, true);
+      focusableItems()[0]?.focus();
+    },
+    0,
+  );
+  return close;
+}
+
+function showCommitOptionsPopup(event: MouseEvent): void {
+  const anchor = event.currentTarget as HTMLElement;
+  const menu = document.createElement("div");
+  menu.className = "commit-popup-menu commit-options-menu";
+  menu.setAttribute("role", "menu");
+  menu.innerHTML = `
+    <div class="commit-popup-section-title">Commit Options</div>
+    <label class="commit-popup-check-item">
+      <input type="checkbox" id="commit-opt-amend" ${state.amend ? "checked" : ""}>
+      <span>Amend</span>
+    </label>
+    ${state.amend ? `
+      <label class="commit-option-select-row">
+        <span>Commit</span>
+        <select id="commit-opt-amend-target">
+          <option value="HEAD" ${state.amendTargetHash === "HEAD" ? "selected" : ""}>HEAD</option>
+          ${state.recentCommits
+            .map(
+              (commit) =>
+                `<option value="${escapeHtml(commit.hash)}" ${state.amendTargetHash === commit.hash ? "selected" : ""}>${escapeHtml(commit.hash.slice(0, 8))} ${escapeHtml(commit.subject)}</option>`,
+            )
+            .join("")}
+        </select>
+      </label>
+    ` : ""}
+    <div class="commit-popup-separator"></div>
+    <label class="commit-popup-check-item">
+      <input type="checkbox" id="commit-opt-run-hooks" ${!state.noVerify ? "checked" : ""}>
+      <span>Run Git hooks</span>
+    </label>
+    <label class="commit-popup-check-item">
+      <input type="checkbox" id="commit-opt-sign" ${state.signCommit ? "checked" : ""}>
+      <span>Sign commit with GPG</span>
+    </label>
+  `;
+  const close = mountCommitPopup(menu, anchor, true);
+
+  menu
+    .querySelector<HTMLInputElement>("#commit-opt-amend")
+    ?.addEventListener("change", (changeEvent) => {
+      state.amend = (changeEvent.target as HTMLInputElement).checked;
+      state.amendTargetHash = "HEAD";
+      if (state.amend) {
+        vscode.postMessage({ type: "fetch-recent-commits" });
+      } else {
+        state.recentCommits = [];
+      }
+      saveState();
+      updateCommitStatusRow();
+      close();
+    });
+
+  menu
+    .querySelector<HTMLSelectElement>("#commit-opt-amend-target")
+    ?.addEventListener("change", (changeEvent) => {
+      state.amendTargetHash = (changeEvent.target as HTMLSelectElement).value;
+      saveState();
+      updateCommitStatusRow();
+    });
+
+  menu
+    .querySelector<HTMLInputElement>("#commit-opt-run-hooks")
+    ?.addEventListener("change", (changeEvent) => {
+      state.noVerify = !(changeEvent.target as HTMLInputElement).checked;
+      saveState();
+      updateCommitStatusRow();
+    });
+
+  menu
+    .querySelector<HTMLInputElement>("#commit-opt-sign")
+    ?.addEventListener("change", (changeEvent) => {
+      state.signCommit = (changeEvent.target as HTMLInputElement).checked;
+      saveState();
+      updateCommitStatusRow();
+    });
+}
+
+function showCommitExecutorsPopup(event: MouseEvent): void {
+  const anchor = event.currentTarget as HTMLElement;
+  const pushUnavailable =
+    state.signCommit || (state.amend && state.amendTargetHash !== "HEAD");
+  const menu = document.createElement("div");
+  menu.className = "commit-popup-menu commit-executors-menu";
+  menu.setAttribute("role", "menu");
+  menu.innerHTML = `
+    <button class="commit-popup-action" type="button" id="commit-action-push" ${pushUnavailable ? 'disabled title="Commit first, then push"' : ""}>
+      <span class="codicon codicon-cloud-upload"></span>
+      <span>Commit and Push…</span>
+    </button>
+    ${state.signCommit ? '<div class="commit-popup-hint">GPG signing requires committing before push.</div>' : state.amend && state.amendTargetHash !== "HEAD" ? '<div class="commit-popup-hint">A fixup for an earlier commit must be created before pushing.</div>' : ""}
+  `;
+  const close = mountCommitPopup(menu, anchor, true);
+  menu
+    .querySelector("#commit-action-push")
+    ?.addEventListener("click", () => {
+      close();
+      doCommitAndPush();
+    });
+}
+
+function showMessageHistoryPopup(event: MouseEvent): void {
+  const anchor = event.currentTarget as HTMLElement;
+  const menu = document.createElement("div");
+  menu.className = "commit-popup-menu commit-history-menu";
+  menu.setAttribute("role", "menu");
+  menu.innerHTML =
+    state.messageHistory.length > 0
+      ? state.messageHistory
+          .slice(0, 12)
+          .map(
+            (message, index) => `
+              <button class="commit-popup-action commit-history-item" type="button" data-history-index="${index}" title="${escapeHtml(message)}">
+                ${escapeHtml(message.split("\n")[0] || "(empty message)")}
+              </button>
+            `,
+          )
+          .join("")
+      : '<div class="commit-popup-empty">No recent commit messages</div>';
+  const close = mountCommitPopup(menu, anchor, false);
+  menu
+    .querySelectorAll<HTMLElement>("[data-history-index]")
+    .forEach((item) => {
+      item.addEventListener("click", () => {
+        const index = Number(item.dataset.historyIndex);
+        const message = state.messageHistory[index];
+        if (message === undefined) return;
+        state.commitMessage = message;
+        state.historyIndex = index;
+        const textarea = document.getElementById(
+          "commit-message",
+        ) as HTMLTextAreaElement | null;
+        if (textarea) {
+          textarea.value = message;
+          textarea.focus();
+        }
+        saveState();
+        updateCommitStatusRow();
+        close();
+      });
+    });
+}
+
 function doCommit(): void {
+  if (state.pendingPaths.length > 0 || state.statusLoading) {
+    showError("Wait for the staging area to finish updating");
+    return;
+  }
   if (!state.commitMessage.trim()) {
     showError("Please enter a commit message");
     return;
   }
+  if (
+    [...state.staged, ...state.unstaged].some(
+      (file) => file.status === "conflicted",
+    )
+  ) {
+    showError("Resolve merge conflicts before committing");
+    return;
+  }
+  if (!state.amend && state.staged.length === 0) {
+    showError("There are no staged changes to commit");
+    return;
+  }
+  if (state.committing) return;
+  setCommitInProgress(true);
+  state.statusError = null;
+  updateCommitStatusRow();
   // If amend is checked but targeting a non-HEAD commit, use fixup amend
   if (state.amend && state.amendTargetHash !== "HEAD") {
     vscode.postMessage({
@@ -1319,10 +2319,40 @@ function doCommit(): void {
 }
 
 function doCommitAndPush(): void {
+  if (state.pendingPaths.length > 0 || state.statusLoading) {
+    showError("Wait for the staging area to finish updating");
+    return;
+  }
   if (!state.commitMessage.trim()) {
     showError("Please enter a commit message");
     return;
   }
+  if (state.signCommit) {
+    showError(
+      "Commit and Push cannot safely combine with GPG signing in this panel. Commit the signed change first, then push.",
+    );
+    return;
+  }
+  if (state.amend && state.amendTargetHash !== "HEAD") {
+    showError("Create the fixup commit first, then push.");
+    return;
+  }
+  if (
+    [...state.staged, ...state.unstaged].some(
+      (file) => file.status === "conflicted",
+    )
+  ) {
+    showError("Resolve merge conflicts before committing");
+    return;
+  }
+  if (!state.amend && state.staged.length === 0) {
+    showError("There are no staged changes to commit");
+    return;
+  }
+  if (state.committing) return;
+  setCommitInProgress(true);
+  state.statusError = null;
+  updateCommitStatusRow();
   vscode.postMessage({
     type: state.noVerify ? "commit-and-push-no-verify" : "commit-and-push",
     message: state.commitMessage,
@@ -1330,36 +2360,24 @@ function doCommitAndPush(): void {
   });
 }
 
-function updateMessageInfo(text: string, infoEl: HTMLElement): void {
-  const lines = text.split("\n");
-  const firstLineLen = lines[0]?.length || 0;
-  let info = "";
-  if (firstLineLen > 72) {
-    info = `<span class="warning">Subject line too long (${firstLineLen}/72)</span>`;
-  } else if (firstLineLen > 0) {
-    info = `${firstLineLen}/72`;
-  }
-  infoEl.innerHTML = info;
-}
-
-function getStatusChar(status: string): string {
+function getStatusLabel(status: string): string {
   switch (status) {
     case "added":
-      return "A";
+      return "added";
     case "modified":
-      return "M";
+      return "modified";
     case "deleted":
-      return "D";
+      return "deleted";
     case "renamed":
-      return "R";
+      return "renamed";
     case "copied":
-      return "C";
+      return "copied";
     case "untracked":
-      return "U";
+      return "unversioned";
     case "conflicted":
-      return "!";
+      return "merge conflict";
     default:
-      return "?";
+      return "changed";
   }
 }
 
@@ -1393,6 +2411,19 @@ function escapeHtml(text: string): string {
   return div.innerHTML.replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
+function formatSavedWorkDate(value: number | string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return escapeHtml(String(value || ""));
+  return escapeHtml(
+    date.toLocaleString(undefined, {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    }),
+  );
+}
+
 function showError(message: string): void {
   const existing = document.querySelector(".error-toast");
   if (existing) existing.remove();
@@ -1403,10 +2434,45 @@ function showError(message: string): void {
   setTimeout(() => toast.remove(), 4000);
 }
 
+function confirmStashDrop(index: number): void {
+  document.querySelector(".modal-overlay")?.remove();
+  const overlay = document.createElement("div");
+  overlay.className = "modal-overlay";
+  overlay.innerHTML = `
+    <div class="modal-dialog compact-confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="stash-drop-title" aria-describedby="stash-drop-description">
+      <div class="modal-header" id="stash-drop-title">Drop Stash</div>
+      <div class="modal-body" id="stash-drop-description">Drop stash@{${index}}? This action cannot be undone.</div>
+      <div class="modal-footer">
+        <button class="modal-btn modal-btn-secondary" id="stash-drop-cancel" type="button">Cancel</button>
+        <button class="modal-btn danger-confirm-button" id="stash-drop-confirm" type="button">Drop</button>
+      </div>
+    </div>
+  `;
+  const close = () => overlay.remove();
+  overlay.addEventListener("mousedown", (event) => {
+    if (event.target === overlay) close();
+  });
+  overlay.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") close();
+  });
+  overlay
+    .querySelector("#stash-drop-cancel")
+    ?.addEventListener("click", close);
+  overlay
+    .querySelector("#stash-drop-confirm")
+    ?.addEventListener("click", () => {
+      close();
+      vscode.postMessage({ type: "stash-drop", index });
+    });
+  document.body.appendChild(overlay);
+  overlay.querySelector<HTMLButtonElement>("#stash-drop-confirm")?.focus();
+}
+
 function saveState(): void {
   vscode.setState({
     commitMessage: state.commitMessage,
     amend: state.amend,
+    amendTargetHash: state.amendTargetHash,
     noVerify: state.noVerify,
     signCommit: state.signCommit,
     messageHistory: state.messageHistory,
@@ -1415,119 +2481,224 @@ function saveState(): void {
     stashExpanded: state.stashExpanded,
     groupByDir: state.groupByDir,
     showIgnored: state.showIgnored,
+    selectedFile: state.selectedFile,
+    selectedFileKeys: state.selectedFileKeys,
+    selectionAnchorKey: state.selectionAnchorKey,
+    changelistCollapsed: state.changelistCollapsed,
+    directoryCollapsed: state.directoryCollapsed,
+    commitPanelHeight: state.commitPanelHeight,
+    hunkPanelHeight: state.hunkPanelHeight,
+    savedWorkTab: state.savedWorkTab,
+    expandedShelfIds: state.expandedShelfIds,
   });
 }
 
 // ── Shelf Area ──
 
+function renderSavedWorkArea(): void {
+  const savedWorkArea = document.getElementById("saved-work-area");
+  const shelfPanel = document.getElementById("shelf-area");
+  const stashPanel = document.getElementById("stash-area");
+  const shelfTab = document.getElementById("tab-shelf");
+  const stashTab = document.getElementById("tab-stash");
+  if (!savedWorkArea || !shelfPanel || !stashPanel || !shelfTab || !stashTab) {
+    return;
+  }
+
+  const shelfCount = document.getElementById("shelf-count");
+  const stashCount = document.getElementById("stash-count");
+  if (shelfCount) {
+    shelfCount.textContent = state.shelves.length
+      ? `(${state.shelves.length})`
+      : "";
+  }
+  if (stashCount) {
+    stashCount.textContent = state.stashes.length
+      ? `(${state.stashes.length})`
+      : "";
+  }
+
+  shelfTab.classList.toggle("active", state.savedWorkTab === "shelf");
+  stashTab.classList.toggle("active", state.savedWorkTab === "stash");
+  shelfTab.setAttribute("aria-selected", String(state.savedWorkTab === "shelf"));
+  stashTab.setAttribute("aria-selected", String(state.savedWorkTab === "stash"));
+  shelfTab.setAttribute("aria-controls", "shelf-area");
+  stashTab.setAttribute("aria-controls", "stash-area");
+  shelfTab.tabIndex = state.savedWorkTab === "stash" ? -1 : 0;
+  stashTab.tabIndex = state.savedWorkTab === "stash" ? 0 : -1;
+  shelfPanel.classList.toggle("active", state.savedWorkTab === "shelf");
+  stashPanel.classList.toggle("active", state.savedWorkTab === "stash");
+  shelfPanel.hidden = state.savedWorkTab !== "shelf";
+  stashPanel.hidden = state.savedWorkTab !== "stash";
+
+  renderShelf();
+  renderStashArea();
+
+  shelfTab.onclick = () => {
+    state.savedWorkTab = state.savedWorkTab === "shelf" ? null : "shelf";
+    saveState();
+    renderSavedWorkArea();
+  };
+  stashTab.onclick = () => {
+    state.savedWorkTab = state.savedWorkTab === "stash" ? null : "stash";
+    saveState();
+    renderSavedWorkArea();
+  };
+  const onTabKeyDown = (event: KeyboardEvent) => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    state.savedWorkTab = event.key === "ArrowLeft" ? "shelf" : "stash";
+    saveState();
+    renderSavedWorkArea();
+    document
+      .getElementById(state.savedWorkTab === "shelf" ? "tab-shelf" : "tab-stash")
+      ?.focus();
+  };
+  shelfTab.onkeydown = onTabKeyDown;
+  stashTab.onkeydown = onTabKeyDown;
+}
+
 function renderShelf(): void {
   const container = document.getElementById("shelf-area");
   if (!container) return;
 
-  if (state.shelves.length === 0) {
-    container.innerHTML = `
-      <div class="shelf-section">
-        <div class="section-header">
-          <span class="section-title">Shelf (0)</span>
-        </div>
-      </div>
-    `;
-    return;
-  }
-
   container.innerHTML = `
-    <div class="shelf-section">
-      <div class="section-header">
-        <button class="icon-btn" id="btn-toggle-shelf" title="Toggle"><span class="codicon ${state.shelfExpanded ? "codicon-chevron-down" : "codicon-chevron-right"}"></span></button>
-        <span class="section-title">Shelf (${state.shelves.length})</span>
-      </div>
+    <div class="saved-work-section shelf-section">
       ${
-        state.shelfExpanded
-          ? `<div class="shelf-list" id="shelf-list">
-        ${state.shelves
-          .map(
-            (entry) => `
-          <div class="shelf-entry" data-id="${escapeHtml(entry.id)}">
-            <span class="shelf-name">${escapeHtml(entry.name)}</span>
-            <span class="shelf-date">${new Date(entry.createdAt).toLocaleString()}</span>
-            <div class="shelf-actions">
-              <button class="icon-btn shelf-apply-btn" data-id="${escapeHtml(entry.id)}" title="Apply (keep shelf)"><span class="codicon codicon-run"></span></button>
-              <button class="icon-btn shelf-unshelve-btn" data-id="${escapeHtml(entry.id)}" title="Unshelve (remove)"><span class="codicon codicon-reply"></span></button>
-              <button class="icon-btn shelf-delete-btn" data-id="${escapeHtml(entry.id)}" title="Delete"><span class="codicon codicon-close"></span></button>
-            </div>
-          </div>
-        `,
-          )
-          .join("")}
-      </div>`
-          : ""
+        state.shelves.length === 0
+          ? '<div class="saved-work-empty">No shelved changes</div>'
+          : `<div class="shelf-list">
+              ${state.shelves
+                .map(
+                  (entry) => {
+                    const expanded = state.expandedShelfIds.includes(entry.id);
+                    return `
+                    <div class="shelf-tree-entry">
+                      <div class="shelf-entry" data-id="${escapeHtml(entry.id)}" role="treeitem" aria-expanded="${expanded}" tabindex="0">
+                        <span class="codicon ${expanded ? "codicon-chevron-down" : "codicon-chevron-right"} shelf-expander"></span>
+                        <span class="codicon codicon-archive shelf-entry-icon"></span>
+                        <span class="shelf-name">${escapeHtml(entry.name)}</span>
+                        <span class="shelf-file-count">${entry.files.length}</span>
+                        <span class="shelf-date">${formatSavedWorkDate(entry.createdAt)}</span>
+                        <div class="shelf-actions">
+                          <button class="icon-btn shelf-apply-btn" data-id="${escapeHtml(entry.id)}" title="Apply Shelf"><span class="codicon codicon-run"></span></button>
+                          <button class="icon-btn shelf-unshelve-btn" data-id="${escapeHtml(entry.id)}" title="Unshelve"><span class="codicon codicon-reply"></span></button>
+                          <button class="icon-btn shelf-delete-btn" data-id="${escapeHtml(entry.id)}" title="Delete Shelf"><span class="codicon codicon-close"></span></button>
+                        </div>
+                      </div>
+                      ${expanded ? `
+                        <div class="shelf-files" role="group">
+                          ${entry.files
+                            .map((file) => {
+                              const fileName = file.path.split("/").pop() || file.path;
+                              const parentPath = file.path.slice(0, Math.max(0, file.path.length - fileName.length)).replace(/\/$/, "");
+                              return `<div class="shelf-file-row" title="${escapeHtml(file.path)}">
+                                <span class="file-type-icon">${getCommitFileIcon(fileName)}</span>
+                                <span class="file-basename">${escapeHtml(fileName)}</span>
+                                ${parentPath ? `<span class="file-dir">${escapeHtml(parentPath)}</span>` : ""}
+                              </div>`;
+                            })
+                            .join("") || '<div class="saved-work-empty compact">No file metadata</div>'}
+                        </div>
+                      ` : ""}
+                    </div>
+                  `;
+                  },
+                )
+                .join("")}
+            </div>`
       }
     </div>
   `;
 
-  document.getElementById("btn-toggle-shelf")?.addEventListener("click", () => {
-    state.shelfExpanded = !state.shelfExpanded;
-    saveState();
-    renderShelf();
-  });
-
-  container.querySelectorAll(".shelf-apply-btn").forEach((el) => {
-    el.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const id = (el as HTMLElement).dataset.id!;
-      vscode.postMessage({ type: "apply-shelf", id });
+  container.querySelectorAll(".shelf-apply-btn").forEach((element) => {
+    element.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const id = (element as HTMLElement).dataset.id;
+      if (id) vscode.postMessage({ type: "apply-shelf", id });
     });
   });
 
-  container.querySelectorAll(".shelf-unshelve-btn").forEach((el) => {
-    el.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const id = (el as HTMLElement).dataset.id!;
-      vscode.postMessage({ type: "unshelve", id });
+  container.querySelectorAll(".shelf-unshelve-btn").forEach((element) => {
+    element.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const id = (element as HTMLElement).dataset.id;
+      if (id) vscode.postMessage({ type: "unshelve", id });
     });
   });
 
-  container.querySelectorAll(".shelf-delete-btn").forEach((el) => {
-    el.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const id = (el as HTMLElement).dataset.id!;
-      vscode.postMessage({ type: "delete-shelf-dialog", id });
+  container.querySelectorAll(".shelf-delete-btn").forEach((element) => {
+    element.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const id = (element as HTMLElement).dataset.id;
+      if (id) vscode.postMessage({ type: "delete-shelf-dialog", id });
     });
   });
 
-  container.querySelectorAll(".shelf-entry").forEach((el) => {
-    el.addEventListener("contextmenu", (e) => {
-      e.preventDefault();
-      const id = (el as HTMLElement).dataset.id!;
-      showShelfContextMenu(e as MouseEvent, id);
+  container.querySelectorAll(".shelf-entry").forEach((element) => {
+    const toggle = () => {
+      const id = (element as HTMLElement).dataset.id;
+      if (!id) return;
+      state.expandedShelfIds = state.expandedShelfIds.includes(id)
+        ? state.expandedShelfIds.filter((entryId) => entryId !== id)
+        : [...state.expandedShelfIds, id];
+      saveState();
+      renderShelf();
+    };
+    element.addEventListener("click", (event) => {
+      if ((event.target as HTMLElement).closest("button")) return;
+      toggle();
     });
-  });
-
-  // Drag-to-shelf: drop zone on the shelf section
-  const shelfSection = container.querySelector(".shelf-section");
-  if (shelfSection) {
-    shelfSection.addEventListener("dragover", (e) => {
-      e.preventDefault();
-      (shelfSection as HTMLElement).classList.add("shelf-drop-active");
-    });
-    shelfSection.addEventListener("dragleave", () => {
-      (shelfSection as HTMLElement).classList.remove("shelf-drop-active");
-    });
-    shelfSection.addEventListener("drop", (e) => {
-      e.preventDefault();
-      (shelfSection as HTMLElement).classList.remove("shelf-drop-active");
-      const de = e as DragEvent;
-      const filePath = de.dataTransfer?.getData("text/plain");
-      if (filePath) {
-        vscode.postMessage({
-          type: "shelve-file-dialog",
-          filePaths: [filePath],
-        });
+    element.addEventListener("keydown", (event) => {
+      if ((event.target as HTMLElement).closest("button")) return;
+      const keyboardEvent = event as KeyboardEvent;
+      if (keyboardEvent.key === "Enter" || keyboardEvent.key === " ") {
+        keyboardEvent.preventDefault();
+        toggle();
       }
     });
-  }
-}
+    element.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      (element as HTMLElement).focus({ preventScroll: true });
+      const id = (element as HTMLElement).dataset.id;
+      if (id) showShelfContextMenu(event as MouseEvent, id);
+    });
+  });
 
+  const shelfSection = container.querySelector<HTMLElement>(".shelf-section");
+  shelfSection?.addEventListener("dragover", (event) => {
+    event.preventDefault();
+    shelfSection.classList.add("shelf-drop-active");
+  });
+  shelfSection?.addEventListener("dragleave", () => {
+    shelfSection.classList.remove("shelf-drop-active");
+  });
+  shelfSection?.addEventListener("drop", (event) => {
+    event.preventDefault();
+    shelfSection.classList.remove("shelf-drop-active");
+    const transfer = (event as DragEvent).dataTransfer;
+    const raw = transfer?.getData("application/x-intellij-git-files");
+    let filePaths: string[] = [];
+    if (raw) {
+      try {
+        const entries = JSON.parse(raw) as Array<{ path?: string }>;
+        filePaths = Array.from(
+          new Set(entries.map((entry) => entry.path).filter(Boolean) as string[]),
+        );
+      } catch {
+        filePaths = [];
+      }
+    }
+    const fallbackPath = transfer?.getData("text/plain");
+    if (filePaths.length === 0 && fallbackPath) filePaths = [fallbackPath];
+    if (filePaths.length > 0) {
+      vscode.postMessage({
+        type: "shelve-file-dialog",
+        filePaths,
+      });
+    }
+  });
+}
 // ── File Context Menu ──
 
 function showFileContextMenu(
@@ -1536,12 +2707,23 @@ function showFileContextMenu(
   isStaged: boolean,
 ): void {
   removeContextMenu();
+  const clickedKey = fileSelectionKey(filePath, isStaged);
+  const selectedEntries = state.selectedFileKeys.includes(clickedKey)
+    ? state.selectedFileKeys
+        .map(parseFileSelectionKey)
+        .filter(
+          (entry): entry is { path: string; staged: boolean } => entry !== null,
+        )
+    : [{ path: filePath, staged: isStaged }];
+  const selectedPaths = Array.from(
+    new Set(selectedEntries.map((entry) => entry.path)),
+  );
+  const isMulti = selectedEntries.length > 1;
   const file =
     state.staged.find((f) => f.path === filePath) ||
     state.unstaged.find((f) => f.path === filePath);
   const status = file?.status;
   const isUntracked = status === "untracked";
-  const isAdded = status === "added";
   const isConflicted = status === "conflicted";
   const currentChangelist = state.changelists.find((cl) =>
     cl.files.includes(filePath),
@@ -1551,22 +2733,75 @@ function showFileContextMenu(
 
   // ── Commit / Rollback / Move to Another Changelist ──
   items.push({ kind: "group", label: "Apply" });
-  items.push({
-    label: "Commit File...",
-    icon: "↥",
-    action: () =>
-      vscode.postMessage({ type: "commit-file-dialog", path: filePath }),
-  });
+  const pathsToStage = selectedEntries
+    .filter((entry) => {
+      const selectedFile = state.unstaged.find(
+        (candidate) => candidate.path === entry.path,
+      );
+      return !entry.staged && selectedFile?.status !== "conflicted";
+    })
+    .map((entry) => entry.path);
+  const pathsToUnstage = selectedEntries
+    .filter((entry) => entry.staged)
+    .map((entry) => entry.path);
+  if (pathsToStage.length > 0) {
+    items.push({
+      label: isMulti
+        ? "Stage Selected Files"
+        : isUntracked
+          ? "Add to VCS"
+          : "Stage File",
+      icon: "+",
+      action: () => {
+        markPathsPending(pathsToStage);
+        pathsToStage.forEach((path) => applyOptimisticStage(path, true));
+        moveSelectionStage(pathsToStage, true);
+        renderFileLists();
+        updateCommitStatusRow();
+        vscode.postMessage({ type: "stage-files", paths: pathsToStage });
+      },
+    });
+  }
+  if (pathsToUnstage.length > 0) {
+    items.push({
+      label: isMulti ? "Unstage Selected Files" : "Unstage File",
+      icon: "−",
+      action: () => {
+        markPathsPending(pathsToUnstage);
+        pathsToUnstage.forEach((path) => applyOptimisticStage(path, false));
+        moveSelectionStage(pathsToUnstage, false);
+        renderFileLists();
+        updateCommitStatusRow();
+        vscode.postMessage({ type: "unstage-files", paths: pathsToUnstage });
+      },
+    });
+  }
+  if (!isMulti && !isConflicted) {
+    items.push({
+      label: "Commit File…",
+      icon: "↥",
+      action: () =>
+        vscode.postMessage({ type: "commit-file-dialog", path: filePath }),
+    });
+  }
 
   items.push({
-    label: "Rollback...",
+    label: isMulti ? "Rollback Changes…" : "Rollback…",
     icon: "↶",
     danger: true,
-    action: () =>
-      vscode.postMessage({ type: "rollback-file-dialog", path: filePath }),
+    action: () => {
+      if (isMulti) {
+        vscode.postMessage({
+          type: "rollback-changes-dialog",
+          paths: selectedPaths,
+        });
+      } else {
+        vscode.postMessage({ type: "rollback-file-dialog", path: filePath });
+      }
+    },
   });
 
-  if (state.changelists.length > 1) {
+  if (!isMulti && state.changelists.length > 1) {
     for (const cl of state.changelists) {
       if (cl.id === currentChangelist?.id) continue;
       items.push({
@@ -1582,39 +2817,43 @@ function showFileContextMenu(
   }
 
   // ── Show Diff / Jump to Source ──
-  items.push({ kind: "separator" });
-  items.push({ kind: "group", label: "Compare" });
+  if (!isMulti) {
+    items.push({ kind: "separator" });
+    items.push({ kind: "group", label: "Compare" });
 
-  items.push({
-    label: "Show Diff",
-    icon: "⇆",
-    action: () =>
-      vscode.postMessage(buildCommitPanelDiffMessage(filePath, isStaged)),
-  });
+    items.push({
+      label: "Show Diff",
+      icon: "⇆",
+      action: () =>
+        vscode.postMessage(buildCommitPanelDiffMessage(filePath, isStaged)),
+    });
 
-  items.push({
-    label: "Jump to Source",
-    icon: "→",
-    action: () =>
-      vscode.postMessage({ type: "open-file-in-editor", path: filePath }),
-  });
+    if (!isConflicted && !isUntracked) {
+      items.push({
+        label: "Show Partial Staging View",
+        icon: "⌶",
+        action: () => openPartialStagingView(filePath, isStaged),
+      });
+    }
+
+    items.push({
+      label: "Jump to Source",
+      icon: "→",
+      action: () =>
+        vscode.postMessage({ type: "open-file-in-editor", path: filePath }),
+    });
+  }
 
   // ── Delete / Add to VCS ──
   items.push({ kind: "separator" });
 
-  items.push({
-    label: "Delete...",
-    icon: "✕",
-    danger: true,
-    action: () =>
-      vscode.postMessage({ type: "delete-file", path: filePath }),
-  });
-
-  if (isUntracked) {
+  if (!isMulti) {
     items.push({
-      label: "Add to VCS",
-      icon: "+",
-      action: () => vscode.postMessage({ type: "stage-file", path: filePath }),
+      label: "Delete…",
+      icon: "✕",
+      danger: true,
+      action: () =>
+        vscode.postMessage({ type: "delete-file", path: filePath }),
     });
   }
 
@@ -1656,31 +2895,36 @@ function showFileContextMenu(
     });
   }
 
-  items.push({ kind: "separator" });
-  items.push({ kind: "group", label: "Patch" });
+  const hasMixedStagingSelection = selectedEntries.some(
+    (entry) => entry.staged !== isStaged,
+  );
+  if (!hasMixedStagingSelection) {
+    items.push({ kind: "separator" });
+    items.push({ kind: "group", label: "Patch" });
 
-  items.push({
-    label: "Create Patch from Local Changes...",
-    action: () =>
-      vscode.postMessage({
-        type: "create-patch",
-        filePaths: [filePath],
-        staged: isStaged,
-        output: "file",
-      }),
-  });
+    items.push({
+      label: "Create Patch from Local Changes…",
+      action: () =>
+        vscode.postMessage({
+          type: "create-patch",
+          filePaths: selectedPaths,
+          staged: isStaged,
+          output: "file",
+        }),
+    });
 
-  items.push({
-    label: "Copy as Patch to Clipboard",
-    icon: "⧉",
-    action: () =>
-      vscode.postMessage({
-        type: "create-patch",
-        filePaths: [filePath],
-        staged: isStaged,
-        output: "clipboard",
-      }),
-  });
+    items.push({
+      label: "Copy as Patch to Clipboard",
+      icon: "⧉",
+      action: () =>
+        vscode.postMessage({
+          type: "create-patch",
+          filePaths: selectedPaths,
+          staged: isStaged,
+          output: "clipboard",
+        }),
+    });
+  }
 
   items.push({ kind: "separator" });
   items.push({ kind: "group", label: "Shelve" });
@@ -1690,7 +2934,7 @@ function showFileContextMenu(
     action: () =>
       vscode.postMessage({
         type: "shelve-file-dialog",
-        filePaths: [filePath],
+        filePaths: selectedPaths,
       }),
   });
 
@@ -1699,15 +2943,17 @@ function showFileContextMenu(
     action: () =>
       vscode.postMessage({
         type: "stash-file-dialog",
-        filePaths: [filePath],
+        filePaths: selectedPaths,
       }),
   });
 
-  items.push({
-    label: "Ignore File",
-    action: () =>
-      vscode.postMessage({ type: "ignore-file", path: filePath }),
-  });
+  if (!isMulti && isUntracked) {
+    items.push({
+      label: "Ignore File",
+      action: () =>
+        vscode.postMessage({ type: "ignore-file", path: filePath }),
+    });
+  }
 
   // ── Refresh ──
   items.push({ kind: "separator" });
@@ -1717,13 +2963,14 @@ function showFileContextMenu(
     action: () => vscode.postMessage({ type: "fetch-status" }),
   });
 
-  // Suppress unused warning
-  void isAdded;
-
-  const statusCaption = status ? status.toUpperCase() : "FILE";
+  const statusCaption = isMulti
+    ? `${selectedPaths.length} SELECTED FILES`
+    : status
+      ? status.toUpperCase()
+      : "FILE";
   showContextMenu(e.clientX, e.clientY, items, {
     caption: statusCaption,
-    branch: filePath,
+    branch: isMulti ? selectedPaths.join(", ") : filePath,
   });
 }
 
@@ -1792,8 +3039,10 @@ function showContextMenu(
   items: (MenuItem | LegacyMenuItem)[],
   header?: MenuHeader,
 ): void {
+  const returnFocus = document.activeElement as HTMLElement | null;
   const menu = document.createElement("div");
   menu.className = "context-menu";
+  menu.setAttribute("role", "menu");
   menu.style.left = `${x}px`;
   menu.style.top = `${y}px`;
 
@@ -1862,6 +3111,8 @@ function showContextMenu(
 
     const el = document.createElement("div");
     el.className = "context-menu-item" + (danger ? " danger" : "");
+    el.setAttribute("role", "menuitem");
+    el.tabIndex = -1;
 
     const iconSpan = document.createElement("span");
     iconSpan.className = "menu-icon";
@@ -1896,6 +3147,37 @@ function showContextMenu(
 
   document.body.appendChild(menu);
   clampContextMenuToViewport(menu, x, y);
+  const menuItems = [
+    ...menu.querySelectorAll<HTMLElement>('[role="menuitem"]'),
+  ];
+  menu.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      removeContextMenu();
+      returnFocus?.focus({ preventScroll: true });
+      return;
+    }
+    if (event.key === "Enter" || event.key === " ") {
+      const focusedItem = document.activeElement as HTMLElement | null;
+      if (focusedItem?.getAttribute("role") === "menuitem") {
+        event.preventDefault();
+        focusedItem.click();
+      }
+      return;
+    }
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    event.preventDefault();
+    const current = menuItems.indexOf(document.activeElement as HTMLElement);
+    const delta = event.key === "ArrowDown" ? 1 : -1;
+    const next =
+      current < 0
+        ? delta > 0
+          ? 0
+          : menuItems.length - 1
+        : (current + delta + menuItems.length) % menuItems.length;
+    menuItems[next]?.focus();
+  });
+  menuItems[0]?.focus();
   document.addEventListener("click", removeContextMenu, { once: true });
 }
 
@@ -1934,55 +3216,40 @@ function renderStashArea(): void {
   const container = document.getElementById("stash-area");
   if (!container) return;
 
-  if (state.stashes.length === 0) {
-    container.innerHTML = `
-      <div class="stash-section">
-        <div class="section-header">
-          <span class="section-title">Stashes (0)</span>
+  container.innerHTML = `
+    <div class="saved-work-section stash-section">
+      <div class="saved-work-panel-toolbar">
+        <span class="saved-work-panel-hint">Local stashes</span>
+        <div class="saved-work-panel-actions">
           <button class="icon-btn" id="btn-stash-push-cp" title="Stash Changes"><span class="codicon codicon-add"></span></button>
+          <button class="icon-btn" id="btn-stash-clear-cp" title="Clear All" ${state.stashes.length === 0 ? "disabled" : ""}><span class="codicon codicon-clear-all"></span></button>
         </div>
       </div>
-    `;
-  } else {
-    container.innerHTML = `
-      <div class="stash-section">
-        <div class="section-header">
-          <button class="icon-btn" id="btn-toggle-stash" title="Toggle"><span class="codicon ${state.stashExpanded ? "codicon-chevron-down" : "codicon-chevron-right"}"></span></button>
-          <span class="section-title">Stashes (${state.stashes.length})</span>
-          <div class="section-actions">
-            <button class="icon-btn" id="btn-stash-push-cp" title="Stash Changes"><span class="codicon codicon-add"></span></button>
-            <button class="icon-btn" id="btn-stash-clear-cp" title="Clear All"><span class="codicon codicon-clear-all"></span></button>
-          </div>
-        </div>
-        ${
-          state.stashExpanded
-            ? `<div class="stash-list">
-          ${state.stashes
-            .map(
-              (s) => `
-            <div class="stash-entry" data-index="${s.index}">
-              <span class="stash-name" title="${escapeHtml(s.message)}">${escapeHtml(s.message || "stash@{" + s.index + "}")}</span>
-              <div class="stash-actions">
-                <button class="icon-btn stash-apply-btn" data-index="${s.index}" title="Apply"><span class="codicon codicon-run"></span></button>
-                <button class="icon-btn stash-pop-btn" data-index="${s.index}" title="Pop"><span class="codicon codicon-reply"></span></button>
-                <button class="icon-btn stash-drop-btn" data-index="${s.index}" title="Drop"><span class="codicon codicon-close"></span></button>
-              </div>
-            </div>
-          `,
-            )
-            .join("")}
-        </div>`
-            : ""
-        }
-      </div>
-    `;
-  }
-
-  document.getElementById("btn-toggle-stash")?.addEventListener("click", () => {
-    state.stashExpanded = !state.stashExpanded;
-    saveState();
-    renderStashArea();
-  });
+      ${
+        state.stashes.length === 0
+          ? '<div class="saved-work-empty">No stashes</div>'
+          : `<div class="stash-list">
+              ${state.stashes
+                .map(
+                  (stash) => `
+                    <div class="stash-entry" data-index="${stash.index}" role="treeitem" tabindex="0">
+                      <span class="codicon codicon-git-commit stash-entry-icon"></span>
+                      <span class="stash-ref">stash@{${stash.index}}</span>
+                      <span class="stash-name" title="${escapeHtml(stash.message)}">${escapeHtml(stash.message || `stash@{${stash.index}}`)}</span>
+                      <span class="stash-date">${formatSavedWorkDate(stash.date)}</span>
+                      <div class="stash-actions">
+                        <button class="icon-btn stash-apply-btn" data-index="${stash.index}" title="Apply"><span class="codicon codicon-run"></span></button>
+                        <button class="icon-btn stash-pop-btn" data-index="${stash.index}" title="Pop"><span class="codicon codicon-reply"></span></button>
+                        <button class="icon-btn stash-drop-btn" data-index="${stash.index}" title="Drop"><span class="codicon codicon-close"></span></button>
+                      </div>
+                    </div>
+                  `,
+                )
+                .join("")}
+            </div>`
+      }
+    </div>
+  `;
 
   document
     .getElementById("btn-stash-push-cp")
@@ -1996,31 +3263,50 @@ function renderStashArea(): void {
       vscode.postMessage({ type: "stash-clear" });
     });
 
-  container.querySelectorAll(".stash-apply-btn").forEach((el) => {
-    el.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const index = parseInt((el as HTMLElement).dataset.index!, 10);
+  container.querySelectorAll(".stash-apply-btn").forEach((element) => {
+    element.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const index = Number((element as HTMLElement).dataset.index);
       vscode.postMessage({ type: "stash-apply", index });
     });
   });
 
-  container.querySelectorAll(".stash-pop-btn").forEach((el) => {
-    el.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const index = parseInt((el as HTMLElement).dataset.index!, 10);
+  container.querySelectorAll(".stash-pop-btn").forEach((element) => {
+    element.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const index = Number((element as HTMLElement).dataset.index);
       vscode.postMessage({ type: "stash-pop", index });
     });
   });
 
-  container.querySelectorAll(".stash-drop-btn").forEach((el) => {
-    el.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const index = parseInt((el as HTMLElement).dataset.index!, 10);
-      vscode.postMessage({ type: "stash-drop", index });
+  container.querySelectorAll(".stash-drop-btn").forEach((element) => {
+    element.addEventListener("click", (event) => {
+      event.stopPropagation();
+      const index = Number((element as HTMLElement).dataset.index);
+      confirmStashDrop(index);
+    });
+  });
+
+  container.querySelectorAll<HTMLElement>(".stash-entry").forEach((element) => {
+    const index = Number(element.dataset.index);
+    element.addEventListener("dblclick", (event) => {
+      if ((event.target as HTMLElement).closest("button")) return;
+      vscode.postMessage({ type: "stash-apply", index });
+    });
+    element.addEventListener("keydown", (event) => {
+      if ((event.target as HTMLElement).closest("button")) return;
+      if (event.key === "Enter") {
+        event.preventDefault();
+        vscode.postMessage({ type: "stash-apply", index });
+      }
+    });
+    element.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      element.focus({ preventScroll: true });
+      showStashContextMenu(event, index);
     });
   });
 }
-
 // ── Operation State Banner ──
 
 function renderOperationBanner(): void {
@@ -2048,13 +3334,15 @@ function renderOperationBanner(): void {
   let buttons = "";
   if (opType === "rebase") {
     buttons = `
-      <button class="op-btn" id="cp-op-continue">Continue</button>
+      ${hasConflicts ? '<span class="op-hint">Resolve all conflicts to continue</span>' : ""}
+      <button class="op-btn" id="cp-op-continue" ${hasConflicts ? "disabled" : ""}>Continue</button>
       <button class="op-btn" id="cp-op-skip">Skip</button>
       <button class="op-btn op-btn-danger" id="cp-op-abort">Abort</button>
     `;
   } else if (opType === "cherry-pick") {
     buttons = `
-      <button class="op-btn" id="cp-op-continue">Continue</button>
+      ${hasConflicts ? '<span class="op-hint">Resolve all conflicts to continue</span>' : ""}
+      <button class="op-btn" id="cp-op-continue" ${hasConflicts ? "disabled" : ""}>Continue</button>
       <button class="op-btn op-btn-danger" id="cp-op-abort">Abort</button>
     `;
   } else if (opType === "merge") {
@@ -2067,7 +3355,7 @@ function renderOperationBanner(): void {
 
   container.innerHTML = `
     <div class="operation-banner op-${opType}">
-      <span class="op-label">⚠ ${label}${detail ? ": " + escapeHtml(detail) : ""} in progress</span>
+      <span class="op-label"><span class="codicon codicon-warning"></span>${label}${detail ? ": " + escapeHtml(detail) : ""} in progress</span>
       <div class="op-actions">${buttons}</div>
     </div>
   `;
@@ -2153,6 +3441,36 @@ function showShelfContextMenu(e: MouseEvent, id: string): void {
   showContextMenu(e.clientX, e.clientY, items, {
     caption: "Shelf",
     branch: id,
+  });
+}
+
+function showStashContextMenu(e: MouseEvent, index: number): void {
+  removeContextMenu();
+  const stash = state.stashes.find((entry) => entry.index === index);
+  const items: MenuItem[] = [
+    { kind: "group", label: "Apply" },
+    {
+      label: "Apply Stash",
+      icon: "↧",
+      action: () => vscode.postMessage({ type: "stash-apply", index }),
+    },
+    {
+      label: "Pop Stash",
+      icon: "↥",
+      action: () => vscode.postMessage({ type: "stash-pop", index }),
+    },
+    { kind: "separator" },
+    { kind: "group", label: "Manage" },
+    {
+      label: "Drop Stash",
+      icon: "✕",
+      danger: true,
+      action: () => confirmStashDrop(index),
+    },
+  ];
+  showContextMenu(e.clientX, e.clientY, items, {
+    caption: `stash@{${index}}`,
+    branch: stash?.message || "Stash",
   });
 }
 

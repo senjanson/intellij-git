@@ -172,7 +172,7 @@ export type ExtensionToWebviewMessage =
       staged: FileChange[];
       unstaged: FileChange[];
     }
-  | { type: "commit-success"; hash?: string }
+  | { type: "commit-success"; hash?: string; preserveDraft?: boolean }
   | { type: "commit-error"; error: string }
   | { type: "loading"; loading: boolean }
   | { type: "error"; message: string }
@@ -564,7 +564,7 @@ export type WebviewToExtensionMessage =
   // ── Ignored files ──
   | { type: "fetch-ignored-files" }
   // ── Rollback dialog ──
-  | { type: "rollback-changes-dialog" }
+  | { type: "rollback-changes-dialog"; paths?: string[] }
   // ── Context menu actions ──
   | { type: "open-file-in-editor"; path: string }
   | { type: "delete-file"; path: string }

@@ -1,6 +1,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import { Changelist } from "../types";
+import { resolveGitDir } from "./GitPaths";
 
 const DEFAULT_CHANGELIST_NAME = "Changes";
 
@@ -14,7 +15,7 @@ export class ChangelistManager {
   private _changelists: Changelist[] = [];
 
   constructor(workspaceRoot: string) {
-    const storeDir = path.join(workspaceRoot, ".git", "intellij-git");
+    const storeDir = path.join(resolveGitDir(workspaceRoot), "intellij-git");
     if (!fs.existsSync(storeDir)) {
       fs.mkdirSync(storeDir, { recursive: true });
     }
@@ -23,19 +24,23 @@ export class ChangelistManager {
     // One-time migration from old location
     const oldDir = path.join(workspaceRoot, ".intellij-git");
     const oldPath = path.join(oldDir, "changelists.json");
+    let migrated = false;
     if (fs.existsSync(oldPath) && !fs.existsSync(this._storePath)) {
       try {
         fs.renameSync(oldPath, this._storePath);
+        migrated = true;
       } catch {
-        /* ignore */
+        // Keep using the legacy store for this session. Never replace valid
+        // user data with an empty default merely because migration failed.
+        this._storePath = oldPath;
       }
     }
-    // Clean up old file regardless of migration outcome
-    if (fs.existsSync(oldPath)) {
-      try { fs.unlinkSync(oldPath); } catch { /* ignore */ }
-    }
-    if (fs.existsSync(oldDir)) {
-      try { fs.rmSync(oldDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    if (migrated && fs.existsSync(oldDir)) {
+      try {
+        fs.rmdirSync(oldDir);
+      } catch {
+        /* keep unrelated legacy contents */
+      }
     }
 
     this._load();

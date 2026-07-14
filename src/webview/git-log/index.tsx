@@ -15,6 +15,25 @@ import {
 
 const vscode = acquireVsCodeApi();
 
+type PersistedLogUiState = {
+  expandedBranchKeys?: Record<string, boolean>;
+  selectedBranch?: string;
+  refsPanelWidth?: number;
+  detailsHeight?: number;
+  compactRefs?: boolean;
+  refsVisible?: boolean;
+  showAuthorColumn?: boolean;
+  showDateColumn?: boolean;
+  authorColumnWidth?: number;
+  dateColumnWidth?: number;
+  fileViewMode?: "tree" | "flat";
+  detailsVisible?: boolean;
+  compareDetailsWidth?: number;
+  compareSplitPercent?: number;
+};
+
+const persistedUiState = (vscode.getState() || {}) as PersistedLogUiState;
+
 // ── State ──
 let state = {
   commits: [] as CommitInfo[],
@@ -23,7 +42,7 @@ let state = {
   currentBranch: "",
   // Latest ahead/behind for the current branch, refreshed independently of
   // `branches-loaded` (e.g. after fetch/pull/push and on a periodic poll).
-  // Status bar prefers this when its `branch` matches `currentBranch`.
+  // Refs tracking badges prefer this when its `branch` matches `currentBranch`.
   statusBarSync: null as
     | { branch: string; ahead: number; behind: number; upstream?: string }
     | null,
@@ -33,6 +52,7 @@ let state = {
   requestedCommitDetailHash: null as string | null,
   filter: { sortOrder: "topo" } as LogFilter,
   loading: false,
+  errorMessage: "",
   hasMore: false,
   branchSearchText: "",
   // New state fields
@@ -40,6 +60,8 @@ let state = {
   selectedIndex: -1,
   branchesContaining: {} as Record<string, string[]>,
   fileViewMode: "tree" as "tree" | "flat",
+  selectedDetailFilePath: "",
+  detailLoading: false,
   fileHistoryMode: false,
   fileHistoryFilePath: "",
   fileHistorySourcePath: "",
@@ -47,6 +69,7 @@ let state = {
   // Additional state for new features
   operationState: { type: "none" } as OperationState,
   conflictFiles: [] as FileChange[],
+  showingConflicts: false,
   stashes: [] as StashEntry[],
   compareHash: null as string | null, // for compare-two-commits
   selectedCommits: new Set<string>(), // multi-select hashes for batch operations
@@ -65,9 +88,18 @@ let state = {
     selectedHash: string | null;
     topFilter: string;
     bottomFilter: string;
+    topUser: string;
+    bottomUser: string;
+    topDate: "" | "today" | "week" | "month";
+    bottomDate: "" | "today" | "week" | "month";
   },
   consoleEntries: [] as ConsoleEntry[],
-  columnWidths: { graph: 80, message: 0, author: 120, date: 100 },
+  columnWidths: {
+    graph: 80,
+    message: 0,
+    author: persistedUiState.authorColumnWidth || 120,
+    date: persistedUiState.dateColumnWidth || 100,
+  },
   searchHighlight: "",
   rebaseEntries: [] as RebaseEntry[],
   rebaseOnto: "",
@@ -82,13 +114,54 @@ let state = {
   cherryHighlightEnabled: false,
   cherryHighlightBranch: "" as string,
   cherryPickedHashes: new Set<string>(),
+  // UI-only state survives webview reloads. IntelliJ restores the branches
+  // tree and splitters, so the log should not jump back to defaults either.
+  expandedBranchKeys: persistedUiState.expandedBranchKeys || {
+    "group:local": true,
+    "group:remote": false,
+    "group:tags": false,
+  },
+  selectedBranch: persistedUiState.selectedBranch || "",
+  refsPanelWidth: persistedUiState.refsPanelWidth || 220,
+  detailsHeight: persistedUiState.detailsHeight || 210,
+  compactRefs: persistedUiState.compactRefs !== false,
+  refsVisible: persistedUiState.refsVisible !== false,
+  showAuthorColumn: persistedUiState.showAuthorColumn !== false,
+  showDateColumn: persistedUiState.showDateColumn !== false,
+  detailsVisible: persistedUiState.detailsVisible !== false,
+  compareDetailsWidth: persistedUiState.compareDetailsWidth || 340,
+  compareSplitPercent: persistedUiState.compareSplitPercent || 50,
+  logScrollTop: 0,
 };
+
+state.fileViewMode = persistedUiState.fileViewMode || "tree";
+
+function persistUiState(): void {
+  vscode.setState({
+    expandedBranchKeys: state.expandedBranchKeys,
+    selectedBranch: state.selectedBranch,
+    refsPanelWidth: state.refsPanelWidth,
+    detailsHeight: state.detailsHeight,
+    compactRefs: state.compactRefs,
+    refsVisible: state.refsVisible,
+    showAuthorColumn: state.showAuthorColumn,
+    showDateColumn: state.showDateColumn,
+    authorColumnWidth: state.columnWidths.author,
+    dateColumnWidth: state.columnWidths.date,
+    fileViewMode: state.fileViewMode,
+    detailsVisible: state.detailsVisible,
+    compareDetailsWidth: state.compareDetailsWidth,
+    compareSplitPercent: state.compareSplitPercent,
+  } satisfies PersistedLogUiState);
+}
 
 // Module-level references for virtual scroll
 let _scrollEl: HTMLElement | null = null;
 let _contentEl: Element | null = null;
 let _lastClickedIndex = -1; // for Shift+click range selection
 let _isDragSelecting = false; // for Cmd+drag multi-select
+let _layoutResizeObserver: ResizeObserver | null = null;
+let _contextMenuReturnFocus: HTMLElement | null = null;
 const ROW_HEIGHT = 22;
 
 // When the bundle is loaded by `CompareBranchesPanel` (an editor-area webview),
@@ -102,6 +175,7 @@ const _isComparePanel = _compareInit !== null;
 
 // ── Init ──
 document.addEventListener("DOMContentLoaded", () => {
+  setupGlobalUiBehavior();
   if (_isComparePanel) {
     // Compare-only init: render shell, ask host for compare data, skip all
     // the bottom-panel fetches (refs/stash/branch-sync) — they don't apply.
@@ -111,26 +185,11 @@ document.addEventListener("DOMContentLoaded", () => {
   }
   render();
   setupFocusTracking();
-  // Capturing listener for avatar load failures — error events don't bubble,
-  // so this is the only way to do delegation for them.
-  document.addEventListener(
-    "error",
-    (e) => {
-      const target = e.target as HTMLElement | null;
-      if (target && (target as HTMLImageElement).tagName === "IMG" && target.classList.contains("author-avatar")) {
-        handleAvatarError(
-          target as HTMLImageElement,
-          (target as HTMLImageElement).dataset.author || "",
-        );
-      }
-    },
-    true,
-  );
   vscode.postMessage({ type: "webview-ready" });
   vscode.postMessage({ type: "fetch-authors" });
   vscode.postMessage({ type: "fetch-operation-state" });
   vscode.postMessage({ type: "fetch-stash-list" });
-  // Initial status bar ahead/behind, then refresh on a 30s poll while mounted.
+  // Initial refs ahead/behind, then refresh on a 30s poll while mounted.
   vscode.postMessage({ type: "fetch-branch-sync" });
   // Pause the poll while the webview is hidden so we don't accumulate stale
   // intervals across show/hide cycles when retainContextWhenHidden=true.
@@ -160,6 +219,7 @@ window.addEventListener("message", (event) => {
   const msg = event.data;
   switch (msg.type) {
     case "git-log-loaded":
+      state.errorMessage = "";
       state.commits = msg.append
         ? [...state.commits, ...msg.commits]
         : msg.commits;
@@ -176,7 +236,7 @@ window.addEventListener("message", (event) => {
       recomputeInCurrentBranch();
       renderBranchTree();
       render();
-      // Re-align the status bar's ahead/behind in case branches list and the
+      // Re-align the refs ahead/behind in case branches list and the
       // fast sync fetcher diverged (e.g. fresh fetch happened in between).
       vscode.postMessage({ type: "fetch-branch-sync" });
       break;
@@ -200,7 +260,7 @@ window.addEventListener("message", (event) => {
           };
         }
       }
-      updateStatusBar();
+      renderBranchTree();
       break;
     }
     case "commit-detail-loaded":
@@ -209,6 +269,8 @@ window.addEventListener("message", (event) => {
       }
       state.selectedCommit = msg.commit;
       state.selectedFiles = msg.files;
+      state.selectedDetailFilePath = "";
+      state.detailLoading = false;
       state.requestedCommitDetailHash = null;
       renderCommitDetail();
       if (
@@ -235,10 +297,20 @@ window.addEventListener("message", (event) => {
       break;
     case "loading":
       state.loading = msg.loading;
+      if (msg.loading) state.errorMessage = "";
       renderLoading();
       break;
     case "error":
+      state.errorMessage = msg.message;
+      if (state.detailLoading) {
+        state.detailLoading = false;
+        state.requestedCommitDetailHash = null;
+        state.pendingAction = null;
+        renderCommitDetail();
+      }
       showError(msg.message);
+      if (state.commits.length === 0) renderCommitList();
+      if (_isComparePanel) render();
       break;
     case "authors-loaded":
       state.authors = msg.authors;
@@ -268,7 +340,7 @@ window.addEventListener("message", (event) => {
     case "operation-state":
       state.operationState = msg.state;
       if (msg.state.type === "none") {
-        state.conflictFiles = [];
+        clearConflictPresentation();
       } else {
         vscode.postMessage({ type: "fetch-conflict-files" });
       }
@@ -276,7 +348,6 @@ window.addEventListener("message", (event) => {
       break;
     case "stash-list-loaded":
       state.stashes = msg.entries;
-      renderStashSection();
       break;
     case "compare-commits-loaded":
       showCompareResult(msg.hash1, msg.hash2, msg.files);
@@ -290,6 +361,10 @@ window.addEventListener("message", (event) => {
         selectedHash: state.compare?.selectedHash ?? null,
         topFilter: state.compare?.topFilter ?? "",
         bottomFilter: state.compare?.bottomFilter ?? "",
+        topUser: state.compare?.topUser ?? "",
+        bottomUser: state.compare?.bottomUser ?? "",
+        topDate: state.compare?.topDate ?? "",
+        bottomDate: state.compare?.bottomDate ?? "",
       };
       // In compare-panel mode the user already lives in this view; in the
       // bottom-panel mode we still flip into the compare tab for compatibility
@@ -298,7 +373,15 @@ window.addEventListener("message", (event) => {
       render();
       break;
     case "conflict-files-loaded":
+      // A conflict fetch can finish after the operation itself has ended. Do
+      // not let that stale response resurrect the conflict detail panel.
+      if (state.operationState.type === "none" || msg.files.length === 0) {
+        clearConflictPresentation();
+        renderOperationBanner();
+        break;
+      }
       state.conflictFiles = msg.files;
+      state.showingConflicts = true;
       renderOperationBanner();
       showConflictFiles(msg.files);
       break;
@@ -335,12 +418,14 @@ window.addEventListener("message", (event) => {
       showGpgConfigInfo(msg.signCommits, msg.signingKey);
       break;
     case "submodules-loaded":
-      renderSubmoduleSection(msg.submodules.length);
-      if (msg.showDialog) showSubmodulesInfo(msg.submodules);
+      if (msg.showDialog || document.getElementById("submodules-dialog")) {
+        showSubmodulesInfo(msg.submodules);
+      }
       break;
     case "worktrees-loaded":
-      renderWorktreeSection(msg.worktrees.length);
-      if (msg.showDialog) showWorktreesInfo(msg.worktrees);
+      if (msg.showDialog || document.getElementById("worktrees-dialog")) {
+        showWorktreesInfo(msg.worktrees);
+      }
       break;
     case "bisect-output":
       showBisectOutput(msg.output);
@@ -404,14 +489,127 @@ window.addEventListener("message", (event) => {
   }
 });
 
+function setupGlobalUiBehavior(): void {
+  const returnFocus = new WeakMap<HTMLElement, HTMLElement>();
+  const observer = new MutationObserver((records) => {
+    for (const record of records) {
+      for (const node of Array.from(record.addedNodes)) {
+        if (!(node instanceof HTMLElement)) continue;
+        const overlays = node.matches(".modal-overlay")
+          ? [node]
+          : Array.from(node.querySelectorAll<HTMLElement>(".modal-overlay"));
+        for (const overlay of overlays) {
+          const previouslyFocused = document.activeElement;
+          if (previouslyFocused instanceof HTMLElement) {
+            returnFocus.set(overlay, previouslyFocused);
+          }
+          const dialog = overlay.querySelector<HTMLElement>(".modal-dialog");
+          if (!dialog) continue;
+          dialog.setAttribute("role", "dialog");
+          dialog.setAttribute("aria-modal", "true");
+          dialog.setAttribute("tabindex", "-1");
+          const title = dialog.querySelector<HTMLElement>(".modal-header > span");
+          if (title && !title.id) {
+            title.id = `dialog-title-${Math.random().toString(36).slice(2)}`;
+            dialog.setAttribute("aria-labelledby", title.id);
+          }
+          dialog
+            .querySelectorAll<HTMLButtonElement>(
+              ".modal-close, button[id^='btn-close']",
+            )
+            .forEach((button) => {
+              if (!button.getAttribute("aria-label")) {
+                button.setAttribute("aria-label", "Close dialog");
+              }
+              if (!button.title) button.title = "Close";
+            });
+          queueMicrotask(() => {
+            const preferred = dialog.querySelector<HTMLElement>(
+              "input:not([disabled]), select:not([disabled]), button.btn-primary:not([disabled]), button:not([disabled])",
+            );
+            (preferred || dialog).focus();
+          });
+        }
+      }
+      for (const node of Array.from(record.removedNodes)) {
+        if (!(node instanceof HTMLElement)) continue;
+        const overlays = node.matches(".modal-overlay")
+          ? [node]
+          : Array.from(node.querySelectorAll<HTMLElement>(".modal-overlay"));
+        for (const overlay of overlays) {
+          const target = returnFocus.get(overlay);
+          if (target?.isConnected) queueMicrotask(() => target.focus());
+        }
+      }
+    }
+  });
+  observer.observe(document.body, { childList: true, subtree: true });
+
+  document.addEventListener("keydown", (event) => {
+    const overlays = Array.from(
+      document.querySelectorAll<HTMLElement>(".modal-overlay"),
+    );
+    const overlay = overlays[overlays.length - 1];
+    if (!overlay) {
+      if (event.key === "Escape") {
+        const savedFilters = document.getElementById("saved-filters-list");
+        if (savedFilters?.style.display === "block") {
+          savedFilters.style.display = "none";
+          event.preventDefault();
+        }
+      }
+      return;
+    }
+
+    if (event.key === "Escape") {
+      const closeButton = overlay.querySelector<HTMLElement>(
+        ".modal-close, [id^='btn-cancel'], [id^='btn-close']",
+      );
+      if (closeButton) closeButton.click();
+      else overlay.remove();
+      if (overlay.id === "remote-dialog") state.remotesDialogOpen = false;
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+
+    if (event.key !== "Tab") return;
+    const focusable = Array.from(
+      overlay.querySelectorAll<HTMLElement>(
+        "button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])",
+      ),
+    ).filter((element) => element.offsetParent !== null);
+    if (focusable.length === 0) {
+      event.preventDefault();
+      return;
+    }
+    const current = focusable.indexOf(document.activeElement as HTMLElement);
+    if (event.shiftKey && current <= 0) {
+      focusable[focusable.length - 1].focus();
+      event.preventDefault();
+    } else if (!event.shiftKey && current === focusable.length - 1) {
+      focusable[0].focus();
+      event.preventDefault();
+    }
+  });
+
+  document.addEventListener("click", (event) => {
+    const overlay = event.target as HTMLElement | null;
+    if (!overlay?.classList.contains("modal-overlay")) return;
+    overlay
+      .querySelector<HTMLElement>(".modal-close, [id^='btn-cancel'], [id^='btn-close']")
+      ?.click();
+  });
+}
+
 // ── Graph Colors (calm, low-saturation lane palette) ──
 const GRAPH_COLORS = [
-  "#5e9bd6", // blue
-  "#73be73", // green
-  "#cfa45f", // amber
-  "#b18cd6", // purple
-  "#5fb8b3", // teal
-  "#d6636b", // red
+  "var(--ig-lane-1)",
+  "var(--ig-lane-2)",
+  "var(--ig-lane-3)",
+  "var(--ig-lane-4)",
+  "var(--ig-lane-5)",
+  "var(--ig-lane-6)",
 ];
 
 // ── Render ──
@@ -425,11 +623,10 @@ function render(): void {
     renderBranchTree();
     renderVisible();
     renderCommitDetail();
-    updateStatusBar();
     return;
   }
   // Clean up any leftover context menus from previous renders
-  document.querySelectorAll(".context-menu").forEach((el) => el.remove());
+  if (document.querySelector(".context-menu")) removeContextMenu();
   const root = document.getElementById("root")!;
 
   // Compare-panel mode: editor-area webview, no Refs / Log / status bar.
@@ -438,75 +635,46 @@ function render(): void {
     return;
   }
 
+  const renderedDetailsHeight = getRenderedDetailsHeight();
+  const renderedRefsWidth = Math.min(
+    state.refsPanelWidth,
+    Math.max(148, window.innerWidth - 300),
+  );
+
   root.innerHTML = `
     <div class="toolwindow-shell">
-      <div class="toolwindow-header">
-        <div class="toolwindow-tabs">
-          <button class="header-tab active">Git</button>
-          <div class="header-divider"></div>
-          <button class="header-subtab ${state.activeTab === "log" ? "active" : ""}" id="tab-log">Log</button>
-          <button class="header-subtab ${state.activeTab === "console" ? "active" : ""}" id="tab-console">Console</button>
-          ${
-            state.compare
-              ? `<button class="header-subtab compare-tab ${state.activeTab === "compare" ? "active" : ""}" id="tab-compare" title="${escapeHtml(`Compare: ${state.compare.branch} ↔ ${state.compare.otherBranch}`)}">
-                   <span class="codicon codicon-git-compare"></span>
-                   <span class="compare-tab-label">${escapeHtml(state.compare.branch)} ↔ ${escapeHtml(state.compare.otherBranch)}</span>
-                   <span class="compare-tab-close codicon codicon-close" id="tab-compare-close" title="Close compare"></span>
-                 </button>`
-              : ""
-          }
-        </div>
-        <div class="toolwindow-actions">
-          <button class="icon-btn header-icon-btn" title="Toggle Details">
-            <span class="codicon codicon-layout-sidebar-right-off"></span>
-          </button>
-          <button class="icon-btn header-icon-btn" title="Settings">
-            <span class="codicon codicon-gear"></span>
-          </button>
-          <button class="icon-btn header-icon-btn" title="Maximize">
-            <span class="codicon codicon-screen-full"></span>
-          </button>
-          <button class="icon-btn header-icon-btn" title="Close">
-            <span class="codicon codicon-close"></span>
-          </button>
-        </div>
-      </div>
-      <div class="git-log-container">
-        <div class="branch-panel" id="branch-panel">
-          <div class="panel-header panel-header-with-title">
-            <div class="panel-title-row">
-              <span class="panel-title">Refs</span>
-              <span class="panel-subtitle">${escapeHtml(getPanelSubtitle())}</span>
+      <div class="git-log-container main-log-layout ${state.refsVisible && !state.fileHistoryMode ? "" : "refs-hidden"} ${state.fileHistoryMode ? "file-history-layout" : ""}">
+        <aside class="branch-panel" id="branch-panel" style="width:${renderedRefsWidth}px;min-width:${renderedRefsWidth}px;max-width:${renderedRefsWidth}px">
+          <div class="refs-toolbar" title="${escapeHtml(getPanelSubtitle())}">
+            <span class="refs-caption">Refs</span>
+            <div class="refs-search-wrap">
+              <span class="codicon codicon-search"></span>
+              <input type="text" class="refs-search" id="branch-search"
+                aria-label="Search branches and tags" placeholder="Search" value="${escapeHtml(state.branchSearchText)}">
             </div>
-            <input type="text" class="search-input" id="branch-search"
-              placeholder="Filter branches and tags" value="${escapeHtml(state.branchSearchText)}">
           </div>
-          <div class="branch-tree" id="branch-tree"></div>
-          <div id="stash-section"></div>
-          <div id="worktree-section"></div>
-          <div id="submodule-section"></div>
-        </div>
-        <div class="resize-handle" id="resize-left"></div>
-        ${
-          state.activeTab === "compare" && state.compare
-            ? renderComparePanel(state.compare)
-            : `<div class="commit-list-panel">
+          <div class="branch-tree" id="branch-tree" role="tree" aria-label="Git references"></div>
+        </aside>
+        <div class="resize-handle" id="resize-left" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Resize refs panel" aria-valuemin="148" aria-valuemax="${Math.max(148, Math.min(420, window.innerWidth - 300))}" aria-valuenow="${Math.round(renderedRefsWidth)}"></div>
+        <main class="log-main">
+          ${state.activeTab === "log" ? renderFilterToolbar() : renderAuxToolbar()}
           <div id="operation-banner"></div>
-          ${renderFilterToolbar()}
-          <div class="commit-list" id="commit-list"></div>
-        </div>`
-        }
-        <div class="resize-handle" id="resize-right"></div>
-        <div class="detail-panel" id="detail-panel">
-          <div id="commit-detail" class="commit-detail">
-            <div class="empty-state">
-              <div class="empty-state-icon codicon codicon-git-commit"></div>
-              <div>Select a commit to inspect details</div>
-            </div>
+          <div class="log-primary">
+            ${
+              state.activeTab === "compare" && state.compare
+                ? renderComparePanel(state.compare)
+                : `<div class="commit-list-panel">
+                    <div class="commit-list" id="commit-list"></div>
+                  </div>`
+            }
           </div>
-        </div>
+          <div class="details-resize-handle ${(state.selectedCommit || state.showingConflicts) && state.detailsVisible && state.activeTab !== "console" ? "" : "hidden"}" id="resize-details" role="separator" tabindex="0" aria-orientation="horizontal" aria-label="Resize commit details" aria-valuemin="${getDetailsHeightBounds().min}" aria-valuemax="${getDetailsHeightBounds().max}" aria-valuenow="${Math.round(renderedDetailsHeight)}"></div>
+          <section class="detail-panel main-detail ${(state.selectedCommit || state.showingConflicts) && state.detailsVisible && state.activeTab !== "console" ? "" : "is-empty"}" id="detail-panel"
+            style="height:${renderedDetailsHeight}px;min-height:${renderedDetailsHeight}px;max-height:${renderedDetailsHeight}px">
+            <div id="commit-detail" class="commit-detail"></div>
+          </section>
+        </main>
       </div>
-      ${renderStatusBar()}
     </div>
   `;
 
@@ -514,164 +682,25 @@ function render(): void {
   renderBranchTree();
   if (state.activeTab === "compare" && state.compare) {
     setupCompareHandlers();
+  } else if (state.activeTab === "console") {
+    renderConsoleTab();
   } else {
     renderCommitList();
   }
+  if (state.activeTab === "log") setupFilterHandlers();
   setupResizeHandles();
+  setupResponsiveLayout();
   renderOperationBanner();
-  renderStashSection();
-  renderWorktreeSection();
-  renderSubmoduleSection();
-  setupTabHandlers();
-  setupHeaderButtons();
-  setupStatusBarHandlers();
-  if (state.activeTab === "console") renderConsoleTab();
+  setupAuxToolbarHandlers();
   if (
     state.selectedCommit &&
-    state.commits.some((commit) => commit.hash === state.selectedCommit?.hash)
+    Boolean(findCommitByHash(state.selectedCommit.hash))
   ) {
     renderCommitDetail();
+  } else if (state.showingConflicts && state.conflictFiles.length > 0) {
+    showConflictFiles(state.conflictFiles);
   }
-}
-
-// Single source of truth for the status bar's ahead/behind counts.
-// Prefers `state.statusBarSync` when it matches the current branch — the
-// dedicated fetcher is refreshed after every remote op and on a 30s poll,
-// so it's fresher than `state.branches[]`.
-function getStatusBarCounts(): { ahead: number; behind: number } {
-  const branchName = state.currentBranch;
-  if (
-    state.statusBarSync &&
-    branchName &&
-    state.statusBarSync.branch === branchName
-  ) {
-    return {
-      ahead: state.statusBarSync.ahead,
-      behind: state.statusBarSync.behind,
-    };
-  }
-  const branchInfo = state.branches.find((b) => b.name === branchName);
-  return {
-    ahead: branchInfo?.ahead || 0,
-    behind: branchInfo?.behind || 0,
-  };
-}
-
-function renderStatusBar(): string {
-  const branchName = state.currentBranch || "—";
-  const { ahead, behind } = getStatusBarCounts();
-  const aheadCls = ahead > 0 ? "status-ahead has" : "status-ahead";
-  const behindCls = behind > 0 ? "status-behind has" : "status-behind";
-  const hash = state.selectedCommit?.shortHash || "";
-  const commitCount = state.commits.length;
-
-  return `
-    <div class="status-bar">
-      <span class="status-branch" title="Current branch">
-        <span class="codicon codicon-git-branch"></span>${escapeHtml(branchName)}
-      </span>
-      <span class="${aheadCls}" title="Ahead of upstream">↑ ${ahead}</span>
-      <span class="${behindCls}" title="Behind upstream">↓ ${behind}</span>
-      <span class="status-divider">·</span>
-      <span title="Total commits in view">${commitCount} commits</span>
-      <span class="status-spacer"></span>
-      ${hash ? `<span class="status-hash" id="status-hash" title="Click to copy hash">${escapeHtml(hash)}</span><span class="status-divider">·</span>` : ""}
-      <span>UTF-8</span>
-    </div>
-  `;
-}
-
-function renderActionToolbar(): string {
-  return `
-    <div class="action-toolbar">
-      <div class="action-group">
-        <button class="action-btn" id="btn-quick-fetch" title="Fetch All Remotes (⌘T)">
-          <span class="codicon codicon-cloud-download"></span>
-          <span class="action-btn-label">Fetch</span>
-        </button>
-        <button class="action-btn" id="btn-quick-pull" title="Pull Current Branch (⌘⇧A)">
-          <span class="codicon codicon-arrow-down"></span>
-          <span class="action-btn-label">Pull</span>
-        </button>
-        <button class="action-btn" id="btn-quick-push" title="Push Current Branch (⌘⇧K)">
-          <span class="codicon codicon-arrow-up"></span>
-          <span class="action-btn-label">Push</span>
-        </button>
-        <button class="action-btn" id="btn-manage-remotes" title="Manage Remotes">
-          <span class="codicon codicon-cloud"></span>
-          <span class="action-btn-label">Remotes</span>
-        </button>
-      </div>
-      <div class="action-separator"></div>
-      <div class="action-group">
-        <button class="action-btn" id="btn-new-branch" title="New Branch">
-          <span class="codicon codicon-git-branch"></span>
-          <span class="action-btn-label">Branch</span>
-        </button>
-        <button class="action-btn" id="btn-toolbar-merge" title="Merge Branch">
-          <span class="codicon codicon-git-merge"></span>
-          <span class="action-btn-label">Merge</span>
-        </button>
-      </div>
-      <div class="action-separator"></div>
-      <div class="action-group">
-        <button class="action-btn" id="btn-toolbar-stash" title="Stash Changes (⌘⌥S)">
-          <span class="codicon codicon-archive"></span>
-          <span class="action-btn-label">Stash</span>
-        </button>
-        <button class="icon-btn ${state.cherryHighlightEnabled ? "active" : ""}" id="btn-toolbar-cherry" title="Highlight Cherry-Picked Commits">
-          <span class="codicon codicon-git-compare"></span>
-        </button>
-      </div>
-      <div style="flex:1"></div>
-      <div class="action-group">
-        <button class="icon-btn" id="btn-toolbar-refresh" title="Refresh (⌘⇧R)">
-          <span class="codicon codicon-refresh"></span>
-        </button>
-      </div>
-    </div>
-  `;
-}
-
-function setupActionToolbarHandlers(): void {
-  document.getElementById("btn-quick-fetch")?.addEventListener("click", () => {
-    vscode.postMessage({ type: "quick-fetch" });
-  });
-  document.getElementById("btn-quick-pull")?.addEventListener("click", () => {
-    vscode.postMessage({ type: "quick-pull" });
-  });
-  document.getElementById("btn-quick-push")?.addEventListener("click", () => {
-    vscode.postMessage({ type: "quick-push" });
-  });
-  document.getElementById("btn-manage-remotes")?.addEventListener("click", () => {
-    state.remotesDialogOpen = true;
-    vscode.postMessage({ type: "fetch-remotes" });
-  });
-  document.getElementById("btn-new-branch")?.addEventListener("click", () => {
-    vscode.postMessage({ type: "create-branch-dialog" });
-  });
-  document.getElementById("btn-toolbar-merge")?.addEventListener("click", () => {
-    showMergeBranchPicker();
-  });
-  document.getElementById("btn-toolbar-stash")?.addEventListener("click", () => {
-    vscode.postMessage({ type: "stash-all-dialog" });
-  });
-  document.getElementById("btn-toolbar-cherry")?.addEventListener("click", () => {
-    if (state.cherryHighlightEnabled) {
-      state.cherryHighlightEnabled = false;
-      state.cherryPickedHashes.clear();
-      renderCommitList();
-    } else {
-      showCherryBranchPicker(state.branches.map((b) => b.name));
-    }
-  });
-  document.getElementById("btn-toolbar-refresh")?.addEventListener("click", () => {
-    if (state.fileHistoryMode) {
-      refreshFileHistoryView();
-      return;
-    }
-    vscode.postMessage({ type: "refresh" });
-  });
+  renderLoading();
 }
 
 function refreshFileHistoryView(): void {
@@ -696,29 +725,34 @@ function refreshFileHistoryView(): void {
 function renderFilterToolbar(): string {
   if (state.fileHistoryMode) {
     return `
-      <div class="filter-toolbar">
+      <div class="filter-toolbar" role="toolbar" aria-label="File history toolbar">
         <div class="file-history-banner">
-          <span>History for: <strong>${escapeHtml(state.fileHistoryFilePath)}</strong></span>
-          <button class="btn-link" id="btn-exit-file-history">× Exit File History</button>
+          <span class="codicon codicon-history" aria-hidden="true"></span>
+          <span class="file-history-title">History for <strong>${escapeHtml(state.fileHistoryFilePath)}</strong></span>
+          <button class="btn-link" id="btn-exit-file-history">Back to Log</button>
+          <button class="icon-btn" id="btn-refresh" title="Refresh"><span class="codicon codicon-refresh"></span></button>
+          <button class="icon-btn" id="btn-more-actions" title="More Actions" aria-haspopup="menu" aria-expanded="false"><span class="codicon codicon-ellipsis"></span></button>
         </div>
       </div>
     `;
   }
   const f = state.filter;
   return `
-    <div class="filter-toolbar">
-      <div class="filter-group">
-        <input type="text" class="search-input filter-search" id="text-filter"
-          placeholder="Text or hash" value="${escapeHtml(state.filter.text || "")}">
-        <button class="filter-btn ${state.filter.textRegex ? "active" : ""}"
-          id="btn-regex" title="Regex">.*</button>
-        <button class="filter-btn ${state.filter.textCaseSensitive ? "active" : ""}"
-          id="btn-case" title="Case Sensitive">Cc</button>
+    <div class="filter-toolbar" role="toolbar" aria-label="Git log toolbar">
+      <div class="text-filter-control">
+        <span class="codicon codicon-search"></span>
+        <input type="text" class="text-filter-input" id="text-filter"
+          aria-label="Filter commits by text or hash" placeholder="Text or hash" value="${escapeHtml(state.filter.text || "")}">
+        <button class="text-option-btn ${state.filter.textRegex ? "active" : ""}"
+          id="btn-regex" title="Regular expression" aria-pressed="${Boolean(state.filter.textRegex)}">.*</button>
+        <button class="text-option-btn ${state.filter.textCaseSensitive ? "active" : ""}"
+          id="btn-case" title="Match case" aria-pressed="${Boolean(state.filter.textCaseSensitive)}">Aa</button>
       </div>
-      <div class="filter-group">
-        <div class="filter-chip ${f.branch ? "active" : ""}">
+      <div class="filter-popup-strip">
+        <label class="filter-popup-control ${f.branch ? "active" : ""}">
+          <span class="filter-control-label">Branch</span>
           <select class="filter-select" id="branch-filter">
-            <option value="">All Branches</option>
+            <option value="">All</option>
             <option value="HEAD" ${state.filter.branch === "HEAD" ? "selected" : ""}>HEAD</option>
             ${state.branches
               .map(
@@ -727,11 +761,11 @@ function renderFilterToolbar(): string {
               )
               .join("")}
           </select>
-          ${f.branch ? `<button class="filter-chip-clear" id="btn-clear-branch" title="Clear branch filter"><span class="codicon codicon-close"></span></button>` : ""}
-        </div>
-        <div class="filter-chip ${f.author ? "active" : ""}">
+        </label>
+        <label class="filter-popup-control ${f.author ? "active" : ""}">
+          <span class="filter-control-label">User</span>
           <select class="filter-select" id="user-filter">
-            <option value="">All Users</option>
+            <option value="">All</option>
             ${state.authors
               .map(
                 (a) =>
@@ -739,44 +773,175 @@ function renderFilterToolbar(): string {
               )
               .join("")}
           </select>
-          ${f.author ? `<button class="filter-chip-clear" id="btn-clear-author" title="Clear user filter"><span class="codicon codicon-close"></span></button>` : ""}
-        </div>
-        <div class="filter-chip ${f.dateFrom ? "active" : ""}">
+        </label>
+        <label class="filter-popup-control ${f.dateFrom ? "active" : ""}">
+          <span class="filter-control-label">Date</span>
           <select class="filter-select" id="date-filter">
-            <option value="">All Dates</option>
-            <option value="today">Today</option>
-            <option value="week">This Week</option>
-            <option value="month">This Month</option>
+            <option value="" ${!f.dateFrom ? "selected" : ""}>Any</option>
+            <option value="today" ${getDateFilterPreset(f.dateFrom) === "today" ? "selected" : ""}>Today</option>
+            <option value="week" ${getDateFilterPreset(f.dateFrom) === "week" ? "selected" : ""}>This Week</option>
+            <option value="month" ${getDateFilterPreset(f.dateFrom) === "month" ? "selected" : ""}>This Month</option>
           </select>
-          ${f.dateFrom ? `<button class="filter-chip-clear" id="btn-clear-date" title="Clear date filter"><span class="codicon codicon-close"></span></button>` : ""}
-        </div>
-      </div>
-      <div class="filter-group">
-        <input type="text" class="search-input filter-search" id="paths-filter"
-          placeholder="File path..." value="${escapeHtml((state.filter.paths && state.filter.paths[0]) || "")}">
+        </label>
+        <label class="filter-popup-control path-control ${f.paths?.length ? "active" : ""}">
+          <span class="filter-control-label">Path</span>
+          <input type="text" class="path-filter-input" id="paths-filter"
+            aria-label="Filter commits by path" placeholder="All" value="${escapeHtml((state.filter.paths && state.filter.paths[0]) || "")}">
+        </label>
       </div>
       <div class="filter-actions">
-        <span class="toolbar-separator"></span>
-        <button class="filter-btn ${state.filter.sortOrder === "date" ? "active" : ""}"
-          id="btn-sort" title="Toggle sort: ${state.filter.sortOrder === "date" ? "Date Order" : "Topo Order"}"><span class="codicon codicon-arrow-swap"></span></button>
-        <button class="icon-btn" id="btn-go-to-hash" title="Go to Hash"><span class="codicon codicon-arrow-right"></span></button>
-        <button class="icon-btn" id="btn-save-filter" title="Save Current Filter"><span class="codicon codicon-save"></span></button>
-        <button class="icon-btn" id="btn-load-filter" title="Load Saved Filter"><span class="codicon codicon-list-selection"></span></button>
-        <button class="icon-btn ${state.cherryHighlightEnabled ? "active" : ""}" id="btn-cherry-highlight" title="Highlight Cherry-Picked Commits"><span class="codicon codicon-git-compare"></span></button>
-        <span class="toolbar-separator"></span>
+        ${hasActiveLogFilter() ? `<button class="icon-btn" id="btn-clear-filters" title="Clear All Filters"><span class="codicon codicon-filter-filled"></span></button>` : ""}
+        <button class="icon-btn compact-filter-btn" id="btn-compact-filters" title="Edit Filters" aria-label="Edit branch, user, date, and path filters" aria-haspopup="dialog" aria-expanded="false"><span class="codicon codicon-filter"></span></button>
+        <button class="icon-btn ${state.refsVisible ? "active" : ""}" id="btn-toggle-refs" title="${state.refsVisible ? "Hide" : "Show"} Refs" aria-pressed="${state.refsVisible}"><span class="codicon codicon-git-branch"></span></button>
         <button class="icon-btn" id="btn-refresh" title="Refresh"><span class="codicon codicon-refresh"></span></button>
+        <button class="icon-btn" id="btn-presentation" title="Presentation Settings" aria-haspopup="menu" aria-expanded="false"><span class="codicon codicon-settings-gear"></span></button>
+        <button class="icon-btn" id="btn-more-actions" title="More Actions" aria-haspopup="menu" aria-expanded="false"><span class="codicon codicon-ellipsis"></span></button>
       </div>
       <div id="saved-filters-list" style="display:none;position:absolute;right:0;top:100%;background:var(--vscode-dropdown-background);border:1px solid var(--vscode-dropdown-border);z-index:100;min-width:200px;box-shadow:0 2px 8px rgba(0,0,0,0.3)"></div>
     </div>
   `;
 }
 
+function renderAuxToolbar(): string {
+  const title = state.activeTab === "console"
+    ? "Git Console"
+    : state.compare
+      ? `${state.compare.branch} ↔ ${state.compare.otherBranch}`
+      : "Git Log";
+  return `
+    <div class="filter-toolbar aux-toolbar" role="toolbar" aria-label="Git log view toolbar">
+      <button class="icon-btn" id="btn-back-log" title="Back to Log"><span class="codicon codicon-arrow-left"></span></button>
+      <span class="aux-toolbar-title">${escapeHtml(title)}</span>
+      <span class="aux-toolbar-spacer"></span>
+      <button class="icon-btn ${state.refsVisible ? "active" : ""}" id="btn-toggle-refs" title="${state.refsVisible ? "Hide" : "Show"} Refs" aria-pressed="${state.refsVisible}"><span class="codicon codicon-git-branch"></span></button>
+      <button class="icon-btn" id="btn-aux-refresh" title="Refresh"><span class="codicon codicon-refresh"></span></button>
+      <button class="icon-btn" id="btn-more-actions" title="More Actions" aria-haspopup="menu" aria-expanded="false"><span class="codicon codicon-ellipsis"></span></button>
+    </div>
+  `;
+}
+
+function hasActiveLogFilter(): boolean {
+  return Boolean(
+    state.filter.branch ||
+      state.filter.author ||
+      state.filter.text ||
+      state.filter.dateFrom ||
+      state.filter.dateTo ||
+      state.filter.paths?.length,
+  );
+}
+
+function getDateFilterPreset(
+  dateFrom?: string,
+): "" | "today" | "week" | "month" {
+  if (!dateFrom) return "";
+  const from = new Date(dateFrom);
+  const now = new Date();
+  const days = Math.max(0, (now.getTime() - from.getTime()) / 86400000);
+  if (days < 1.5) return "today";
+  if (days < 9) return "week";
+  return "month";
+}
+
+function datePresetToIso(value: "" | "today" | "week" | "month"): string | undefined {
+  if (!value) return undefined;
+  const date = new Date();
+  if (value === "today") {
+    return new Date(date.getFullYear(), date.getMonth(), date.getDate()).toISOString();
+  }
+  if (value === "week") date.setDate(date.getDate() - 7);
+  else date.setMonth(date.getMonth() - 1);
+  return date.toISOString();
+}
+
+function showLogFiltersDialog(): void {
+  const trigger = document.getElementById("btn-compact-filters");
+  trigger?.setAttribute("aria-expanded", "true");
+  const overlay = document.createElement("div");
+  overlay.className = "modal-overlay";
+  const datePreset = getDateFilterPreset(state.filter.dateFrom);
+  overlay.innerHTML = `
+    <div class="modal-dialog" style="width:460px;max-width:calc(100vw - 24px)">
+      <div class="modal-header"><span>Git Log Filters</span><button class="modal-close" id="btn-close-log-filters">×</button></div>
+      <div class="modal-body"><div class="dialog-stack">
+        <div><label class="dialog-label" for="dialog-branch-filter">Branch</label><select class="dialog-input" id="dialog-branch-filter"><option value="">All Branches</option><option value="HEAD" ${state.filter.branch === "HEAD" ? "selected" : ""}>HEAD</option>${state.branches.map((branch) => `<option value="${escapeHtml(branch.name)}" ${state.filter.branch === branch.name ? "selected" : ""}>${escapeHtml(branch.name)}</option>`).join("")}</select></div>
+        <div class="dialog-cols">
+          <div class="dialog-col"><label class="dialog-label" for="dialog-user-filter">User</label><select class="dialog-input" id="dialog-user-filter"><option value="">All Users</option>${state.authors.map((author) => `<option value="${escapeHtml(author)}" ${state.filter.author === author ? "selected" : ""}>${escapeHtml(author)}</option>`).join("")}</select></div>
+          <div class="dialog-col"><label class="dialog-label" for="dialog-date-filter">Date</label><select class="dialog-input" id="dialog-date-filter"><option value="" ${!datePreset ? "selected" : ""}>Any Time</option><option value="today" ${datePreset === "today" ? "selected" : ""}>Today</option><option value="week" ${datePreset === "week" ? "selected" : ""}>This Week</option><option value="month" ${datePreset === "month" ? "selected" : ""}>This Month</option></select></div>
+        </div>
+        <div><label class="dialog-label" for="dialog-path-filter">Path</label><input class="dialog-input" id="dialog-path-filter" value="${escapeHtml(state.filter.paths?.[0] || "")}" placeholder="Repository-relative path"></div>
+      </div></div>
+      <div class="modal-footer"><button class="btn" id="btn-clear-log-filter-dialog" style="margin-right:auto">Clear All</button><button class="btn btn-primary" id="btn-apply-log-filters">Apply</button><button class="btn" id="btn-cancel-log-filters">Cancel</button></div>
+    </div>`;
+  document.body.appendChild(overlay);
+  const close = () => {
+    trigger?.setAttribute("aria-expanded", "false");
+    overlay.remove();
+  };
+  overlay.querySelector("#btn-close-log-filters")?.addEventListener("click", close);
+  overlay.querySelector("#btn-cancel-log-filters")?.addEventListener("click", close);
+  overlay.querySelector("#btn-clear-log-filter-dialog")?.addEventListener("click", () => {
+    state.filter = { sortOrder: state.filter.sortOrder || "topo" };
+    vscode.postMessage({ type: "fetch-log", filter: state.filter });
+    close();
+    render();
+  });
+  overlay.querySelector("#btn-apply-log-filters")?.addEventListener("click", () => {
+    const branch = (overlay.querySelector("#dialog-branch-filter") as HTMLSelectElement).value;
+    const author = (overlay.querySelector("#dialog-user-filter") as HTMLSelectElement).value;
+    const date = (overlay.querySelector("#dialog-date-filter") as HTMLSelectElement).value as "" | "today" | "week" | "month";
+    const path = (overlay.querySelector("#dialog-path-filter") as HTMLInputElement).value.trim();
+    state.filter.branch = branch || undefined;
+    state.filter.author = author || undefined;
+    state.filter.dateFrom = datePresetToIso(date);
+    state.filter.dateTo = undefined;
+    state.filter.paths = path ? [path] : undefined;
+    vscode.postMessage({ type: "fetch-log", filter: state.filter });
+    close();
+    render();
+  });
+}
+
 function renderCommitList(): void {
   const container = document.getElementById("commit-list");
   if (!container) return;
 
-  if (state.commits.length === 0 && !state.loading) {
-    container.innerHTML = '<div class="empty-state">No commits found</div>';
+  if (state.commits.length === 0) {
+    if (state.loading) {
+      container.innerHTML = `
+        <div class="log-state-view" role="status" aria-live="polite">
+          <span class="state-spinner" aria-hidden="true"></span>
+          <span>Loading Git history…</span>
+        </div>`;
+      return;
+    }
+    if (state.errorMessage) {
+      container.innerHTML = `
+        <div class="log-state-view log-error-state" role="alert">
+          <span class="codicon codicon-error" aria-hidden="true"></span>
+          <strong>Could not load Git history</strong>
+          <span>${escapeHtml(state.errorMessage)}</span>
+          <button class="btn" id="btn-retry-log">Retry</button>
+        </div>`;
+      document.getElementById("btn-retry-log")?.addEventListener("click", () => {
+        state.errorMessage = "";
+        vscode.postMessage({ type: "fetch-log", filter: state.filter });
+      });
+      return;
+    }
+    container.innerHTML = `
+      <div class="log-state-view" role="status">
+        <span class="codicon codicon-git-commit" aria-hidden="true"></span>
+        <strong>${hasActiveLogFilter() ? "No commits match the current filters" : "No commits in this repository"}</strong>
+        ${hasActiveLogFilter() ? '<button class="btn" id="btn-empty-clear-filters">Clear Filters</button>' : ""}
+      </div>`;
+    document
+      .getElementById("btn-empty-clear-filters")
+      ?.addEventListener("click", () => {
+        state.filter = { sortOrder: state.filter.sortOrder || "topo" };
+        vscode.postMessage({ type: "fetch-log", filter: state.filter });
+        render();
+      });
     return;
   }
 
@@ -785,15 +950,11 @@ function renderCommitList(): void {
     state.commits.length * ROW_HEIGHT + (state.hasMore ? 36 : 0);
   container.innerHTML = `
     <div class="commit-list-header">
-      <div class="col-graph">Graph</div>
-      <div class="col-message">Message</div>
-      <div class="col-resizer" data-col="message"></div>
-      <div class="col-author" style="width:${state.columnWidths.author}px;min-width:${state.columnWidths.author}px">Author</div>
-      <div class="col-resizer" data-col="author"></div>
-      <div class="col-date" style="width:${state.columnWidths.date}px;min-width:${state.columnWidths.date}px">Date</div>
-      <div class="col-resizer" data-col="date"></div>
+      <div class="col-subject">Subject</div>
+      ${state.showAuthorColumn ? `<div class="col-author" style="width:${state.columnWidths.author}px;min-width:${state.columnWidths.author}px">Author</div><div class="col-resizer" data-col="author"></div>` : ""}
+      ${state.showDateColumn ? `<div class="col-date" style="width:${state.columnWidths.date}px;min-width:${state.columnWidths.date}px">Date</div><div class="col-resizer" data-col="date"></div>` : ""}
     </div>
-    <div class="virtual-scroll" id="virtual-scroll" tabindex="0" style="height: calc(100% - 22px); overflow-y: auto;">
+    <div class="virtual-scroll" id="virtual-scroll" tabindex="0" role="listbox" aria-label="Git commits" aria-multiselectable="true"${state.selectedCommit ? ` aria-activedescendant="commit-row-${escapeHtml(state.selectedCommit.hash)}"` : ""} style="height: calc(100% - 22px); overflow-y: auto;">
       <div class="scroll-content" style="height: ${totalHeight}px; position: relative;">
       </div>
     </div>
@@ -801,35 +962,55 @@ function renderCommitList(): void {
 
   _scrollEl = document.getElementById("virtual-scroll")!;
   _contentEl = _scrollEl.querySelector(".scroll-content")!;
+  _scrollEl.scrollTop = Math.max(0, state.logScrollTop);
 
-  _scrollEl.addEventListener("scroll", () => renderVisible());
+  _scrollEl.addEventListener("scroll", () => {
+    state.logScrollTop = _scrollEl?.scrollTop || 0;
+    renderVisible();
+  });
 
   // Keyboard navigation
   _scrollEl.addEventListener("keydown", (e: KeyboardEvent) => {
-    if (e.key === "ArrowDown") {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
-      const newIdx = Math.min(
-        state.selectedIndex + 1,
-        state.commits.length - 1,
-      );
-      if (newIdx >= 0 && newIdx !== state.selectedIndex) {
-        selectCommit(state.commits[newIdx].hash);
-        ensureRowVisible(newIdx);
+      const delta = e.key === "ArrowDown" ? 1 : -1;
+      const start = state.selectedIndex < 0 ? (delta > 0 ? -1 : state.commits.length) : state.selectedIndex;
+      const newIdx = Math.max(0, Math.min(state.commits.length - 1, start + delta));
+      if (e.shiftKey && state.selectedIndex >= 0) {
+        state.selectedCommits.add(state.commits[state.selectedIndex].hash);
+        state.selectedCommits.add(state.commits[newIdx].hash);
+      } else if (!e.metaKey && !e.ctrlKey) {
+        state.selectedCommits.clear();
       }
-    } else if (e.key === "ArrowUp") {
+      selectCommit(state.commits[newIdx].hash);
+      ensureRowVisible(newIdx);
+      updateMultiSelectVisuals();
+    } else if (e.key === "Home" || e.key === "End") {
       e.preventDefault();
-      const newIdx = Math.max(state.selectedIndex - 1, 0);
-      if (state.commits.length > 0 && newIdx !== state.selectedIndex) {
-        selectCommit(state.commits[newIdx].hash);
-        ensureRowVisible(newIdx);
-      }
+      const newIdx = e.key === "Home" ? 0 : state.commits.length - 1;
+      state.selectedCommits.clear();
+      selectCommit(state.commits[newIdx].hash);
+      ensureRowVisible(newIdx);
+    } else if (e.key === "PageDown" || e.key === "PageUp") {
+      e.preventDefault();
+      const visibleRows = Math.max(1, Math.floor(_scrollEl!.clientHeight / ROW_HEIGHT) - 1);
+      const delta = e.key === "PageDown" ? visibleRows : -visibleRows;
+      const newIdx = Math.max(0, Math.min(state.commits.length - 1, Math.max(0, state.selectedIndex) + delta));
+      state.selectedCommits.clear();
+      selectCommit(state.commits[newIdx].hash);
+      ensureRowVisible(newIdx);
+    } else if (e.key === "Enter" && state.selectedCommit) {
+      e.preventDefault();
+      openCommitFirstDiff(state.selectedCommit.hash);
+    } else if ((e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) && state.selectedCommit) {
+      e.preventDefault();
+      const row = _contentEl?.querySelector<HTMLElement>(`.commit-row[data-hash="${CSS.escape(state.selectedCommit.hash)}"]`);
+      const rect = row?.getBoundingClientRect();
+      showCommitContextMenuAt(rect?.left ?? 16, rect?.bottom ?? 36, state.selectedCommit.hash);
     }
   });
 
   renderVisible();
-
-  // Setup filter handlers
-  setupFilterHandlers();
 
   // Setup column resize
   setupColumnResize();
@@ -863,6 +1044,16 @@ function renderVisible(): void {
   }
 
   _contentEl.innerHTML = rows.join("");
+  const activeRow = state.selectedCommit
+    ? _contentEl.querySelector<HTMLElement>(
+        `#commit-row-${CSS.escape(state.selectedCommit.hash)}`,
+      )
+    : null;
+  if (activeRow) {
+    _scrollEl.setAttribute("aria-activedescendant", activeRow.id);
+  } else {
+    _scrollEl.removeAttribute("aria-activedescendant");
+  }
 
   // Re-apply multi-select visual state — renderCommitRow only emits .selected,
   // so newly-rendered rows would otherwise lose .multi-selected on scroll/drag.
@@ -945,26 +1136,48 @@ function renderVisible(): void {
     });
     row.addEventListener("dblclick", () => {
       const hash = (row as HTMLElement).dataset.hash!;
-      if (
-        state.selectedCommit?.hash === hash &&
-        state.selectedFiles.length > 0
-      ) {
-        vscode.postMessage({
-          type: "open-diff",
-          hash,
-          filePath: state.selectedFiles[0].path,
-        });
-      } else {
-        state.pendingAction = { kind: "diff-first-file", hash };
-        selectCommit(hash);
-      }
+      openCommitFirstDiff(hash);
     });
     row.addEventListener("contextmenu", (e) => {
       e.preventDefault();
       const hash = (row as HTMLElement).dataset.hash!;
+      if (!state.selectedCommits.has(hash) && state.selectedCommit?.hash !== hash) {
+        state.selectedCommits.clear();
+        selectCommit(hash);
+      }
       showCommitContextMenu(e as MouseEvent, hash);
     });
   });
+}
+
+function openCommitFirstDiff(hash: string): void {
+  if (state.selectedCommit?.hash === hash && !state.detailLoading && state.selectedFiles.length > 0) {
+    vscode.postMessage({
+      type: "open-diff",
+      hash,
+      filePath: state.selectedFiles[0].path,
+    });
+    return;
+  }
+  state.pendingAction = { kind: "diff-first-file", hash };
+  selectCommit(hash);
+}
+
+function openCommitFirstDiffWithLocal(hash: string): void {
+  if (
+    state.selectedCommit?.hash === hash &&
+    !state.detailLoading &&
+    state.selectedFiles.length > 0
+  ) {
+    vscode.postMessage({
+      type: "diff-with-local",
+      hash,
+      filePath: state.selectedFiles[0].path,
+    });
+    return;
+  }
+  state.pendingAction = { kind: "diff-with-local-first-file", hash };
+  selectCommit(hash);
 }
 
 // End Cmd+drag on mouseup anywhere
@@ -976,6 +1189,12 @@ function updateMultiSelectVisuals(): void {
   _contentEl?.querySelectorAll(".commit-row").forEach((r) => {
     const h = (r as HTMLElement).dataset.hash!;
     r.classList.toggle("multi-selected", state.selectedCommits.has(h));
+    r.setAttribute(
+      "aria-selected",
+      state.selectedCommits.has(h) || state.selectedCommit?.hash === h
+        ? "true"
+        : "false",
+    );
   });
 }
 
@@ -1040,7 +1259,10 @@ function recomputeInCurrentBranch(): void {
 function shouldHighlightCurrentBranch(): boolean {
   if (!state.currentBranch) return false;
   if (state.inCurrentBranchHashes.size === 0) return false;
-  if (state.filter.branch && state.filter.branch === state.currentBranch) {
+  if (
+    state.filter.branch === "HEAD" ||
+    (state.filter.branch && state.filter.branch === state.currentBranch)
+  ) {
     return false;
   }
   return true;
@@ -1060,60 +1282,35 @@ function ensureRowVisible(index: number): void {
 }
 
 function renderRefTags(refs: import("../shared/types").RefTag[]): string {
-  // Group local and remote refs to detect combined display (e.g. "⑂ origin & branch")
-  const localRefs = refs.filter((r) => r.type === "local");
-  const remoteRefs = refs.filter((r) => r.type === "remote");
-  const otherRefs = refs.filter((r) => r.type === "head" || r.type === "tag");
-
-  const used = new Set<string>();
-  const tags: string[] = [];
-
-  // HEAD first
-  for (const ref of otherRefs) {
-    if (ref.type === "head") {
-      tags.push(
-        `<span class="ref-tag ref-head">${escapeHtml(ref.name)}</span>`,
-      );
-    }
-  }
-
-  // Combined local + remote
-  for (const local of localRefs) {
-    const matchingRemote = remoteRefs.find(
-      (r) => r.name.endsWith("/" + local.name) && !used.has(r.name),
+  const ordered = [...refs].sort((a, b) => {
+    const order = { head: 0, local: 1, remote: 2, tag: 3 } as const;
+    return order[a.type] - order[b.type];
+  });
+  const visible = state.compactRefs ? ordered.slice(0, 4) : ordered;
+  const labels = visible.map((ref) => {
+    const className = ref.type === "tag" ? "ref-tag-label" : `ref-${ref.type}`;
+    const compactName = compactRefName(ref.name);
+    return `<span class="ref-tag ${className}" title="${escapeHtml(ref.name)}">
+      <span class="ref-color"></span><span class="ref-name">${escapeHtml(compactName)}</span>
+    </span>`;
+  });
+  if (visible.length < ordered.length) {
+    labels.push(
+      `<span class="ref-tag ref-overflow" title="${escapeHtml(ordered.slice(visible.length).map((ref) => ref.name).join("\n"))}">+${ordered.length - visible.length}</span>`,
     );
-    if (matchingRemote) {
-      used.add(matchingRemote.name);
-      const remoteName = matchingRemote.remote || "origin";
-      tags.push(
-        `<span class="ref-tag ref-combined"><span class="ref-glyph">⎇</span>${escapeHtml(remoteName)} &amp; ${escapeHtml(local.name)}</span>`,
-      );
-    } else {
-      tags.push(
-        `<span class="ref-tag ref-local"><span class="ref-glyph">⎇</span>${escapeHtml(local.name)}</span>`,
-      );
-    }
   }
+  return labels.join("");
+}
 
-  // Remaining remotes
-  for (const remote of remoteRefs) {
-    if (!used.has(remote.name)) {
-      tags.push(
-        `<span class="ref-tag ref-remote"><span class="ref-glyph">⇡</span>${escapeHtml(remote.name)}</span>`,
-      );
-    }
+function compactRefName(name: string): string {
+  const maxLength = 24;
+  if (name.length <= maxLength) return name;
+  const parts = name.split("/");
+  if (parts.length > 1) {
+    const tail = parts[parts.length - 1];
+    if (tail.length <= maxLength - 2) return `…/${tail}`;
   }
-
-  // Tags
-  for (const ref of otherRefs) {
-    if (ref.type === "tag") {
-      tags.push(
-        `<span class="ref-tag ref-tag-label"><span class="ref-glyph">▷</span>${escapeHtml(ref.name)}</span>`,
-      );
-    }
-  }
-
-  return tags.join("");
+  return `${name.slice(0, maxLength - 1)}…`;
 }
 
 function renderCommitRow(
@@ -1124,54 +1321,58 @@ function renderCommitRow(
   const y = _index * ROW_HEIGHT;
 
   // Render graph columns
-  const graphWidth = (commit.graphColumns?.length || 1) * 14;
+  const laneWidth = 16;
+  const nodeRadius = 4;
+  const strokeWidth = isSelected ? 2.5 : 1.5;
+  const graphWidth = (commit.graphColumns?.length || 1) * laneWidth;
+  const isHeadCommit = commit.refs.some((ref) => ref.type === "head");
   let graphSvg = "";
   if (commit.graphColumns) {
     const cols: string[] = [];
     commit.graphColumns.forEach((col, i) => {
-      const x = i * 14 + 7;
+      const x = i * laneWidth + laneWidth / 2;
       const color = GRAPH_COLORS[col.color % GRAPH_COLORS.length];
       switch (col.type) {
         case "commit":
           cols.push(
-            `<line x1="${x}" y1="0" x2="${x}" y2="8" stroke="${color}" stroke-width="1.25" />`,
+            `<line x1="${x}" y1="0" x2="${x}" y2="7" stroke="${color}" stroke-width="${strokeWidth}" />`,
           );
           cols.push(
-            `<line x1="${x}" y1="14" x2="${x}" y2="22" stroke="${color}" stroke-width="1.25" />`,
+            `<line x1="${x}" y1="15" x2="${x}" y2="22" stroke="${color}" stroke-width="${strokeWidth}" />`,
           );
           cols.push(
-            `<circle class="graph-node" cx="${x}" cy="11" r="3.2" fill="var(--ig-bg)" stroke="${color}" stroke-width="1.5" />`,
+            `<circle class="graph-node ${isHeadCommit ? "graph-node-head" : "graph-node-filled"}" cx="${x}" cy="11" r="${nodeRadius}" ${isHeadCommit ? 'fill="var(--ig-bg)"' : `style="fill:${color}"`} stroke="${color}" stroke-width="${strokeWidth}" />`,
           );
           break;
         case "pass-through":
           cols.push(
-            `<line x1="${x}" y1="0" x2="${x}" y2="22" stroke="${color}" stroke-width="1.25" />`,
+            `<line x1="${x}" y1="0" x2="${x}" y2="22" stroke="${color}" stroke-width="${strokeWidth}" />`,
           );
           break;
         case "merge-right":
         case "merge-left": {
-          const commitX = (commit.graphLane || 0) * 14 + 7;
+          const commitX = (commit.graphLane || 0) * laneWidth + laneWidth / 2;
           // Vertical lane segment, then a quadratic Bezier elbow that lands
           // tangent-horizontal at the commit dot. Keeping the straight segment
           // prevents the line from looking diagonal across the whole row.
           cols.push(
-            `<path d="M ${x} 0 V 7 Q ${x} 11 ${commitX} 11" fill="none" stroke="${color}" stroke-width="1.25" />`,
+            `<path d="M ${x} 0 V 7 Q ${x} 11 ${commitX} 11" fill="none" stroke="${color}" stroke-width="${strokeWidth}" />`,
           );
           break;
         }
         case "fork-left":
         case "fork-right": {
-          const commitX2 = (commit.graphLane || 0) * 14 + 7;
+          const commitX2 = (commit.graphLane || 0) * laneWidth + laneWidth / 2;
           // Horizontal departure from the commit dot, quadratic Bezier elbow,
           // then a vertical lane segment to the bottom of the row.
           cols.push(
-            `<path d="M ${commitX2} 11 Q ${x} 11 ${x} 15 V 22" fill="none" stroke="${color}" stroke-width="1.25" />`,
+            `<path d="M ${commitX2} 11 Q ${x} 11 ${x} 15 V 22" fill="none" stroke="${color}" stroke-width="${strokeWidth}" />`,
           );
           break;
         }
       }
     });
-    graphSvg = `<svg class="graph-svg" width="${graphWidth}" height="22">${cols.join("")}</svg>`;
+    graphSvg = `<svg class="graph-svg" width="${graphWidth}" height="22" aria-hidden="true" focusable="false">${cols.join("")}</svg>`;
   }
 
   // Render ref tags with combined remote/local display
@@ -1181,37 +1382,27 @@ function renderCommitRow(
   const date = formatDate(commit.authorTimestamp);
   const searchQ = state.filter.text || "";
 
-  // Author avatar
-  const avatarUrl = getInitialsAvatarUrl(commit.authorName, 14);
-
-  // Branch highlight: subtle background tint when branch filter is active
-  const branchColor =
-    commit.graphColor != null && state.filter.branch
-      ? GRAPH_COLORS[commit.graphColor % GRAPH_COLORS.length]
-      : null;
-  const branchBgStyle = branchColor ? `background: ${branchColor}12;` : "";
-  const branchHighlightClass = state.filter.branch ? " branch-highlight" : "";
   const inCurrentBranch =
     shouldHighlightCurrentBranch() &&
     state.inCurrentBranchHashes.has(commit.hash);
   const currentBranchClass = inCurrentBranch ? " in-current-branch" : "";
 
   return `
-    <div class="commit-row ${isSelected ? "selected" : ""}${branchHighlightClass}${currentBranchClass}"
+    <div class="commit-row ${isSelected ? "selected" : ""}${currentBranchClass}" id="commit-row-${escapeHtml(commit.hash)}"
       data-hash="${commit.hash}"
-      style="position: absolute; top: ${y}px; height: 22px; left: 0; right: 0; ${branchBgStyle}">
-      <div class="col-graph" style="min-width: ${Math.max(graphWidth, 40)}px">${graphSvg}</div>
-      <div class="col-message">
+      role="option" aria-selected="${isSelected || state.selectedCommits.has(commit.hash) ? "true" : "false"}"
+      style="position: absolute; top: ${y}px; height: 22px; left: 0; right: 0;">
+      <div class="col-subject">
+        <span class="subject-graph" style="width:${Math.max(graphWidth, laneWidth)}px">${graphSvg}</span>
         ${sigBadge}
         ${state.cherryPickedHashes.has(commit.hash) ? `<span class="cherry-badge" title="Cherry-picked equivalent exists">🍒</span>` : ""}
+        ${refTags ? `<span class="ref-labels">${refTags}</span>` : ""}
         <span class="commit-subject" title="${escapeHtml(commit.subject)}">${highlightText(commit.subject, searchQ)}</span>
-        ${refTags}
       </div>
-      <div class="col-author" style="width:${state.columnWidths.author}px;min-width:${state.columnWidths.author}px" title="${escapeHtml(commit.authorName)}">
-        <img class="author-avatar" src="${avatarUrl}" width="14" height="14" alt="" loading="lazy" data-author="${escapeHtml(commit.authorName)}" style="border-radius:50%">
+      ${state.showAuthorColumn ? `<div class="col-author" style="width:${state.columnWidths.author}px;min-width:${state.columnWidths.author}px" title="${escapeHtml(commit.authorName)}">
         ${highlightText(commit.authorName, searchQ)}
-      </div>
-      <div class="col-date" style="width:${state.columnWidths.date}px;min-width:${state.columnWidths.date}px">${date}</div>
+      </div>` : ""}
+      ${state.showDateColumn ? `<div class="col-date" style="width:${state.columnWidths.date}px;min-width:${state.columnWidths.date}px">${date}</div>` : ""}
     </div>
   `;
 }
@@ -1219,18 +1410,45 @@ function renderCommitRow(
 function renderBranchTree(): void {
   const container = document.getElementById("branch-tree");
   if (!container) return;
+  const previouslyFocused = document.activeElement instanceof HTMLElement &&
+    container.contains(document.activeElement)
+    ? document.activeElement.closest<HTMLElement>(".tree-node-label")
+    : null;
+  const previouslyFocusedKey = previouslyFocused
+    ?.closest<HTMLElement>(".tree-node")
+    ?.dataset.nodeKey;
 
   const tree = buildBranchTree();
-  container.innerHTML = tree.map((node) => renderTreeNode(node, 0)).join("");
+  container.innerHTML = tree.length > 0
+    ? tree.map((node) => renderTreeNode(node, 0, "")).join("")
+    : '<div class="tree-empty" role="status">No matching refs</div>';
+
+  const visibleLabels = getVisibleBranchTreeLabels(container);
+  const restoredLabel = previouslyFocusedKey
+    ? visibleLabels.find(
+        (label) =>
+          label.closest<HTMLElement>(".tree-node")?.dataset.nodeKey ===
+          previouslyFocusedKey,
+      )
+    : undefined;
+  updateBranchTreeAccessibility(container, restoredLabel);
+  if (previouslyFocused && restoredLabel) restoredLabel.focus();
 
   container.querySelectorAll(".tree-node-label").forEach((el) => {
-    el.addEventListener("click", () => {
-      const name = (el as HTMLElement).dataset.branch;
-      const nodeType = (el as HTMLElement).dataset.nodeType;
-      if (name && nodeType !== "group") {
-        state.filter.branch = name === "__all__" ? undefined : name;
-        vscode.postMessage({ type: "fetch-log", filter: state.filter });
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const label = el as HTMLElement;
+      if (label.dataset.nodeType === "group") {
+        focusBranchTreeLabel(label);
+        toggleBranchTreeNode(label.closest(".tree-node") as HTMLElement | null);
+        return;
       }
+      selectBranchTreeLabel(label);
+    });
+    el.addEventListener("dblclick", (e) => {
+      e.preventDefault();
+      const label = el as HTMLElement;
+      if (label.dataset.nodeType !== "group") activateBranchTreeLabel(label);
     });
     el.addEventListener("contextmenu", (e) => {
       e.preventDefault();
@@ -1246,42 +1464,117 @@ function renderBranchTree(): void {
     });
   });
 
-  // Collapse/expand for section headers (top-level group nodes)
-  container.querySelectorAll(".tree-section-header").forEach((el) => {
-    el.addEventListener("click", () => {
-      const isNowCollapsed = el.classList.toggle("collapsed");
-      const toggle = el.querySelector(".tree-toggle");
-      toggle?.classList.toggle("codicon-chevron-right", isNowCollapsed);
-      toggle?.classList.toggle("codicon-chevron-down", !isNowCollapsed);
-      const children = el.nextElementSibling;
-      if (children?.classList.contains("tree-children")) {
-        children.classList.toggle("hidden", isNowCollapsed);
-      }
+  container.querySelectorAll(".tree-toggle").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      e.stopPropagation();
+      toggleBranchTreeNode((el as HTMLElement).closest(".tree-node") as HTMLElement | null);
     });
   });
 
-  container.querySelectorAll(".tree-toggle").forEach((el) => {
-    // Skip section header toggles — they're handled by the section-header click listener above
-    if ((el as HTMLElement).closest(".tree-section-header")) return;
-    el.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const parent = (el as HTMLElement).closest(".tree-node")!;
-      if (!parent) return;
-      const isNowCollapsed = parent.classList.toggle("collapsed");
-      el.classList.toggle("codicon-chevron-right", isNowCollapsed);
-      el.classList.toggle("codicon-chevron-down", !isNowCollapsed);
-      // Update folder icon if this is a group node
-      const folderIcon = parent.querySelector(".group-icon");
-      if (folderIcon) {
-        folderIcon.classList.toggle("codicon-folder", isNowCollapsed);
-        folderIcon.classList.toggle("codicon-folder-opened", !isNowCollapsed);
+  container.onkeydown = (e: KeyboardEvent) => {
+    const labels = getVisibleBranchTreeLabels(container);
+    if (labels.length === 0) return;
+    const focused = document.activeElement instanceof HTMLElement
+      ? labels.indexOf(document.activeElement)
+      : -1;
+    const selected = labels.findIndex((label) => label.classList.contains("selected"));
+    const current = focused >= 0 ? focused : selected;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const delta = e.key === "ArrowDown" ? 1 : -1;
+      const next = Math.max(0, Math.min(labels.length - 1, current < 0 ? 0 : current + delta));
+      if (labels[next].dataset.nodeType === "group") focusBranchTreeLabel(labels[next]);
+      else selectBranchTreeLabel(labels[next]);
+    } else if (e.key === "Home" || e.key === "End") {
+      e.preventDefault();
+      const next = e.key === "Home" ? 0 : labels.length - 1;
+      if (labels[next].dataset.nodeType === "group") focusBranchTreeLabel(labels[next]);
+      else selectBranchTreeLabel(labels[next]);
+    } else if (e.key === "Enter" && current >= 0) {
+      e.preventDefault();
+      if (labels[current].dataset.nodeType === "group") {
+        toggleBranchTreeNode(labels[current].closest(".tree-node") as HTMLElement | null);
+      } else {
+        activateBranchTreeLabel(labels[current]);
       }
-      const children = parent.nextElementSibling;
-      if (children?.classList.contains("tree-children")) {
-        children.classList.toggle("hidden", isNowCollapsed);
+    } else if ((e.key === "ArrowRight" || e.key === "ArrowLeft") && current >= 0) {
+      const label = labels[current];
+      if (label.dataset.nodeType !== "group") return;
+      const node = label.closest(".tree-node") as HTMLElement | null;
+      if (!node) return;
+      const isCollapsed = node.classList.contains("collapsed");
+      if ((e.key === "ArrowRight" && isCollapsed) || (e.key === "ArrowLeft" && !isCollapsed)) {
+        e.preventDefault();
+        toggleBranchTreeNode(node);
       }
-    });
+    }
+  };
+}
+
+function getVisibleBranchTreeLabels(container: HTMLElement): HTMLElement[] {
+  return Array.from(
+    container.querySelectorAll<HTMLElement>(".tree-node-label"),
+  ).filter((label) => !label.closest(".tree-children.hidden"));
+}
+
+function updateBranchTreeAccessibility(
+  container: HTMLElement,
+  preferredFocus?: HTMLElement,
+): void {
+  const labels = Array.from(
+    container.querySelectorAll<HTMLElement>(".tree-node-label"),
+  );
+  labels.forEach((label) => {
+    const selected =
+      label.dataset.nodeType !== "group" &&
+      label.dataset.branch === state.selectedBranch;
+    label.classList.toggle("selected", selected);
+    label.setAttribute("aria-selected", selected ? "true" : "false");
+    label.tabIndex = -1;
   });
+
+  const visibleLabels = getVisibleBranchTreeLabels(container);
+  const selectedLabel = visibleLabels.find((label) =>
+    label.classList.contains("selected"),
+  );
+  const rovingLabel = preferredFocus && visibleLabels.includes(preferredFocus)
+    ? preferredFocus
+    : selectedLabel || visibleLabels[0];
+  if (rovingLabel) rovingLabel.tabIndex = 0;
+}
+
+function focusBranchTreeLabel(label: HTMLElement): void {
+  const container = label.closest<HTMLElement>(".branch-tree");
+  if (!container) return;
+  updateBranchTreeAccessibility(container, label);
+  label.focus();
+}
+
+function selectBranchTreeLabel(label: HTMLElement): void {
+  const name = label.dataset.branch;
+  if (!name) return;
+  state.selectedBranch = name;
+  focusBranchTreeLabel(label);
+  persistUiState();
+}
+
+function activateBranchTreeLabel(label: HTMLElement): void {
+  const name = label.dataset.branch;
+  if (!name) return;
+  selectBranchTreeLabel(label);
+  state.filter.branch = name;
+  const select = document.getElementById("branch-filter") as HTMLSelectElement | null;
+  if (select) select.value = name;
+  vscode.postMessage({ type: "fetch-log", filter: state.filter });
+}
+
+function toggleBranchTreeNode(node: HTMLElement | null): void {
+  if (!node) return;
+  const key = node.dataset.nodeKey;
+  if (!key) return;
+  state.expandedBranchKeys[key] = node.classList.contains("collapsed");
+  persistUiState();
+  renderBranchTree();
 }
 
 function buildBranchTree(): BranchTreeNode[] {
@@ -1289,11 +1582,14 @@ function buildBranchTree(): BranchTreeNode[] {
   const searchText = state.branchSearchText.toLowerCase();
 
   // HEAD — clicking filters the log to the current branch (like IntelliJ)
-  tree.push({
-    name: `HEAD (${state.currentBranch})`,
-    fullPath: "HEAD",
-    type: "head",
-  });
+  const headLabel = `HEAD (${state.currentBranch || "detached"})`;
+  if (!searchText || headLabel.toLowerCase().includes(searchText)) {
+    tree.push({
+      name: headLabel,
+      fullPath: "HEAD",
+      type: "head",
+    });
+  }
 
   // Local branches
   const localBranches = state.branches.filter((b) => !b.remote);
@@ -1302,13 +1598,15 @@ function buildBranchTree(): BranchTreeNode[] {
     : localBranches;
 
   const localGroup = buildGroupedNodes(localFiltered, "local");
-  tree.push({
-    name: "Local",
-    fullPath: "local",
-    type: "group",
-    children: localGroup,
-    expanded: true,
-  });
+  if (!searchText || localGroup.length > 0) {
+    tree.push({
+      name: "Local",
+      fullPath: "local",
+      type: "group",
+      children: localGroup,
+      expanded: true,
+    });
+  }
 
   // Remote branches
   const remoteBranches = state.branches.filter((b) => !!b.remote);
@@ -1317,31 +1615,35 @@ function buildBranchTree(): BranchTreeNode[] {
     : remoteBranches;
 
   const remoteGroup = buildGroupedNodes(remoteFiltered, "remote");
-  tree.push({
-    name: "Remote",
-    fullPath: "remote",
-    type: "group",
-    children: remoteGroup,
-    expanded: false,
-  });
+  if (!searchText || remoteGroup.length > 0) {
+    tree.push({
+      name: "Remote",
+      fullPath: "remote",
+      type: "group",
+      children: remoteGroup,
+      expanded: false,
+    });
+  }
 
   // Tags
   const tagsFiltered = searchText
     ? state.tags.filter((t) => t.name.toLowerCase().includes(searchText))
     : state.tags;
 
-  tree.push({
-    name: "Tags",
-    fullPath: "tags",
-    type: "group",
-    children: tagsFiltered.map((t) => ({
-      name: t.name,
-      fullPath: t.name,
-      type: "tag" as const,
-      tag: t,
-    })),
-    expanded: false,
-  });
+  if (!searchText || tagsFiltered.length > 0) {
+    tree.push({
+      name: "Tags",
+      fullPath: "tags",
+      type: "group",
+      children: tagsFiltered.map((t) => ({
+        name: t.name,
+        fullPath: t.name,
+        type: "tag" as const,
+        tag: t,
+      })),
+      expanded: false,
+    });
+  }
 
   return tree;
 }
@@ -1387,12 +1689,15 @@ function buildGroupedNodes(
       name: prefix,
       fullPath: prefix,
       type: "group",
-      children: groupBranches.map((b) => ({
-        name: b.name.substring(prefix.length + 1),
-        fullPath: b.name,
-        type,
-        branch: b,
-      })),
+      children: groupBranches.map((b) => {
+        const displayName = type === "remote" ? b.name.replace(/^[^/]+\//, "") : b.name;
+        return {
+          name: displayName.substring(prefix.length + 1),
+          fullPath: b.name,
+          type,
+          branch: b,
+        };
+      }),
       expanded: false,
     });
   }
@@ -1400,39 +1705,17 @@ function buildGroupedNodes(
   return nodes;
 }
 
-function countLeafNodes(node: BranchTreeNode): number {
-  if (node.type === "group") {
-    return (node.children || []).reduce((sum, c) => sum + countLeafNodes(c), 0);
-  }
-  return 1;
-}
-
-function renderTreeNode(node: BranchTreeNode, depth: number): string {
-  const indent = depth * 16;
+function renderTreeNode(node: BranchTreeNode, depth: number, parentKey: string): string {
+  const indent = depth * 14;
   const hasChildren = node.children && node.children.length > 0;
-  const isCollapsed = !node.expanded && hasChildren;
-  const isCurrent = node.branch?.current;
-
-  // Top-level group nodes (Local / Remote / Tags) → IntelliJ-style section headers
-  if (depth === 0 && node.type === "group") {
-    const count = node.children ? countLeafNodes(node) : 0;
-    const countBadge = count > 0 ? `<span class="section-count-badge">${count}</span>` : "";
-    let html = `
-      <div class="tree-section-header ${isCollapsed ? "collapsed" : ""}" data-section="${escapeHtml(node.fullPath)}">
-        <span class="tree-toggle codicon ${isCollapsed ? "codicon-chevron-right" : "codicon-chevron-down"}"></span>
-        <span class="tree-section-title">${escapeHtml(node.name)}</span>
-        ${countBadge}
-      </div>
-    `;
-    if (hasChildren) {
-      html += `<div class="tree-children ${isCollapsed ? "hidden" : ""}">`;
-      for (const child of node.children!) {
-        html += renderTreeNode(child, depth + 1);
-      }
-      html += "</div>";
-    }
-    return html;
-  }
+  const nodeKey = parentKey
+    ? `${parentKey}/${node.type}:${node.fullPath}`
+    : `${node.type}:${node.fullPath}`;
+  const isExpanded = state.branchSearchText
+    ? true
+    : state.expandedBranchKeys[nodeKey] ?? node.expanded === true;
+  const isCollapsed = !!hasChildren && !isExpanded;
+  const isCurrent = node.branch?.current || node.type === "head";
 
   let icon = "";
   switch (node.type) {
@@ -1456,33 +1739,28 @@ function renderTreeNode(node: BranchTreeNode, depth: number): string {
       break;
   }
 
-  const aheadBadge = node.branch?.ahead
-    ? `<span class="ahead-badge">↑ ${node.branch.ahead}</span>`
-    : "";
-  const behindBadge = node.branch?.behind
-    ? `<span class="behind-badge">↓ ${node.branch.behind}</span>`
-    : "";
   const trackingProgress = node.branch
     ? renderTrackingProgress(node.branch)
     : "";
 
   let html = `
-    <div class="tree-node ${isCollapsed ? "collapsed" : ""}" style="padding-left: ${indent}px;">
+    <div class="tree-node ${isCollapsed ? "collapsed" : ""}" data-node-key="${escapeHtml(nodeKey)}" role="none" style="padding-left: ${indent}px;">
       ${hasChildren ? `<span class="tree-toggle codicon ${isCollapsed ? "codicon-chevron-right" : "codicon-chevron-down"}"></span>` : '<span class="tree-spacer"></span>'}
-      <span class="tree-node-label ${isCurrent ? "current-branch" : ""}"
+      <span class="tree-node-label ${isCurrent ? "current-branch" : ""} ${node.type !== "group" && state.selectedBranch === node.fullPath ? "selected" : ""}"
         data-branch="${escapeHtml(node.fullPath)}"
-        data-node-type="${node.type}">
+        data-node-type="${node.type}" tabindex="-1" role="treeitem" aria-selected="${node.type !== "group" && state.selectedBranch === node.fullPath ? "true" : "false"}"${hasChildren ? ` aria-expanded="${!isCollapsed}"` : ""}>
         ${icon}
         <span class="tree-node-name">${escapeHtml(node.name)}</span>
-        ${trackingProgress || `${aheadBadge}${behindBadge}`}
+        ${node.type === "group" ? `<span class="tree-node-count">${node.children?.length || 0}</span>` : ""}
+        ${trackingProgress}
       </span>
     </div>
   `;
 
   if (hasChildren) {
-    html += `<div class="tree-children ${isCollapsed ? "hidden" : ""}">`;
+    html += `<div class="tree-children ${isCollapsed ? "hidden" : ""}" role="group">`;
     for (const child of node.children!) {
-      html += renderTreeNode(child, depth + 1);
+      html += renderTreeNode(child, depth + 1, nodeKey);
     }
     html += "</div>";
   }
@@ -1492,7 +1770,22 @@ function renderTreeNode(node: BranchTreeNode, depth: number): string {
 
 function renderCommitDetail(): void {
   const container = document.getElementById("commit-detail");
-  if (!container || !state.selectedCommit) return;
+  const panel = document.getElementById("detail-panel");
+  const resizeHandle = document.getElementById("resize-details");
+  if (
+    !container ||
+    !state.selectedCommit ||
+    (!state.detailsVisible && !_isComparePanel) ||
+    state.activeTab === "console"
+  ) {
+    panel?.classList.add("is-empty");
+    resizeHandle?.classList.add("hidden");
+    if (container) container.innerHTML = "";
+    return;
+  }
+
+  panel?.classList.remove("is-empty");
+  if (state.activeTab !== "console") resizeHandle?.classList.remove("hidden");
 
   const commit = state.selectedCommit;
   const files = state.selectedFiles;
@@ -1501,81 +1794,71 @@ function renderCommitDetail(): void {
   const fileTree = buildFileTree(files);
 
   container.innerHTML = `
-    <div class="detail-meta">
-      <div class="detail-subject">${escapeHtml(commit.subject)}</div>
-      ${commit.body ? `<div class="detail-body">${escapeHtml(commit.body)}</div>` : ""}
-      <div class="detail-info">
-        <span class="detail-hash" title="Click to copy" id="copy-hash">${commit.shortHash}</span>
-        <img class="author-avatar detail-avatar" src="${getInitialsAvatarUrl(commit.authorName, 22)}" width="22" height="22" alt="" data-author="${escapeHtml(commit.authorName)}" style="border-radius:50%;vertical-align:middle">
-        <span class="detail-author">${escapeHtml(commit.authorName)} &lt;${escapeHtml(commit.authorEmail)}&gt;</span>
-        <span class="detail-date">on ${formatDateFull(commit.authorTimestamp)}</span>
+    <div class="commit-detail-layout">
+      <section class="detail-files">
+        <div class="files-header">
+          <span class="files-title">Changes${state.detailLoading ? "" : ` (${files.length})`}</span>
+          <div class="files-toolbar">
+            <button class="icon-btn ${state.fileViewMode === "tree" ? "active" : ""}" id="btn-tree-view" title="Tree view" aria-pressed="${state.fileViewMode === "tree"}"><span class="codicon codicon-list-tree"></span></button>
+            <button class="icon-btn ${state.fileViewMode === "flat" ? "active" : ""}" id="btn-flat-view" title="Flat view" aria-pressed="${state.fileViewMode === "flat"}"><span class="codicon codicon-list-flat"></span></button>
+          </div>
+        </div>
+        <div class="file-tree" id="file-tree" role="tree" tabindex="0" aria-label="Changed files">
+          ${
+            state.detailLoading
+              ? '<div class="detail-loading" role="status"><span class="state-spinner" aria-hidden="true"></span><span>Loading changes…</span></div>'
+              : files.length === 0
+                ? '<div class="detail-empty">No file changes</div>'
+                : state.fileViewMode === "tree"
+                  ? renderFileTree(fileTree, 0)
+                  : renderFlatFileList(files)
+          }
+        </div>
+      </section>
+      <section class="detail-meta">
+        <div class="detail-subject">${escapeHtml(commit.subject)}</div>
+        ${commit.body ? `<div class="detail-body">${escapeHtml(commit.body)}</div>` : ""}
+        <div class="detail-info">
+          <span class="detail-hash" title="Copy full hash" id="copy-hash" role="button" tabindex="0">${escapeHtml(commit.shortHash)}</span>
+          <span class="detail-author">${escapeHtml(commit.authorName)} &lt;${escapeHtml(commit.authorEmail)}&gt;</span>
+          <span class="detail-date">${formatDateFull(commit.authorTimestamp)}</span>
+          ${
+            commit.authorTimestamp !== commit.commitTimestamp
+              ? `<span class="detail-commit-date">Committed ${formatDateFull(commit.commitTimestamp)}</span>`
+              : ""
+          }
+        </div>
         ${
-          commit.authorTimestamp !== commit.commitTimestamp
-            ? `<div class="detail-commit-date">committed on ${formatDateFull(commit.commitTimestamp)}</div>`
+          commit.signatureStatus && commit.signatureStatus !== "none"
+            ? `<div class="detail-signature">
+                ${renderSignatureBadge(commit)}
+                <span class="sig-label">${commit.signatureStatus === "good" ? "Verified" : commit.signatureStatus === "bad" ? "Bad Signature" : "Unknown"}</span>
+                ${commit.signatureKey ? `<span class="sig-key">Key ${escapeHtml(commit.signatureKey)}</span>` : ""}
+              </div>`
             : ""
         }
-      </div>
-      ${
-        commit.signatureStatus && commit.signatureStatus !== "none"
-          ? `
-        <div class="detail-signature">
-          ${renderSignatureBadge(commit)}
-          <span class="sig-label">${commit.signatureStatus === "good" ? "Verified" : commit.signatureStatus === "bad" ? "Bad Signature" : "Unknown"}</span>
-          ${commit.signatureKey ? `<span class="sig-key">(Key: ${escapeHtml(commit.signatureKey)})</span>` : ""}
-        </div>
-      `
-          : ""
-      }
-      <div class="detail-refs">${commit.refs
-        .map((ref) => {
-          let cls = "ref-tag";
-          switch (ref.type) {
-            case "head":
-              cls += " ref-head";
-              break;
-            case "local":
-              cls += " ref-local";
-              break;
-            case "remote":
-              cls += " ref-remote";
-              break;
-            case "tag":
-              cls += " ref-tag-label";
-              break;
-          }
-          return `<span class="${cls}">${escapeHtml(ref.name)}</span>`;
-        })
-        .join("")}
-      </div>
-      ${
-        commit.parents.length > 0
-          ? `<div class="detail-parents">Parent: ${commit.parents
-              .map(
-                (p) =>
-                  `<span class="parent-link" data-hash="${p}">${p.substring(0, 8)}</span>`,
-              )
-              .join(", ")}</div>`
-          : ""
-      }
-      <div id="branches-containing"></div>
-    </div>
-    <div class="detail-files">
-      <div class="files-header">
-        <span class="files-title">Changed Files (${files.length})</span>
-        <div class="files-toolbar">
-          <button class="icon-btn ${state.fileViewMode === "tree" ? "active" : ""}" id="btn-tree-view" title="Tree view"><span class="codicon codicon-list-tree"></span></button>
-          <button class="icon-btn ${state.fileViewMode === "flat" ? "active" : ""}" id="btn-flat-view" title="Flat view"><span class="codicon codicon-list-flat"></span></button>
-        </div>
-      </div>
-      <div class="file-tree" id="file-tree">
-        ${state.fileViewMode === "tree" ? renderFileTree(fileTree, 0) : renderFlatFileList(files)}
-      </div>
+        <div class="detail-refs">${renderRefTags(commit.refs)}</div>
+        ${
+          commit.parents.length > 0
+            ? `<div class="detail-parents">Parent: ${commit.parents
+                .map((parent) => `<span class="parent-link" data-hash="${parent}">${parent.substring(0, 8)}</span>`)
+                .join(", ")}</div>`
+            : ""
+        }
+        <div id="branches-containing"></div>
+      </section>
     </div>
   `;
 
   // Setup handlers
   document.getElementById("copy-hash")?.addEventListener("click", () => {
     vscode.postMessage({ type: "copy-to-clipboard", text: commit.hash });
+  });
+  document.getElementById("copy-hash")?.addEventListener("keydown", (event) => {
+    if ((event as KeyboardEvent).key === "Enter" || (event as KeyboardEvent).key === " ") {
+      event.preventDefault();
+      vscode.postMessage({ type: "copy-to-clipboard", text: commit.hash });
+    }
   });
 
   container.querySelectorAll(".parent-link").forEach((el) => {
@@ -1605,14 +1888,33 @@ function renderCommitDetail(): void {
   container.querySelectorAll(".file-node").forEach((el) => {
     el.addEventListener("click", () => {
       const filePath = (el as HTMLElement).dataset.path!;
-      const file = files.find((candidate) => candidate.path === filePath);
-      vscode.postMessage({
-        type: "open-diff",
-        hash: commit.hash,
-        filePath,
-        leftFilePath: file?.oldPath || filePath,
-        rightFilePath: filePath,
+      state.selectedDetailFilePath = filePath;
+      container.querySelectorAll<HTMLElement>(".file-node").forEach((node) => {
+        node.classList.remove("selected");
+        node.setAttribute("aria-selected", "false");
+        node.tabIndex = -1;
       });
+      el.classList.add("selected");
+      el.setAttribute("aria-selected", "true");
+      (el as HTMLElement).tabIndex = 0;
+      (el as HTMLElement).focus();
+    });
+    el.addEventListener("dblclick", () => {
+      openDetailFileDiff(commit.hash, (el as HTMLElement).dataset.path!, files);
+    });
+    el.addEventListener("keydown", (event) => {
+      const keyboardEvent = event as KeyboardEvent;
+      if (keyboardEvent.key === "Enter") {
+        keyboardEvent.preventDefault();
+        openDetailFileDiff(commit.hash, (el as HTMLElement).dataset.path!, files);
+        return;
+      }
+      if (keyboardEvent.key !== "ArrowDown" && keyboardEvent.key !== "ArrowUp") return;
+      keyboardEvent.preventDefault();
+      const nodes = Array.from(container.querySelectorAll<HTMLElement>(".file-node"));
+      const index = nodes.indexOf(el as HTMLElement);
+      const next = Math.max(0, Math.min(nodes.length - 1, index + (keyboardEvent.key === "ArrowDown" ? 1 : -1)));
+      nodes[next]?.click();
     });
     el.addEventListener("contextmenu", (e) => {
       e.preventDefault();
@@ -1622,18 +1924,53 @@ function renderCommitDetail(): void {
     });
   });
 
+  const detailFileTree = document.getElementById("file-tree");
+  const detailFileNodes = Array.from(
+    container.querySelectorAll<HTMLElement>(".file-node"),
+  );
+  const initialDetailFile =
+    detailFileNodes.find((node) => node.dataset.path === state.selectedDetailFilePath) ||
+    detailFileNodes[0];
+  if (initialDetailFile) initialDetailFile.tabIndex = 0;
+  detailFileTree?.addEventListener("keydown", (event) => {
+    if (event.target !== detailFileTree) return;
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Enter") return;
+    const target = initialDetailFile || detailFileNodes[0];
+    if (!target) return;
+    target.focus();
+    if (event.key === "Enter") target.click();
+    event.preventDefault();
+  });
+
   // Tree / Flat toggle
   document.getElementById("btn-tree-view")?.addEventListener("click", () => {
     state.fileViewMode = "tree";
+    persistUiState();
     renderCommitDetail();
   });
   document.getElementById("btn-flat-view")?.addEventListener("click", () => {
     state.fileViewMode = "flat";
+    persistUiState();
     renderCommitDetail();
   });
 
   // Render branches containing if available
   renderBranchesContaining();
+}
+
+function openDetailFileDiff(
+  hash: string,
+  filePath: string,
+  files: FileChange[],
+): void {
+  const file = files.find((candidate) => candidate.path === filePath);
+  vscode.postMessage({
+    type: "open-diff",
+    hash,
+    filePath,
+    leftFilePath: file?.oldPath || filePath,
+    rightFilePath: filePath,
+  });
 }
 
 interface FileTreeNode {
@@ -1738,9 +2075,10 @@ function renderFileTree(nodes: FileTreeNode[], depth: number): string {
       `;
       }
       const statusClass = `file-status-${node.file?.status || "modified"}`;
+      const selectedClass = state.selectedDetailFilePath === node.path ? " selected" : "";
       return `
-      <div class="file-node ${statusClass}" style="padding-left: ${indent}px;"
-        data-path="${escapeHtml(node.path)}">
+      <div class="file-node ${statusClass}${selectedClass}" style="padding-left: ${indent}px;"
+        data-path="${escapeHtml(node.path)}" tabindex="-1" role="treeitem" aria-selected="${selectedClass ? "true" : "false"}">
         <span class="file-icon">${getFileIcon(node.name)}</span>
         <span class="file-name">${escapeHtml(node.name)}</span>
       </div>
@@ -1751,9 +2089,81 @@ function renderFileTree(nodes: FileTreeNode[], depth: number): string {
 
 // ── Context Menus ──
 
+function showCompareCommitContextMenuAt(x: number, y: number, hash: string): void {
+  showCompareCommitContextMenu(
+    { clientX: x, clientY: y } as MouseEvent,
+    hash,
+  );
+}
+
+/**
+ * CompareBranchesPanel has a deliberately small message surface. Keep this
+ * menu limited to commit inspection actions that its host routes; branch,
+ * history-rewrite, reset, apply and browser actions belong to the main Log.
+ */
+function showCompareCommitContextMenu(e: MouseEvent, hash: string): void {
+  removeContextMenu();
+  const commit = findCommitByHash(hash);
+  if (!commit) return;
+
+  const items: MenuItem[] = [
+    { kind: "group", label: "Copy" },
+    {
+      label: "Copy Commit Hash",
+      icon: "⧉",
+      action: () =>
+        vscode.postMessage({ type: "copy-to-clipboard", text: hash }),
+    },
+    {
+      label: "Copy Revision Number",
+      icon: "⧉",
+      action: () =>
+        vscode.postMessage({
+          type: "copy-to-clipboard",
+          text: commit.shortHash,
+        }),
+    },
+    {
+      label: "Copy Commit Message",
+      icon: "⌶",
+      action: () =>
+        vscode.postMessage({
+          type: "copy-to-clipboard",
+          text: commit.subject,
+        }),
+    },
+    { kind: "separator" },
+    { kind: "group", label: "Inspect" },
+    {
+      label: "Show Commit Details",
+      icon: "⌶",
+      action: () => selectCommit(hash),
+    },
+    {
+      label: "Show Diff",
+      icon: "⇆",
+      action: () => openCommitFirstDiff(hash),
+    },
+    {
+      label: "Compare with Local",
+      icon: "⇆",
+      action: () => openCommitFirstDiffWithLocal(hash),
+    },
+  ];
+
+  showContextMenu(e.clientX, e.clientY, items, {
+    hash: commit.shortHash,
+    subject: commit.subject,
+  });
+}
+
+function showCommitContextMenuAt(x: number, y: number, hash: string): void {
+  showCommitContextMenu({ clientX: x, clientY: y } as MouseEvent, hash);
+}
+
 function showCommitContextMenu(e: MouseEvent, hash: string): void {
   removeContextMenu();
-  const commit = state.commits.find((c) => c.hash === hash);
+  const commit = findCommitByHash(hash);
   if (!commit) return;
 
   const isHead = commit.refs.some((r) => r.type === "head");
@@ -1822,24 +2232,7 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
     {
       label: "Compare with Local",
       icon: "⇆",
-      action: () => {
-        if (
-          state.selectedCommit?.hash === hash &&
-          state.selectedFiles.length > 0
-        ) {
-          vscode.postMessage({
-            type: "diff-with-local",
-            hash,
-            filePath: state.selectedFiles[0].path,
-          });
-        } else {
-          state.pendingAction = {
-            kind: "diff-with-local-first-file",
-            hash,
-          };
-          selectCommit(hash);
-        }
-      },
+      action: () => openCommitFirstDiffWithLocal(hash),
     },
   );
 
@@ -2149,9 +2542,16 @@ function showBranchContextMenu(e: MouseEvent, branchName: string): void {
         label: "Delete Remote Branch",
         icon: "✕",
         danger: true,
-        action: () => {
+        action: async () => {
           const remote = isRemote || "origin";
           const shortName = branchName.replace(/^[^/]+\//, "");
+          const confirmed = await showDangerConfirmDialog({
+            title: "Delete remote branch?",
+            primaryLabel: "Delete",
+            message: "This permanently deletes the remote branch",
+            ref: `${remote}/${shortName}`,
+          });
+          if (!confirmed) return;
           vscode.postMessage({
             type: "delete-remote-branch",
             name: shortName,
@@ -2167,6 +2567,7 @@ function showBranchContextMenu(e: MouseEvent, branchName: string): void {
       {
         label: "Checkout",
         icon: "↧",
+        disabled: branchInfo?.current === true,
         action: () =>
           vscode.postMessage({ type: "checkout-branch", name: branchName }),
       },
@@ -2193,17 +2594,20 @@ function showBranchContextMenu(e: MouseEvent, branchName: string): void {
       {
         label: "Merge into Current...",
         icon: "⤳",
+        disabled: branchInfo?.current === true,
         action: () => showMergeOptionsDialog(branchName),
       },
       {
         label: "Rebase Current onto This",
         icon: "↻",
+        disabled: branchInfo?.current === true,
         action: () =>
           vscode.postMessage({ type: "rebase-onto", name: branchName }),
       },
       {
         label: "Checkout and Rebase onto Current",
         icon: "↻",
+        disabled: branchInfo?.current === true,
         action: () =>
           vscode.postMessage({
             type: "checkout-and-rebase",
@@ -2227,6 +2631,7 @@ function showBranchContextMenu(e: MouseEvent, branchName: string): void {
       {
         label: "Compare with Current",
         icon: "⇆",
+        disabled: branchInfo?.current === true,
         action: () =>
           vscode.postMessage({
             type: "compare-with-current",
@@ -2236,6 +2641,7 @@ function showBranchContextMenu(e: MouseEvent, branchName: string): void {
       {
         label: "Compare File Tree...",
         icon: "⇆",
+        disabled: branchInfo?.current === true,
         action: () =>
           vscode.postMessage({
             type: "compare-branches",
@@ -2284,6 +2690,7 @@ function showBranchContextMenu(e: MouseEvent, branchName: string): void {
         label: "Delete Branch",
         icon: "✕",
         danger: true,
+        disabled: branchInfo?.current === true,
         action: async () => {
           const confirmed = await showDangerConfirmDialog({
             title: "Delete branch?",
@@ -2316,6 +2723,7 @@ type MenuItem =
       icon?: string;
       kbd?: string;
       danger?: boolean;
+      disabled?: boolean;
       submenuArrow?: boolean;
       action: () => void;
     }
@@ -2375,8 +2783,16 @@ function showContextMenu(
   items: (MenuItem | LegacyMenuItem)[],
   header?: MenuHeader,
 ): void {
+  if (!document.querySelector(".context-menu")) {
+    _contextMenuReturnFocus =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+  }
   const menu = document.createElement("div");
   menu.className = "context-menu";
+  menu.setAttribute("role", "menu");
+  menu.setAttribute("aria-label", header?.caption || "Actions");
   menu.style.left = `${x}px`;
   menu.style.top = `${y}px`;
 
@@ -2437,8 +2853,9 @@ function showContextMenu(
     }
     // Item (kind === "item" or legacy)
     const it = item as Extract<MenuItem, { action: () => void }> | LegacyMenuItem;
-    const isExtended = "kind" in it || "icon" in it || "kbd" in it || "danger" in it || "submenuArrow" in it;
+    const isExtended = "kind" in it || "icon" in it || "kbd" in it || "danger" in it || "disabled" in it || "submenuArrow" in it;
     const danger = isExtended && (it as { danger?: boolean }).danger === true;
+    const disabled = isExtended && (it as { disabled?: boolean }).disabled === true;
     const icon = isExtended ? (it as { icon?: string }).icon : undefined;
     const kbd = isExtended ? (it as { kbd?: string }).kbd : undefined;
     const submenuArrow = isExtended
@@ -2446,7 +2863,10 @@ function showContextMenu(
       : false;
 
     const el = document.createElement("div");
-    el.className = "context-menu-item" + (danger ? " danger" : "");
+    el.className = "context-menu-item" + (danger ? " danger" : "") + (disabled ? " disabled" : "");
+    el.setAttribute("role", "menuitem");
+    el.setAttribute("tabindex", "-1");
+    if (disabled) el.setAttribute("aria-disabled", "true");
 
     const iconSpan = document.createElement("span");
     iconSpan.className = "menu-icon";
@@ -2474,6 +2894,7 @@ function showContextMenu(
 
     el.addEventListener("mousedown", (e) => {
       e.stopPropagation(); // prevent document mousedown from removing menu before action runs
+      if (disabled) return;
       removeContextMenu();
       it.action();
     });
@@ -2482,6 +2903,7 @@ function showContextMenu(
 
   document.body.appendChild(menu);
   clampContextMenuToViewport(menu, x, y);
+  menu.querySelector<HTMLElement>(".context-menu-item:not(.disabled)")?.focus();
   // Use mousedown (not click) so dismissal works even if DOM is rebuilt during the event
   setTimeout(() => {
     document.addEventListener("mousedown", removeContextMenu, { once: true });
@@ -2521,12 +2943,39 @@ function clampContextMenuToViewport(
 function _onContextMenuKeyDown(e: KeyboardEvent): void {
   if (e.key === "Escape") {
     removeContextMenu();
+    e.preventDefault();
+    return;
+  }
+  const menu = document.querySelector<HTMLElement>(".context-menu");
+  if (!menu) return;
+  const items = Array.from(menu.querySelectorAll<HTMLElement>(".context-menu-item:not(.disabled)"));
+  if (items.length === 0) return;
+  const current = items.indexOf(document.activeElement as HTMLElement);
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    const delta = e.key === "ArrowDown" ? 1 : -1;
+    items[(current + delta + items.length) % items.length].focus();
+    e.preventDefault();
+  } else if (e.key === "Home" || e.key === "End") {
+    items[e.key === "Home" ? 0 : items.length - 1].focus();
+    e.preventDefault();
+  } else if (e.key === "Enter" || e.key === " ") {
+    const target = current >= 0 ? items[current] : items[0];
+    target.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+    e.preventDefault();
+  } else if (e.key === "Tab") {
+    removeContextMenu();
   }
 }
 
 function removeContextMenu(): void {
   document.querySelector(".context-menu")?.remove();
   document.removeEventListener("keydown", _onContextMenuKeyDown);
+  document
+    .querySelectorAll<HTMLElement>("[aria-expanded='true']")
+    .forEach((trigger) => trigger.setAttribute("aria-expanded", "false"));
+  const target = _contextMenuReturnFocus;
+  _contextMenuReturnFocus = null;
+  if (target?.isConnected) target.focus();
 }
 
 // ── Filter Handlers ──
@@ -2601,7 +3050,34 @@ function setupFilterHandlers(): void {
   });
 
   document.getElementById("btn-refresh")?.addEventListener("click", () => {
-    vscode.postMessage({ type: "refresh" });
+    if (state.fileHistoryMode) refreshFileHistoryView();
+    else vscode.postMessage({ type: "refresh" });
+  });
+
+  document.getElementById("btn-toggle-refs")?.addEventListener("click", () => {
+    state.refsVisible = !state.refsVisible;
+    persistUiState();
+    render();
+  });
+
+  document.getElementById("btn-compact-filters")?.addEventListener("click", () => {
+    showLogFiltersDialog();
+  });
+
+  document.getElementById("btn-clear-filters")?.addEventListener("click", () => {
+    state.filter = { sortOrder: state.filter.sortOrder || "topo" };
+    state.selectedBranch = "";
+    persistUiState();
+    vscode.postMessage({ type: "fetch-log", filter: state.filter });
+    render();
+  });
+
+  document.getElementById("btn-presentation")?.addEventListener("click", (e) => {
+    showPresentationMenu(e.currentTarget as HTMLElement);
+  });
+
+  document.getElementById("btn-more-actions")?.addEventListener("click", (e) => {
+    showMoreActionsMenu(e.currentTarget as HTMLElement);
   });
 
   document.getElementById("btn-clear-branch")?.addEventListener("click", () => {
@@ -2683,10 +3159,344 @@ function setupFilterHandlers(): void {
   });
 }
 
+function setupAuxToolbarHandlers(): void {
+  document.getElementById("btn-back-log")?.addEventListener("click", () => {
+    state.activeTab = "log";
+    render();
+  });
+  document.getElementById("btn-aux-refresh")?.addEventListener("click", () => {
+    if (state.activeTab === "console") {
+      vscode.postMessage({ type: "fetch-console-log" });
+    } else {
+      vscode.postMessage({ type: "refresh" });
+    }
+  });
+  document.getElementById("btn-toggle-refs")?.addEventListener("click", () => {
+    state.refsVisible = !state.refsVisible;
+    persistUiState();
+    render();
+  });
+  document.getElementById("btn-more-actions")?.addEventListener("click", (e) => {
+    showMoreActionsMenu(e.currentTarget as HTMLElement);
+  });
+}
+
+function showPresentationMenu(anchor: HTMLElement): void {
+  anchor.setAttribute("aria-expanded", "true");
+  const rect = anchor.getBoundingClientRect();
+  showContextMenu(rect.right, rect.bottom, [
+    {
+      label: `${state.filter.sortOrder === "date" ? "✓ " : ""}Sort by Commit Date`,
+      action: () => {
+        state.filter.sortOrder = state.filter.sortOrder === "date" ? "topo" : "date";
+        vscode.postMessage({ type: "fetch-log", filter: state.filter });
+        render();
+      },
+    },
+    {
+      label: `${state.compactRefs ? "✓ " : ""}Compact References`,
+      action: () => {
+        state.compactRefs = !state.compactRefs;
+        persistUiState();
+        renderCommitList();
+      },
+    },
+    {
+      label: `${state.refsVisible ? "✓ " : ""}Show Refs`,
+      action: () => {
+        state.refsVisible = !state.refsVisible;
+        persistUiState();
+        render();
+      },
+    },
+    {
+      label: `${state.detailsVisible ? "✓ " : ""}Show Commit Details`,
+      action: () => {
+        state.detailsVisible = !state.detailsVisible;
+        persistUiState();
+        render();
+      },
+    },
+    { kind: "separator" },
+    { kind: "group", label: "Columns" },
+    {
+      label: `${state.showAuthorColumn ? "✓ " : ""}Author`,
+      action: () => {
+        state.showAuthorColumn = !state.showAuthorColumn;
+        persistUiState();
+        renderCommitList();
+      },
+    },
+    {
+      label: `${state.showDateColumn ? "✓ " : ""}Date`,
+      action: () => {
+        state.showDateColumn = !state.showDateColumn;
+        persistUiState();
+        renderCommitList();
+      },
+    },
+    {
+      label: `${state.fileViewMode === "tree" ? "✓ " : ""}Tree View for Changes`,
+      action: () => {
+        state.fileViewMode = state.fileViewMode === "tree" ? "flat" : "tree";
+        persistUiState();
+        renderCommitDetail();
+      },
+    },
+    { kind: "separator" },
+    {
+      label: `${state.cherryHighlightEnabled ? "✓ " : ""}Highlight Cherry-Picked Commits`,
+      action: () => toggleCherryHighlight(),
+    },
+  ]);
+}
+
+function toggleCherryHighlight(): void {
+  if (state.cherryHighlightEnabled) {
+    state.cherryHighlightEnabled = false;
+    state.cherryHighlightBranch = "";
+    state.cherryPickedHashes = new Set();
+    render();
+    return;
+  }
+  const branches = state.branches
+    .filter((branch) => branch.name !== state.currentBranch)
+    .map((branch) => branch.name);
+  if (branches.length > 0) showCherryBranchPicker(branches);
+}
+
+function showMoreActionsMenu(anchor: HTMLElement): void {
+  anchor.setAttribute("aria-expanded", "true");
+  const rect = anchor.getBoundingClientRect();
+  const items: MenuItem[] = [
+    { kind: "group", label: "Repository" },
+    { label: "Fetch", icon: "↓", action: () => vscode.postMessage({ type: "quick-fetch" }) },
+    { label: "Pull", icon: "↧", action: () => vscode.postMessage({ type: "quick-pull" }) },
+    { label: "Pull with Options…", action: () => showPullOptionsDialog() },
+    { label: "Push", icon: "↑", action: () => vscode.postMessage({ type: "quick-push" }) },
+    {
+      label: "Push with Preview…",
+      icon: "↑",
+      action: () => {
+        const branchInfo = state.branches.find((branch) => branch.name === state.currentBranch && !branch.remote);
+        const remote = getUpstreamRemote(branchInfo?.upstream) || "origin";
+        vscode.postMessage({
+          type: "fetch-push-preview",
+          remote,
+          branch: state.currentBranch,
+          upstream: branchInfo?.upstream,
+        });
+      },
+    },
+    {
+      label: "Manage Remotes…",
+      action: () => {
+        state.remotesDialogOpen = true;
+        vscode.postMessage({ type: "fetch-remotes" });
+      },
+    },
+    { kind: "separator" },
+    { kind: "group", label: "Branches" },
+    { label: "New Branch…", icon: "+", action: () => vscode.postMessage({ type: "create-branch-dialog" }) },
+    { label: "Merge into Current…", icon: "⤳", action: () => showMergeBranchPicker() },
+    {
+      label: "Update Current Branch (Merge)",
+      action: () => state.currentBranch && vscode.postMessage({ type: "update-branch", name: state.currentBranch, strategy: "merge" }),
+    },
+    {
+      label: "Update Current Branch (Rebase)",
+      action: () => state.currentBranch && vscode.postMessage({ type: "update-branch", name: state.currentBranch, strategy: "rebase" }),
+    },
+    { label: "Clean Up Merged Branches…", action: () => vscode.postMessage({ type: "cleanup-merged-branches" }) },
+    { kind: "separator" },
+    { kind: "group", label: "Log" },
+    {
+      label: "Go to Hash…",
+      icon: "→",
+      action: () => vscode.postMessage({ type: "go-to-hash-dialog" }),
+    },
+    {
+      label: "Filter by Path…",
+      action: async () => {
+        const values = await showInputDialog({
+          title: "Filter Log by Path",
+          primaryLabel: "Apply",
+          fields: [{ key: "path", label: "Repository-relative Path", value: state.filter.paths?.[0] || "", placeholder: "src/feature/file.ts" }],
+        });
+        if (!values) return;
+        state.filter.paths = values.path ? [values.path] : undefined;
+        vscode.postMessage({ type: "fetch-log", filter: state.filter });
+        render();
+      },
+    },
+    {
+      label: "Clear All Filters",
+      disabled: !hasActiveLogFilter(),
+      action: () => {
+        state.filter = { sortOrder: state.filter.sortOrder || "topo" };
+        vscode.postMessage({ type: "fetch-log", filter: state.filter });
+        render();
+      },
+    },
+    {
+      label: "Save Current Filter…",
+      action: () => vscode.postMessage({ type: "save-filter-dialog", filter: state.filter }),
+    },
+  ];
+
+  if (state.activeTab === "log") {
+    items.push({
+      label: "Load Saved Filter…",
+      action: () => {
+        const list = document.getElementById("saved-filters-list");
+        if (!list) return;
+        list.style.display = "block";
+        vscode.postMessage({ type: "fetch-saved-filters" });
+      },
+    });
+  }
+
+  items.push(
+    { kind: "separator" },
+    { kind: "group", label: "Git Tools" },
+    {
+      label: state.activeTab === "console" ? "Back to Log" : "Git Console",
+      action: () => {
+        state.activeTab = state.activeTab === "console" ? "log" : "console";
+        if (state.activeTab === "console") vscode.postMessage({ type: "fetch-console-log" });
+        render();
+      },
+    },
+    {
+      label: `Stashes… (${state.stashes.length})`,
+      action: () => showStashManagerDialog(),
+    },
+    { label: "Worktrees…", action: () => vscode.postMessage({ type: "fetch-worktrees" }) },
+    { label: "Submodules…", action: () => vscode.postMessage({ type: "fetch-submodules" }) },
+    { label: "GPG Signing…", action: () => vscode.postMessage({ type: "fetch-gpg-config" }) },
+    { kind: "separator" },
+    { kind: "group", label: "Bisect" },
+    { label: "Start Bisect…", action: () => showBisectStartDialog() },
+    { label: "Show Bisect Log", action: () => vscode.postMessage({ type: "bisect-log" }) },
+    { label: "End Bisect", action: () => vscode.postMessage({ type: "bisect-reset" }) },
+  );
+
+  showContextMenu(rect.right, rect.bottom, items);
+}
+
+function showStashManagerDialog(): void {
+  const overlay = document.createElement("div");
+  overlay.className = "modal-overlay";
+  overlay.innerHTML = `
+    <div class="modal-dialog stash-manager-dialog" style="width:560px;max-height:70vh">
+      <div class="modal-header">
+        <span>Stashes</span>
+        <button class="modal-close" id="btn-close-stashes">×</button>
+      </div>
+      <div class="modal-body"><div id="stash-section" class="stash-manager-content"></div></div>
+      <div class="modal-footer"><button class="btn" id="btn-done-stashes">Close</button></div>
+    </div>
+  `;
+  document.body.appendChild(overlay);
+  renderStashSection();
+  const close = () => overlay.remove();
+  overlay.querySelector("#btn-close-stashes")?.addEventListener("click", close);
+  overlay.querySelector("#btn-done-stashes")?.addEventListener("click", close);
+}
+
+function showPullOptionsDialog(): void {
+  const branchInfo = state.branches.find(
+    (branch) => branch.name === state.currentBranch && !branch.remote,
+  );
+  const upstream = branchInfo?.upstream || "";
+  const defaultRemote = getUpstreamRemote(upstream) || "origin";
+  const defaultBranch = upstream.includes("/")
+    ? upstream.slice(upstream.indexOf("/") + 1)
+    : state.currentBranch;
+  const overlay = document.createElement("div");
+  overlay.className = "modal-overlay";
+  overlay.innerHTML = `
+    <div class="modal-dialog" style="width:420px;max-width:calc(100vw - 24px)">
+      <div class="modal-header"><span>Pull</span><button class="modal-close" id="btn-close-pull-options">×</button></div>
+      <div class="modal-body">
+        <div class="dialog-stack">
+          <div class="dialog-cols">
+            <div class="dialog-col"><label class="dialog-label" for="pull-remote">Remote</label><input class="dialog-input" id="pull-remote" value="${escapeHtml(defaultRemote)}"></div>
+            <div class="dialog-col"><label class="dialog-label" for="pull-branch">Branch</label><input class="dialog-input" id="pull-branch" value="${escapeHtml(defaultBranch || "")}"></div>
+          </div>
+          <div><label class="dialog-label" for="pull-strategy">Update Method</label>
+            <select class="dialog-input" id="pull-strategy">
+              <option value="merge">Merge</option>
+              <option value="rebase">Rebase</option>
+              <option value="ff-only">Fast-forward only</option>
+            </select>
+          </div>
+          <div class="dialog-hint">Pulls the selected remote branch into <code>${escapeHtml(state.currentBranch || "HEAD")}</code>.</div>
+        </div>
+      </div>
+      <div class="modal-footer"><button class="btn btn-primary" id="btn-do-pull-options">Pull</button><button class="btn" id="btn-cancel-pull-options">Cancel</button></div>
+    </div>`;
+  document.body.appendChild(overlay);
+  const close = () => overlay.remove();
+  overlay.querySelector("#btn-close-pull-options")?.addEventListener("click", close);
+  overlay.querySelector("#btn-cancel-pull-options")?.addEventListener("click", close);
+  overlay.querySelector("#btn-do-pull-options")?.addEventListener("click", () => {
+    const remote = (overlay.querySelector("#pull-remote") as HTMLInputElement).value.trim();
+    const branch = (overlay.querySelector("#pull-branch") as HTMLInputElement).value.trim();
+    const strategy = (overlay.querySelector("#pull-strategy") as HTMLSelectElement).value as "merge" | "rebase" | "ff-only";
+    vscode.postMessage({
+      type: "pull-with-options",
+      remote: remote || undefined,
+      branch: branch || undefined,
+      strategy,
+    });
+    close();
+  });
+}
+
+function showBisectStartDialog(): void {
+  const overlay = document.createElement("div");
+  overlay.className = "modal-overlay";
+  overlay.innerHTML = `
+    <div class="modal-dialog" style="width:420px;max-width:calc(100vw - 24px)">
+      <div class="modal-header"><span>Start Git Bisect</span><button class="modal-close" id="btn-close-bisect-start">×</button></div>
+      <div class="modal-body">
+        <div class="dialog-stack">
+          <div><label class="dialog-label" for="bisect-bad-ref">Known Bad Revision</label><input class="dialog-input" id="bisect-bad-ref" value="HEAD" placeholder="HEAD, branch, tag, or hash"></div>
+          <div><label class="dialog-label" for="bisect-good-ref">Known Good Revision</label><input class="dialog-input" id="bisect-good-ref" placeholder="branch, tag, or hash"></div>
+          <div class="dialog-hint">Git checks out commits between these revisions so each can be marked Good or Bad.</div>
+        </div>
+      </div>
+      <div class="modal-footer"><button class="btn btn-primary" id="btn-do-bisect-start">Start</button><button class="btn" id="btn-cancel-bisect-start">Cancel</button></div>
+    </div>`;
+  document.body.appendChild(overlay);
+  const close = () => overlay.remove();
+  overlay.querySelector("#btn-close-bisect-start")?.addEventListener("click", close);
+  overlay.querySelector("#btn-cancel-bisect-start")?.addEventListener("click", close);
+  overlay.querySelector("#btn-do-bisect-start")?.addEventListener("click", () => {
+    const bad = (overlay.querySelector("#bisect-bad-ref") as HTMLInputElement).value.trim();
+    const good = (overlay.querySelector("#bisect-good-ref") as HTMLInputElement).value.trim();
+    vscode.postMessage({ type: "bisect-start", bad: bad || undefined, good: good || undefined });
+    close();
+  });
+}
+
 function setupBranchSearch(): void {
-  document.getElementById("branch-search")?.addEventListener("input", (e) => {
+  const input = document.getElementById("branch-search") as HTMLInputElement | null;
+  input?.addEventListener("input", (e) => {
     state.branchSearchText = (e.target as HTMLInputElement).value;
     renderBranchTree();
+  });
+  input?.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && state.branchSearchText) {
+      state.branchSearchText = "";
+      input.value = "";
+      renderBranchTree();
+      event.preventDefault();
+    } else if (event.key === "ArrowDown") {
+      document.querySelector<HTMLElement>(".branch-tree .tree-node-label")?.focus();
+      event.preventDefault();
+    }
   });
 }
 
@@ -2695,27 +3505,68 @@ function setupBranchSearch(): void {
 function setupResizeHandles(): void {
   const leftHandle = document.getElementById("resize-left");
   const rightHandle = document.getElementById("resize-right");
+  const detailsHandle = document.getElementById("resize-details");
   const branchPanel = document.getElementById("branch-panel");
   const detailPanel = document.getElementById("detail-panel");
 
   if (leftHandle && branchPanel) {
-    setupResize(leftHandle, branchPanel, "width", 100, 400);
+    setupHorizontalResize(
+      leftHandle,
+      branchPanel,
+      148,
+      Math.max(148, Math.min(420, window.innerWidth - 300)),
+      false,
+      (width) => {
+      state.refsPanelWidth = width;
+      persistUiState();
+      },
+    );
   }
   if (rightHandle && detailPanel) {
-    setupResize(rightHandle, detailPanel, "width", 200, 600, true);
+    setupHorizontalResize(rightHandle, detailPanel, 200, 600, true, (width) => {
+      if (_isComparePanel) {
+        state.compareDetailsWidth = width;
+        persistUiState();
+      }
+    });
+  }
+  if (detailsHandle && detailPanel) {
+    setupVerticalResize(detailsHandle, detailPanel);
   }
 }
 
-function setupResize(
+function setupResponsiveLayout(): void {
+  _layoutResizeObserver?.disconnect();
+  const main = document.querySelector<HTMLElement>(".log-main");
+  if (!main || typeof ResizeObserver === "undefined") return;
+  const apply = () => {
+    const width = main.getBoundingClientRect().width;
+    main.classList.toggle("toolbar-compact", width < 600);
+    main.classList.toggle("toolbar-very-compact", width < 460);
+  };
+  apply();
+  _layoutResizeObserver = new ResizeObserver(apply);
+  _layoutResizeObserver.observe(main);
+}
+
+function setupHorizontalResize(
   handle: HTMLElement,
   panel: HTMLElement,
-  prop: string,
   min: number,
   max: number,
   reverse = false,
+  onComplete?: (width: number) => void,
 ): void {
   let startX: number;
   let startWidth: number;
+  const applyWidth = (width: number) => {
+    const nextWidth = Math.max(min, Math.min(max, width));
+    panel.style.width = `${nextWidth}px`;
+    panel.style.minWidth = `${nextWidth}px`;
+    panel.style.maxWidth = `${nextWidth}px`;
+    handle.setAttribute("aria-valuenow", String(Math.round(nextWidth)));
+    return nextWidth;
+  };
 
   handle.addEventListener("mousedown", (e: MouseEvent) => {
     startX = e.clientX;
@@ -2728,18 +3579,115 @@ function setupResize(
 
   function onMouseMove(e: MouseEvent) {
     const delta = reverse ? startX - e.clientX : e.clientX - startX;
-    const newWidth = Math.max(min, Math.min(max, startWidth + delta));
-    panel.style.width = `${newWidth}px`;
-    panel.style.minWidth = `${newWidth}px`;
-    panel.style.maxWidth = `${newWidth}px`;
+    applyWidth(startWidth + delta);
   }
 
   function onMouseUp() {
     document.removeEventListener("mousemove", onMouseMove);
     document.removeEventListener("mouseup", onMouseUp);
     document.body.style.cursor = "";
+    onComplete?.(Math.round(panel.getBoundingClientRect().width));
   }
+
+  handle.addEventListener("keydown", (event) => {
+    const current = panel.getBoundingClientRect().width;
+    let next: number | null = null;
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      const physicalDelta = event.key === "ArrowRight" ? 8 : -8;
+      next = current + (reverse ? -physicalDelta : physicalDelta);
+    } else if (event.key === "Home") {
+      next = reverse ? max : min;
+    } else if (event.key === "End") {
+      next = reverse ? min : max;
+    }
+    if (next === null) return;
+    const width = applyWidth(next);
+    onComplete?.(Math.round(width));
+    event.preventDefault();
+  });
 }
+
+function setupVerticalResize(handle: HTMLElement, panel: HTMLElement): void {
+  let startY = 0;
+  let startHeight = 0;
+
+  const applyHeight = (height: number) => {
+    const bounds = getDetailsHeightBounds();
+    const nextHeight = Math.max(bounds.min, Math.min(bounds.max, height));
+    panel.style.height = `${nextHeight}px`;
+    panel.style.minHeight = `${nextHeight}px`;
+    panel.style.maxHeight = `${nextHeight}px`;
+    handle.setAttribute("aria-valuemax", String(bounds.max));
+    handle.setAttribute("aria-valuenow", String(Math.round(nextHeight)));
+    state.detailsHeight = nextHeight;
+    return nextHeight;
+  };
+
+  const onMouseMove = (e: MouseEvent) => {
+    applyHeight(startHeight + startY - e.clientY);
+  };
+  const onMouseUp = () => {
+    document.removeEventListener("mousemove", onMouseMove);
+    document.removeEventListener("mouseup", onMouseUp);
+    document.body.style.cursor = "";
+    document.body.style.userSelect = "";
+    persistUiState();
+  };
+  handle.addEventListener("mousedown", (e: MouseEvent) => {
+    startY = e.clientY;
+    startHeight = panel.getBoundingClientRect().height;
+    document.addEventListener("mousemove", onMouseMove);
+    document.addEventListener("mouseup", onMouseUp);
+    document.body.style.cursor = "row-resize";
+    document.body.style.userSelect = "none";
+    e.preventDefault();
+  });
+  handle.addEventListener("keydown", (event) => {
+    const bounds = getDetailsHeightBounds();
+    let next: number | null = null;
+    if (event.key === "ArrowUp") next = panel.getBoundingClientRect().height + 8;
+    else if (event.key === "ArrowDown") next = panel.getBoundingClientRect().height - 8;
+    else if (event.key === "Home") next = bounds.max;
+    else if (event.key === "End") next = bounds.min;
+    if (next === null) return;
+    applyHeight(next);
+    persistUiState();
+    event.preventDefault();
+  });
+}
+
+function getDetailsHeightBounds(): { min: number; max: number } {
+  const min = 60;
+  const operationHeight = state.operationState.type === "none" ? 0 : 35;
+  const max = Math.max(
+    min,
+    window.innerHeight - 30 - operationHeight - 4 - 64,
+  );
+  return { min, max };
+}
+
+function getRenderedDetailsHeight(): number {
+  const bounds = getDetailsHeightBounds();
+  return Math.max(
+    bounds.min,
+    Math.min(bounds.max, state.detailsHeight || 210),
+  );
+}
+
+function applyRenderedDetailsHeight(): void {
+  const panel = document.getElementById("detail-panel");
+  if (!panel) return;
+  const height = getRenderedDetailsHeight();
+  panel.style.height = `${height}px`;
+  panel.style.minHeight = `${height}px`;
+  panel.style.maxHeight = `${height}px`;
+  const handle = document.getElementById("resize-details");
+  const bounds = getDetailsHeightBounds();
+  handle?.setAttribute("aria-valuemax", String(bounds.max));
+  handle?.setAttribute("aria-valuenow", String(Math.round(height)));
+}
+
+window.addEventListener("resize", applyRenderedDetailsHeight);
 
 // ── Helpers ──
 
@@ -2798,18 +3746,25 @@ function getPanelSubtitle(): string {
     : branch;
 }
 
+function findCommitByHash(hash: string): CommitInfo | undefined {
+  return (
+    state.commits.find((commit) => commit.hash === hash) ||
+    state.compare?.onlyInBranch.find((commit) => commit.hash === hash) ||
+    state.compare?.onlyInOther.find((commit) => commit.hash === hash)
+  );
+}
+
 function selectCommit(hash: string): void {
   // In compare-panel mode `state.commits` is empty — the diverged commits live
   // on `state.compare`. Look there too so things like clicking a parent hash
   // in the detail panel don't blow away the current selection.
-  let commit = state.commits.find((c) => c.hash === hash);
-  if (!commit && state.compare) {
-    commit =
-      state.compare.onlyInBranch.find((c) => c.hash === hash) ||
-      state.compare.onlyInOther.find((c) => c.hash === hash);
-  }
+  const commit = findCommitByHash(hash);
   if (commit) {
+    state.showingConflicts = false;
     state.selectedCommit = commit;
+    state.selectedFiles = [];
+    state.selectedDetailFilePath = "";
+    state.detailLoading = true;
     state.selectedIndex = state.commits.indexOf(commit);
     state.requestedCommitDetailHash = hash;
   } else if (_isComparePanel) {
@@ -2817,17 +3772,20 @@ function selectCommit(hash: string): void {
     // so the user can still inspect it, but keep the previous selection
     // metadata intact rather than blanking the panel.
     state.requestedCommitDetailHash = hash;
+    state.detailLoading = true;
   } else {
     state.selectedIndex = -1;
     state.selectedCommit = null;
     state.selectedFiles = [];
+    state.selectedDetailFilePath = "";
+    state.detailLoading = false;
     state.requestedCommitDetailHash = null;
     return;
   }
   vscode.postMessage({ type: "fetch-commit-detail", hash });
   vscode.postMessage({ type: "fetch-branches-containing", hash });
   renderVisible();
-  updateStatusBar();
+  renderCommitDetail();
 }
 
 function formatDate(timestamp: number): string {
@@ -2888,6 +3846,8 @@ function showError(message: string): void {
   if (root) {
     const errEl = document.createElement("div");
     errEl.className = "error-toast";
+    errEl.setAttribute("role", "alert");
+    errEl.setAttribute("aria-live", "assertive");
     errEl.textContent = message;
     root.appendChild(errEl);
     setTimeout(() => errEl.remove(), 5000);
@@ -2899,6 +3859,8 @@ function renderLoading(): void {
   if (state.loading && !existing) {
     const bar = document.createElement("div");
     bar.className = "loading-bar";
+    bar.setAttribute("role", "progressbar");
+    bar.setAttribute("aria-label", "Loading Git history");
     document.getElementById("root")?.prepend(bar);
   } else if (!state.loading && existing) {
     existing.remove();
@@ -2934,17 +3896,28 @@ function renderOperationBanner(): void {
   };
   const label = labels[opType] || opType;
   const hasConflicts = state.conflictFiles.length > 0;
+  const conflictsButton = hasConflicts
+    ? `<button class="op-btn" id="op-view-conflicts">View ${state.conflictFiles.length} Conflict${state.conflictFiles.length === 1 ? "" : "s"}</button>`
+    : "";
+  const continueDisabled = hasConflicts
+    ? ' disabled aria-disabled="true"'
+    : "";
+  const resolveConflictsHint = hasConflicts
+    ? '<span class="op-hint">Resolve all conflicts to continue</span>'
+    : "";
 
   let buttons = "";
   if (opType === "rebase") {
     buttons = `
-      <button class="op-btn" id="op-continue">Continue</button>
+      ${resolveConflictsHint}
+      <button class="op-btn" id="op-continue"${continueDisabled}>Continue</button>
       <button class="op-btn" id="op-skip">Skip</button>
       <button class="op-btn op-btn-danger" id="op-abort">Abort</button>
     `;
   } else if (opType === "cherry-pick") {
     buttons = `
-      <button class="op-btn" id="op-continue">Continue</button>
+      ${resolveConflictsHint}
+      <button class="op-btn" id="op-continue"${continueDisabled}>Continue</button>
       <button class="op-btn op-btn-danger" id="op-abort">Abort</button>
     `;
   } else if (opType === "merge") {
@@ -2956,14 +3929,20 @@ function renderOperationBanner(): void {
   }
 
   container.innerHTML = `
-    <div class="operation-banner op-${opType}">
+    <div class="operation-banner op-${opType}" role="status" aria-live="polite">
       <span class="op-label">⚠ ${label}${detail ? ": " + escapeHtml(detail) : ""} in progress</span>
-      <div class="op-actions">${buttons}</div>
+      <div class="op-actions">${conflictsButton}${buttons}</div>
     </div>
   `;
 
   document.getElementById("op-continue")?.addEventListener("click", () => {
     vscode.postMessage({ type: `${opType}-continue` as any });
+  });
+  document.getElementById("op-view-conflicts")?.addEventListener("click", () => {
+    state.showingConflicts = true;
+    state.detailsVisible = true;
+    persistUiState();
+    showConflictFiles(state.conflictFiles);
   });
   document.getElementById("op-skip")?.addEventListener("click", () => {
     vscode.postMessage({ type: "rebase-skip" });
@@ -3005,12 +3984,12 @@ function renderStashSection(): void {
           ${state.stashes
             .map(
               (s) => `
-            <div class="stash-entry" data-index="${s.index}">
+            <div class="stash-entry" data-index="${s.index}" tabindex="0" role="group" aria-label="Stash ${s.index}: ${escapeHtml(s.message || `stash@{${s.index}}`)}">
               <span class="stash-name" title="${escapeHtml(s.message)}">${escapeHtml(s.message || `stash@{${s.index}}`)}</span>
               <div class="stash-actions">
-                <button class="icon-btn stash-apply-btn" data-index="${s.index}" title="Apply"><span class="codicon codicon-run"></span></button>
-                <button class="icon-btn stash-pop-btn" data-index="${s.index}" title="Pop"><span class="codicon codicon-reply"></span></button>
-                <button class="icon-btn stash-drop-btn" data-index="${s.index}" title="Drop"><span class="codicon codicon-close"></span></button>
+                <button class="icon-btn stash-apply-btn" data-index="${s.index}" title="Apply" aria-label="Apply stash ${s.index}"><span class="codicon codicon-run"></span></button>
+                <button class="icon-btn stash-pop-btn" data-index="${s.index}" title="Pop" aria-label="Pop stash ${s.index}"><span class="codicon codicon-reply"></span></button>
+                <button class="icon-btn stash-drop-btn" data-index="${s.index}" title="Drop" aria-label="Drop stash ${s.index}"><span class="codicon codicon-close"></span></button>
               </div>
             </div>
           `,
@@ -3027,8 +4006,13 @@ function renderStashSection(): void {
   });
 
   // Stash clear
-  document.getElementById("btn-stash-clear")?.addEventListener("click", () => {
-    vscode.postMessage({ type: "stash-clear" });
+  document.getElementById("btn-stash-clear")?.addEventListener("click", async () => {
+    const confirmed = await showDangerConfirmDialog({
+      title: "Delete all stashes?",
+      primaryLabel: "Delete All",
+      message: "This permanently deletes every stash in this repository.",
+    });
+    if (confirmed) vscode.postMessage({ type: "stash-clear" });
   });
 
   // Individual stash actions
@@ -3049,10 +4033,16 @@ function renderStashSection(): void {
   });
 
   container.querySelectorAll(".stash-drop-btn").forEach((el) => {
-    el.addEventListener("click", (e) => {
+    el.addEventListener("click", async (e) => {
       e.stopPropagation();
       const index = parseInt((el as HTMLElement).dataset.index!, 10);
-      vscode.postMessage({ type: "stash-drop", index });
+      const confirmed = await showDangerConfirmDialog({
+        title: "Drop stash?",
+        primaryLabel: "Drop",
+        message: "This permanently deletes",
+        ref: `stash@{${index}}`,
+      });
+      if (confirmed) vscode.postMessage({ type: "stash-drop", index });
     });
   });
 
@@ -3062,6 +4052,30 @@ function renderStashSection(): void {
       ev.preventDefault();
       const index = parseInt((el as HTMLElement).dataset.index!, 10);
       showStashContextMenu(ev as MouseEvent, index);
+    });
+    el.addEventListener("keydown", (event) => {
+      const keyboardEvent = event as KeyboardEvent;
+      const entry = el as HTMLElement;
+      // Let the focused Apply / Pop / Drop button handle Enter and Space.
+      // The parent row must not intercept and move focus back to Apply.
+      if ((event.target as HTMLElement | null)?.closest("button")) return;
+      if (keyboardEvent.key === "Enter" || keyboardEvent.key === "ArrowRight") {
+        entry.querySelector<HTMLElement>(".stash-apply-btn")?.focus();
+        keyboardEvent.preventDefault();
+      } else if (
+        keyboardEvent.key === "ContextMenu" ||
+        (keyboardEvent.shiftKey && keyboardEvent.key === "F10")
+      ) {
+        const rect = entry.getBoundingClientRect();
+        showStashContextMenu(
+          new MouseEvent("contextmenu", {
+            clientX: rect.left,
+            clientY: rect.bottom,
+          }),
+          parseInt(entry.dataset.index!, 10),
+        );
+        keyboardEvent.preventDefault();
+      }
     });
   });
 }
@@ -3085,7 +4099,15 @@ function showStashContextMenu(e: MouseEvent, index: number): void {
       label: "Drop Stash",
       icon: "✕",
       danger: true,
-      action: () => vscode.postMessage({ type: "stash-drop", index }),
+      action: async () => {
+        const confirmed = await showDangerConfirmDialog({
+          title: "Drop stash?",
+          primaryLabel: "Drop",
+          message: "This permanently deletes",
+          ref: `stash@{${index}}`,
+        });
+        if (confirmed) vscode.postMessage({ type: "stash-drop", index });
+      },
     },
   ];
   showContextMenu(e.clientX, e.clientY, items);
@@ -3138,7 +4160,15 @@ function showTagContextMenu(e: MouseEvent, tagName: string): void {
       label: "Delete Tag",
       icon: "✕",
       danger: true,
-      action: () => vscode.postMessage({ type: "delete-tag", name: tagName }),
+      action: async () => {
+        const confirmed = await showDangerConfirmDialog({
+          title: "Delete tag?",
+          primaryLabel: "Delete",
+          message: "This permanently deletes tag",
+          ref: tagName,
+        });
+        if (confirmed) vscode.postMessage({ type: "delete-tag", name: tagName });
+      },
     },
   ];
   showContextMenu(e.clientX, e.clientY, items, {
@@ -3156,6 +4186,10 @@ function showCompareResult(
 ): void {
   const container = document.getElementById("commit-detail");
   if (!container) return;
+  state.detailsVisible = true;
+  persistUiState();
+  document.getElementById("detail-panel")?.classList.remove("is-empty");
+  document.getElementById("resize-details")?.classList.remove("hidden");
   const leftLabel = formatRefLabel(hash1);
   const rightLabel = formatRefLabel(hash2);
   container.innerHTML = `
@@ -3169,7 +4203,7 @@ function showCompareResult(
       <div class="files-header">
         <span class="files-title">Changed Files (${files.length})</span>
       </div>
-      <div class="file-tree" id="file-tree">
+      <div class="file-tree" id="file-tree" role="tree" tabindex="0" aria-label="Compared files">
         ${renderFlatFileList(files)}
       </div>
     </div>
@@ -3177,6 +4211,17 @@ function showCompareResult(
 
   container.querySelectorAll(".file-node").forEach((el) => {
     el.addEventListener("click", () => {
+      container.querySelectorAll<HTMLElement>(".file-node").forEach((node) => {
+        node.classList.remove("selected");
+        node.setAttribute("aria-selected", "false");
+        node.tabIndex = -1;
+      });
+      el.classList.add("selected");
+      el.setAttribute("aria-selected", "true");
+      (el as HTMLElement).tabIndex = 0;
+      (el as HTMLElement).focus();
+    });
+    const openDiff = () => {
       const filePath = (el as HTMLElement).dataset.path!;
       const file = files.find((candidate) => candidate.path === filePath);
       vscode.postMessage({
@@ -3188,6 +4233,42 @@ function showCompareResult(
         leftFilePath: file?.oldPath || filePath,
         rightFilePath: filePath,
       });
+    };
+    el.addEventListener("dblclick", openDiff);
+    el.addEventListener("keydown", (event) => {
+      if ((event as KeyboardEvent).key === "Enter") {
+        event.preventDefault();
+        openDiff();
+      }
+    });
+  });
+  const comparedFileTree = container.querySelector<HTMLElement>("#file-tree");
+  const comparedFiles = Array.from(
+    container.querySelectorAll<HTMLElement>(".file-node"),
+  );
+  if (comparedFiles[0]) comparedFiles[0].tabIndex = 0;
+  comparedFileTree?.addEventListener("keydown", (event) => {
+    if (event.target !== comparedFileTree) return;
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Enter") return;
+    const target = comparedFiles[0];
+    if (!target) return;
+    target.focus();
+    if (event.key === "Enter") target.click();
+    event.preventDefault();
+  });
+  comparedFiles.forEach((file, index) => {
+    file.addEventListener("keydown", (event) => {
+      if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+      comparedFiles[
+        Math.max(
+          0,
+          Math.min(
+            comparedFiles.length - 1,
+            index + (event.key === "ArrowDown" ? 1 : -1),
+          ),
+        )
+      ]?.click();
+      event.preventDefault();
     });
   });
 }
@@ -3207,19 +4288,13 @@ function renderCompareOnly(root: HTMLElement): void {
     // Pre-data state: render an empty shell so the layout doesn't flash.
     root.innerHTML = `
       <div class="toolwindow-shell">
-        <div class="git-log-container">
+        <div class="git-log-container compare-layout">
           <div class="commit-list-panel cmp-panel">
-            <div class="cmp-summary">
-              Loading comparison
-              ${
-                _compareInit
-                  ? `<span class="cmp-branch-current">${escapeHtml(_compareInit.branch)}</span> ↔ <span class="cmp-branch-other">${escapeHtml(_compareInit.otherBranch)}</span>`
-                  : ""
-              }
-            </div>
+            <div class="cmp-summary">${state.errorMessage ? "Comparison failed" : "Loading comparison"}${_compareInit ? ` <span class="cmp-branch-current">${escapeHtml(_compareInit.branch)}</span> ↔ <span class="cmp-branch-other">${escapeHtml(_compareInit.otherBranch)}</span>` : ""}</div>
+            ${state.errorMessage ? `<div class="log-state-view log-error-state" role="alert"><span class="codicon codicon-error"></span><strong>Could not compare branches</strong><span>${escapeHtml(state.errorMessage)}</span><button class="btn" id="btn-retry-compare">Retry</button></div>` : '<div class="log-state-view" role="status"><span class="state-spinner"></span><span>Loading diverging commits…</span></div>'}
           </div>
-          <div class="resize-handle" id="resize-right"></div>
-          <div class="detail-panel" id="detail-panel">
+          <div class="resize-handle" id="resize-right" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Resize comparison details" aria-valuemin="200" aria-valuemax="600" aria-valuenow="${Math.round(state.compareDetailsWidth)}"></div>
+          <div class="detail-panel is-empty" id="detail-panel" style="width:${state.compareDetailsWidth}px;min-width:${state.compareDetailsWidth}px;max-width:${state.compareDetailsWidth}px">
             <div id="commit-detail" class="commit-detail">
               <div class="empty-state">
                 <div class="empty-state-icon codicon codicon-git-commit"></div>
@@ -3230,14 +4305,20 @@ function renderCompareOnly(root: HTMLElement): void {
         </div>
       </div>
     `;
+    document.getElementById("btn-retry-compare")?.addEventListener("click", () => {
+      if (!_compareInit) return;
+      state.errorMessage = "";
+      vscode.postMessage({ type: "compare-with-current", name: _compareInit.otherBranch });
+      renderCompareOnly(root);
+    });
     return;
   }
   root.innerHTML = `
     <div class="toolwindow-shell">
-      <div class="git-log-container">
+      <div class="git-log-container compare-layout">
         ${renderComparePanel(cmp)}
-        <div class="resize-handle" id="resize-right"></div>
-        <div class="detail-panel" id="detail-panel">
+        <div class="resize-handle" id="resize-right" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Resize comparison details" aria-valuemin="200" aria-valuemax="600" aria-valuenow="${Math.round(state.compareDetailsWidth)}"></div>
+        <div class="detail-panel ${state.selectedCommit ? "" : "is-empty"}" id="detail-panel" style="width:${state.compareDetailsWidth}px;min-width:${state.compareDetailsWidth}px;max-width:${state.compareDetailsWidth}px">
           <div id="commit-detail" class="commit-detail">
             <div class="empty-state">
               <div class="empty-state-icon codicon codicon-git-commit"></div>
@@ -3276,13 +4357,18 @@ function renderComparePanel(cmp: NonNullable<typeof state.compare>): string {
           `Commits that exist in <strong>${escapeHtml(cmp.branch)}</strong> but don&#39;t exist in <strong>${escapeHtml(cmp.otherBranch)}</strong>`,
           cmp.onlyInBranch,
           cmp.topFilter,
+          cmp.topUser,
+          cmp.topDate,
           cmp.selectedHash,
         )}
+        <div class="cmp-pane-resize" id="resize-compare-panes" role="separator" tabindex="0" aria-orientation="horizontal" aria-label="Resize comparison panes" aria-valuemin="25" aria-valuemax="75" aria-valuenow="${Math.round(state.compareSplitPercent)}"></div>
         ${renderComparePane(
           "bottom",
           `Commits that exist in <strong>${escapeHtml(cmp.otherBranch)}</strong> but don&#39;t exist in <strong>${escapeHtml(cmp.branch)}</strong>`,
           cmp.onlyInOther,
           cmp.bottomFilter,
+          cmp.bottomUser,
+          cmp.bottomDate,
           cmp.selectedHash,
         )}
       </div>
@@ -3293,16 +4379,21 @@ function renderComparePanel(cmp: NonNullable<typeof state.compare>): string {
 function filterCompareCommits(
   commits: CommitInfo[],
   filter: string,
+  user: string,
+  datePreset: "" | "today" | "week" | "month",
 ): CommitInfo[] {
-  if (!filter) return commits;
   const q = filter.toLowerCase();
+  const nowSeconds = Date.now() / 1000;
+  const cutoff = datePreset === "today"
+    ? nowSeconds - 86400
+    : datePreset === "week"
+      ? nowSeconds - 7 * 86400
+      : datePreset === "month"
+        ? nowSeconds - 31 * 86400
+        : 0;
   return commits.filter((c) => {
-    return (
-      c.hash.toLowerCase().includes(q) ||
-      c.shortHash.toLowerCase().includes(q) ||
-      c.subject.toLowerCase().includes(q) ||
-      c.authorName.toLowerCase().includes(q)
-    );
+    const matchesText = !q || c.hash.toLowerCase().includes(q) || c.shortHash.toLowerCase().includes(q) || c.subject.toLowerCase().includes(q) || c.authorName.toLowerCase().includes(q);
+    return matchesText && (!user || c.authorName === user) && (!cutoff || c.authorTimestamp >= cutoff);
   });
 }
 
@@ -3311,21 +4402,26 @@ function renderComparePane(
   titleHtml: string,
   commits: CommitInfo[],
   filter: string,
+  user: string,
+  datePreset: "" | "today" | "week" | "month",
   selectedHash: string | null,
 ): string {
-  const filtered = filterCompareCommits(commits, filter);
+  const filtered = filterCompareCommits(commits, filter, user, datePreset);
+  const users = Array.from(new Set(commits.map((commit) => commit.authorName))).sort((a, b) => a.localeCompare(b));
+  const hasFilter = Boolean(filter || user || datePreset);
+  const paneHasSelection = filtered.some((commit) => commit.hash === selectedHash);
   return `
-    <div class="cmp-pane" data-pane="${paneId}">
-      <div class="cmp-pane-toolbar">
+    <div class="cmp-pane" data-pane="${paneId}" style="${paneId === "top" ? `flex:0 0 ${state.compareSplitPercent}%` : "flex:1 1 auto"}">
+      <div class="cmp-pane-toolbar" role="toolbar" aria-label="${paneId === "top" ? "Upper" : "Lower"} comparison filters">
         <div class="cmp-filter-group">
           <input type="text" class="search-input cmp-filter-input"
             data-pane="${paneId}"
+            aria-label="Filter ${paneId === "top" ? "upper" : "lower"} comparison by text or hash"
             placeholder="Text or hash" value="${escapeHtml(filter)}">
         </div>
         <div class="cmp-filter-group">
-          <button class="filter-chip-btn" disabled title="Branch filter (n/a)">Branch <span class="codicon codicon-chevron-down"></span></button>
-          <button class="filter-chip-btn" disabled title="User filter (n/a)">User <span class="codicon codicon-chevron-down"></span></button>
-          <button class="filter-chip-btn" disabled title="Date filter (n/a)">Date <span class="codicon codicon-chevron-down"></span></button>
+          <label class="cmp-select-wrap ${user ? "active" : ""}"><span>User</span><select class="cmp-user-filter" data-pane="${paneId}" aria-label="Filter comparison by author"><option value="">All</option>${users.map((name) => `<option value="${escapeHtml(name)}" ${name === user ? "selected" : ""}>${escapeHtml(name)}</option>`).join("")}</select></label>
+          <label class="cmp-select-wrap ${datePreset ? "active" : ""}"><span>Date</span><select class="cmp-date-filter" data-pane="${paneId}" aria-label="Filter comparison by date"><option value="" ${!datePreset ? "selected" : ""}>Any</option><option value="today" ${datePreset === "today" ? "selected" : ""}>Today</option><option value="week" ${datePreset === "week" ? "selected" : ""}>This Week</option><option value="month" ${datePreset === "month" ? "selected" : ""}>This Month</option></select></label>
         </div>
         <div class="cmp-toolbar-spacer"></div>
         <button class="icon-btn cmp-pane-refresh" data-pane="${paneId}" title="Refresh comparison">
@@ -3334,12 +4430,12 @@ function renderComparePane(
       </div>
       <div class="cmp-pane-header">
         <span class="cmp-pane-title">${titleHtml}</span>
-        <span class="cmp-pane-count">${filtered.length}${filter ? `/${commits.length}` : ""}</span>
+        <span class="cmp-pane-count">${filtered.length}${hasFilter ? `/${commits.length}` : ""}</span>
       </div>
       ${
         filtered.length === 0
           ? `<div class="cmp-pane-empty">${
-              filter
+              hasFilter
                 ? "No commits match the filter"
                 : "No diverging commits"
             }</div>`
@@ -3353,14 +4449,15 @@ function renderComparePane(
               const renderGraphCell = (i: number): string => {
                 const top =
                   i > 0
-                    ? `<line x1="7" y1="0" x2="7" y2="8" stroke="${laneColor}" stroke-width="1.25" />`
+                    ? `<line x1="8" y1="0" x2="8" y2="7" stroke="${laneColor}" stroke-width="1.5" />`
                     : "";
                 const bottom =
                   i < lastIdx
-                    ? `<line x1="7" y1="14" x2="7" y2="22" stroke="${laneColor}" stroke-width="1.25" />`
+                    ? `<line x1="8" y1="15" x2="8" y2="22" stroke="${laneColor}" stroke-width="1.5" />`
                     : "";
-                const dot = `<circle class="graph-node" cx="7" cy="11" r="3.2" fill="var(--ig-bg)" stroke="${laneColor}" stroke-width="1.5" />`;
-                return `<svg class="graph-svg" width="14" height="22">${top}${bottom}${dot}</svg>`;
+                const selected = selectedHash === filtered[i]?.hash;
+                const dot = `<circle class="graph-node graph-node-filled" cx="8" cy="11" r="4" fill="${laneColor}" stroke="${laneColor}" stroke-width="${selected ? 2.5 : 1.5}" />`;
+                return `<svg class="graph-svg" width="16" height="22" aria-hidden="true" focusable="false">${top}${bottom}${dot}</svg>`;
               };
               return `
         <div class="cmp-pane-list-header">
@@ -3370,13 +4467,13 @@ function renderComparePane(
           <span class="cmp-col-author">Author</span>
           <span class="cmp-col-date">Date</span>
         </div>
-        <div class="cmp-pane-body" data-pane-body="${paneId}">
+        <div class="cmp-pane-body" data-pane-body="${paneId}" role="listbox" aria-label="Diverging commits">
           ${filtered
             .map((c, i) => {
               const date = formatDate(c.authorTimestamp);
               const isSel = selectedHash === c.hash;
               return `
-                <div class="cmp-commit-row${isSel ? " selected" : ""}" data-hash="${escapeHtml(c.hash)}" title="${escapeHtml(c.subject)}">
+                <div class="cmp-commit-row${isSel ? " selected" : ""}" data-hash="${escapeHtml(c.hash)}" title="${escapeHtml(c.subject)}" role="option" aria-selected="${isSel}" tabindex="${isSel || (!paneHasSelection && i === 0) ? "0" : "-1"}">
                   <span class="cmp-col-graph">${renderGraphCell(i)}</span>
                   <span class="cmp-col-hash">${escapeHtml(c.shortHash)}</span>
                   <span class="cmp-col-subject">${escapeHtml(c.subject)}</span>
@@ -3412,17 +4509,72 @@ function setupCompareHandlers(scope: ParentNode = document): void {
 
       state.selectedCommit = commit;
       state.selectedFiles = [];
+      state.selectedDetailFilePath = "";
+      state.detailLoading = true;
       state.requestedCommitDetailHash = hash;
       vscode.postMessage({ type: "fetch-commit-detail", hash });
       vscode.postMessage({ type: "fetch-branches-containing", hash });
 
       // Selection class toggle still runs across the whole document — both
       // panes share the single-selection invariant.
-      document.querySelectorAll(".cmp-commit-row").forEach((r) => {
-        const h = (r as HTMLElement).dataset.hash;
-        r.classList.toggle("selected", h === hash);
+      document.querySelectorAll<HTMLElement>(".cmp-pane-body").forEach((body) => {
+        const rows = Array.from(
+          body.querySelectorAll<HTMLElement>(".cmp-commit-row"),
+        );
+        const selectedRow = rows.find((row) => row.dataset.hash === hash);
+        rows.forEach((row, index) => {
+          const isSelected = row === selectedRow;
+          row.classList.toggle("selected", isSelected);
+          row.setAttribute("aria-selected", isSelected ? "true" : "false");
+          row.tabIndex = isSelected || (!selectedRow && index === 0) ? 0 : -1;
+        });
       });
+      (el as HTMLElement).focus();
       renderCommitDetail();
+    });
+    el.addEventListener("dblclick", () => {
+      const hash = (el as HTMLElement).dataset.hash;
+      if (hash) openCommitFirstDiff(hash);
+    });
+    el.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      const hash = (el as HTMLElement).dataset.hash;
+      if (hash) {
+        if (state.compare?.selectedHash !== hash) (el as HTMLElement).click();
+        showCompareCommitContextMenu(event as MouseEvent, hash);
+      }
+    });
+    el.addEventListener("keydown", (event) => {
+      const keyboardEvent = event as KeyboardEvent;
+      const hash = (el as HTMLElement).dataset.hash;
+      if (!hash) return;
+      if (keyboardEvent.key === "Enter") {
+        keyboardEvent.preventDefault();
+        if (state.compare?.selectedHash === hash) openCommitFirstDiff(hash);
+        else (el as HTMLElement).click();
+      } else if (keyboardEvent.key === "ContextMenu" || (keyboardEvent.shiftKey && keyboardEvent.key === "F10")) {
+        keyboardEvent.preventDefault();
+        if (state.compare?.selectedHash !== hash) (el as HTMLElement).click();
+        const rect = (el as HTMLElement).getBoundingClientRect();
+        showCompareCommitContextMenuAt(rect.left, rect.bottom, hash);
+      } else if (keyboardEvent.key === "ArrowDown" || keyboardEvent.key === "ArrowUp") {
+        keyboardEvent.preventDefault();
+        const rows = Array.from((el as HTMLElement).closest(".cmp-pane")?.querySelectorAll<HTMLElement>(".cmp-commit-row") || []);
+        const index = rows.indexOf(el as HTMLElement);
+        rows[Math.max(0, Math.min(rows.length - 1, index + (keyboardEvent.key === "ArrowDown" ? 1 : -1)))]?.click();
+      }
+    });
+  });
+
+  scope.querySelectorAll<HTMLElement>(".cmp-pane-body").forEach((body) => {
+    body.addEventListener("keydown", (event) => {
+      if (event.target !== body) return;
+      if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Enter") return;
+      const row = body.querySelector<HTMLElement>(".cmp-commit-row");
+      if (!row) return;
+      row.focus();
+      if (event.key === "Enter") row.click();
+      event.preventDefault();
     });
   });
 
@@ -3440,6 +4592,27 @@ function setupCompareHandlers(scope: ParentNode = document): void {
       });
     });
 
+  scope.querySelectorAll<HTMLSelectElement>(".cmp-user-filter").forEach((select) => {
+    select.addEventListener("change", () => {
+      if (!state.compare) return;
+      const pane = select.dataset.pane === "top" ? "top" : "bottom";
+      if (pane === "top") state.compare.topUser = select.value;
+      else state.compare.bottomUser = select.value;
+      rerenderComparePane(pane);
+    });
+  });
+
+  scope.querySelectorAll<HTMLSelectElement>(".cmp-date-filter").forEach((select) => {
+    select.addEventListener("change", () => {
+      if (!state.compare) return;
+      const pane = select.dataset.pane === "top" ? "top" : "bottom";
+      const value = select.value as "" | "today" | "week" | "month";
+      if (pane === "top") state.compare.topDate = value;
+      else state.compare.bottomDate = value;
+      rerenderComparePane(pane);
+    });
+  });
+
   // Per-pane refresh — re-runs the same compare against the same branches.
   scope
     .querySelectorAll<HTMLButtonElement>(".cmp-pane-refresh")
@@ -3452,6 +4625,53 @@ function setupCompareHandlers(scope: ParentNode = document): void {
         });
       });
     });
+
+  const compareResize = scope.querySelector<HTMLElement>("#resize-compare-panes");
+  if (compareResize) setupComparePaneResize(compareResize);
+}
+
+function setupComparePaneResize(handle: HTMLElement): void {
+  const split = handle.closest<HTMLElement>(".cmp-split");
+  if (!split) return;
+  const applyPercent = (percent: number) => {
+    state.compareSplitPercent = Math.max(25, Math.min(75, percent));
+    const topPane = split.querySelector<HTMLElement>('.cmp-pane[data-pane="top"]');
+    if (topPane) topPane.style.flex = `0 0 ${state.compareSplitPercent}%`;
+    handle.setAttribute("aria-valuenow", String(Math.round(state.compareSplitPercent)));
+  };
+  let startY = 0;
+  let startPercent = state.compareSplitPercent;
+  const onMove = (event: MouseEvent) => {
+    const height = Math.max(1, split.getBoundingClientRect().height);
+    applyPercent(startPercent + ((event.clientY - startY) / height) * 100);
+  };
+  const onUp = () => {
+    document.removeEventListener("mousemove", onMove);
+    document.removeEventListener("mouseup", onUp);
+    document.body.style.cursor = "";
+    document.body.style.userSelect = "";
+    persistUiState();
+  };
+  handle.addEventListener("mousedown", (event) => {
+    startY = event.clientY;
+    startPercent = state.compareSplitPercent;
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+    document.body.style.cursor = "row-resize";
+    document.body.style.userSelect = "none";
+    event.preventDefault();
+  });
+  handle.addEventListener("keydown", (event) => {
+    let next: number | null = null;
+    if (event.key === "ArrowUp") next = state.compareSplitPercent - 2;
+    else if (event.key === "ArrowDown") next = state.compareSplitPercent + 2;
+    else if (event.key === "Home") next = 25;
+    else if (event.key === "End") next = 75;
+    if (next === null) return;
+    applyPercent(next);
+    persistUiState();
+    event.preventDefault();
+  });
 }
 
 function rerenderComparePane(which: "top" | "bottom"): void {
@@ -3466,6 +4686,8 @@ function rerenderComparePane(which: "top" | "bottom"): void {
           `Commits that exist in <strong>${escapeHtml(cmp.branch)}</strong> but don&#39;t exist in <strong>${escapeHtml(cmp.otherBranch)}</strong>`,
           cmp.onlyInBranch,
           cmp.topFilter,
+          cmp.topUser,
+          cmp.topDate,
           cmp.selectedHash,
         )
       : renderComparePane(
@@ -3473,6 +4695,8 @@ function rerenderComparePane(which: "top" | "bottom"): void {
           `Commits that exist in <strong>${escapeHtml(cmp.otherBranch)}</strong> but don&#39;t exist in <strong>${escapeHtml(cmp.branch)}</strong>`,
           cmp.onlyInOther,
           cmp.bottomFilter,
+          cmp.bottomUser,
+          cmp.bottomDate,
           cmp.selectedHash,
         );
   // Replace just this pane and re-bind handlers; preserve the other pane's
@@ -3497,10 +4721,28 @@ function rerenderComparePane(which: "top" | "bottom"): void {
 
 // ── Conflict Files ──
 
+function clearConflictPresentation(): void {
+  state.conflictFiles = [];
+  state.showingConflicts = false;
+  // Restore the previously selected commit detail when one exists; otherwise
+  // renderCommitDetail clears the stale Conflict Files / Accept controls and
+  // collapses the now-empty detail panel.
+  renderCommitDetail();
+}
+
 function showConflictFiles(files: FileChange[]): void {
-  if (files.length === 0) return;
+  if (files.length === 0) {
+    clearConflictPresentation();
+    return;
+  }
   const container = document.getElementById("commit-detail");
   if (!container) return;
+  const panel = document.getElementById("detail-panel");
+  const resizeHandle = document.getElementById("resize-details");
+  if (state.detailsVisible) {
+    panel?.classList.remove("is-empty");
+    resizeHandle?.classList.remove("hidden");
+  }
   container.innerHTML = `
     <div class="detail-meta">
       <div class="detail-subject">⚠ Conflict Files</div>
@@ -3581,8 +4823,9 @@ function renderFlatFileList(files: FileChange[]): string {
         0,
         file.path.length - fileName.length,
       );
+      const selectedClass = state.selectedDetailFilePath === file.path ? " selected" : "";
       return `
-      <div class="file-node ${statusClass}" data-path="${escapeHtml(file.path)}">
+      <div class="file-node ${statusClass}${selectedClass}" data-path="${escapeHtml(file.path)}" tabindex="-1" role="treeitem" aria-selected="${selectedClass ? "true" : "false"}">
         <span class="file-icon">${getFileIcon(fileName)}</span>
         <span class="file-name">${escapeHtml(fileName)}</span>
         ${dirPath ? `<span class="file-dir-hint">${escapeHtml(dirPath)}</span>` : ""}
@@ -3673,33 +4916,7 @@ function formatRefLabel(ref: string): string {
   return /^[a-f0-9]{8,40}$/i.test(ref) ? ref.substring(0, 8) : ref;
 }
 
-// ── Feature 4: Console Tab ──
-
-function setupTabHandlers(): void {
-  document.getElementById("tab-log")?.addEventListener("click", () => {
-    state.activeTab = "log";
-    render();
-  });
-  document.getElementById("tab-console")?.addEventListener("click", () => {
-    state.activeTab = "console";
-    vscode.postMessage({ type: "fetch-console-log" });
-    render();
-  });
-  document.getElementById("tab-compare")?.addEventListener("click", (e) => {
-    // Don't switch when the click was on the close × inside the tab.
-    if ((e.target as HTMLElement).id === "tab-compare-close") return;
-    state.activeTab = "compare";
-    render();
-  });
-  document.getElementById("tab-compare-close")?.addEventListener("click", (e) => {
-    e.stopPropagation();
-    state.compare = null;
-    state.selectedCommit = null;
-    state.selectedFiles = [];
-    if (state.activeTab === "compare") state.activeTab = "log";
-    render();
-  });
-}
+// ── Git Console ──
 
 function renderConsoleTab(): void {
   const container = document.querySelector(".commit-list-panel");
@@ -3711,13 +4928,13 @@ function renderConsoleTab(): void {
         <button class="icon-btn" id="btn-console-refresh" title="Refresh"><span class="codicon codicon-refresh"></span></button>
         <button class="icon-btn" id="btn-console-clear" title="Clear"><span class="codicon codicon-clear-all"></span></button>
       </div>
-      <div class="console-output" id="console-output">
-        ${state.consoleEntries
+      <div class="console-output" id="console-output" role="log" aria-live="polite">
+        ${state.consoleEntries.length === 0 ? '<div class="console-empty">No Git commands recorded in this session</div>' : state.consoleEntries
           .map(
             (e) => `
           <div class="console-entry ${e.isError ? "console-error" : ""}">
             <span class="console-time">${new Date(e.timestamp).toLocaleTimeString()}</span>
-            <span class="console-cmd">$ git ${escapeHtml(e.command)}</span>
+            <span class="console-cmd">$ ${escapeHtml(e.command)}</span>
             ${e.output ? `<pre class="console-out">${escapeHtml(e.output.substring(0, 2000))}</pre>` : ""}
           </div>
         `,
@@ -3768,6 +4985,7 @@ function setupColumnResize(): void {
       document.removeEventListener("mouseup", onMouseUp);
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
+      persistUiState();
     };
 
     resizer.addEventListener("mousedown", (e: Event) => {
@@ -3810,141 +5028,6 @@ function highlightText(text: string, query: string): string {
   } catch {
     return escaped;
   }
-}
-
-// ── Author Avatars (calm letter circles, no Gravatar fetch) ──
-
-function getInitialsAvatarUrl(name: string, size: number = 14): string {
-  const initials =
-    name.split(/\s+/).filter(Boolean).slice(0, 2).map((s) => s[0]).join("").toUpperCase() || "?";
-  const hue = [...name].reduce(
-    (h, c) => (h * 31 + c.charCodeAt(0)) & 0xffff,
-    0,
-  ) % 360;
-  const fontSize = Math.round(size * 0.48);
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}"><circle cx="${size / 2}" cy="${size / 2}" r="${size / 2}" fill="hsl(${hue},34%,42%)"/><text x="50%" y="50%" dominant-baseline="central" text-anchor="middle" fill="rgba(255,255,255,0.92)" font-size="${fontSize}px" font-family="-apple-system, system-ui, sans-serif" font-weight="600">${initials}</text></svg>`;
-  return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
-}
-
-// Backwards-compat shim. Now returns the local letter avatar — Gravatar
-// fetches were dropped per the redesign (avoids photo noise + network flicker).
-function getGravatarUrl(_email: string, size: number = 16): string {
-  return getInitialsAvatarUrl("?", size);
-}
-
-function handleAvatarError(img: HTMLImageElement, name: string): void {
-  img.onerror = null;
-  img.src = getInitialsAvatarUrl(name, img.width || 14);
-}
-(window as any).handleAvatarError = handleAvatarError;
-
-function md5(str: string): string {
-  // RFC 1321 MD5 implementation for Gravatar hashing
-  function toUTF8(s: string): number[] {
-    const bytes: number[] = [];
-    for (let i = 0; i < s.length; i++) {
-      let c = s.charCodeAt(i);
-      if (c < 0x80) bytes.push(c);
-      else if (c < 0x800) {
-        bytes.push(0xc0 | (c >> 6));
-        bytes.push(0x80 | (c & 0x3f));
-      } else if (c < 0x10000) {
-        bytes.push(0xe0 | (c >> 12));
-        bytes.push(0x80 | ((c >> 6) & 0x3f));
-        bytes.push(0x80 | (c & 0x3f));
-      } else {
-        c -= 0x10000;
-        bytes.push(0xf0 | (c >> 18));
-        bytes.push(0x80 | ((c >> 12) & 0x3f));
-        bytes.push(0x80 | ((c >> 6) & 0x3f));
-        bytes.push(0x80 | (c & 0x3f));
-      }
-    }
-    return bytes;
-  }
-  const msg = toUTF8(str);
-  const len = msg.length;
-  // Pad message
-  msg.push(0x80);
-  while (msg.length % 64 !== 56) msg.push(0);
-  // Append bit length (little-endian, 64-bit)
-  const bitLen = len * 8;
-  for (let i = 0; i < 8; i++) msg.push((bitLen >>> (i * 8)) & 0xff);
-
-  // MD5 helper functions
-  const add32 = (a: number, b: number) => (a + b) & 0xffffffff;
-  const rotl = (x: number, n: number) => (x << n) | (x >>> (32 - n));
-
-  const S = [
-    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5,
-    9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11,
-    16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10,
-    15, 21,
-  ];
-  const K = [
-    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a,
-    0xa8304613, 0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be,
-    0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340,
-    0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
-    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8,
-    0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c,
-    0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
-    0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
-    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92,
-    0xffeff47d, 0x85845dd1, 0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1,
-    0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
-  ];
-
-  let a0 = 0x67452301,
-    b0 = 0xefcdab89,
-    c0 = 0x98badcfe,
-    d0 = 0x10325476;
-
-  for (let offset = 0; offset < msg.length; offset += 64) {
-    const M: number[] = [];
-    for (let j = 0; j < 16; j++) {
-      const i = offset + j * 4;
-      M[j] =
-        msg[i] | (msg[i + 1] << 8) | (msg[i + 2] << 16) | (msg[i + 3] << 24);
-    }
-    let A = a0,
-      B = b0,
-      C = c0,
-      D = d0;
-    for (let i = 0; i < 64; i++) {
-      let F: number, g: number;
-      if (i < 16) {
-        F = (B & C) | (~B & D);
-        g = i;
-      } else if (i < 32) {
-        F = (D & B) | (~D & C);
-        g = (5 * i + 1) % 16;
-      } else if (i < 48) {
-        F = B ^ C ^ D;
-        g = (3 * i + 5) % 16;
-      } else {
-        F = C ^ (B | ~D);
-        g = (7 * i) % 16;
-      }
-      F = add32(add32(F, A), add32(K[i], M[g]));
-      A = D;
-      D = C;
-      C = B;
-      B = add32(B, rotl(F, S[i]));
-    }
-    a0 = add32(a0, A);
-    b0 = add32(b0, B);
-    c0 = add32(c0, C);
-    d0 = add32(d0, D);
-  }
-
-  // Convert to hex string (little-endian)
-  let hex = "";
-  for (const v of [a0, b0, c0, d0]) {
-    for (let i = 0; i < 4; i++)
-      hex += ((v >>> (i * 8)) & 0xff).toString(16).padStart(2, "0");
-  }
-  return hex;
 }
 
 // ── Feature 12: GPG Signature Icons ──
@@ -4111,9 +5194,9 @@ function showInteractiveRebaseDialog(): void {
               ${state.rebaseEntries
                 .map(
                   (e, i) => `
-                <div class="rebase-entry" data-index="${i}" draggable="true">
-                  <span class="rebase-drag-handle codicon codicon-gripper"></span>
-                  <select class="rebase-action dialog-input" data-index="${i}" style="width:auto;height:24px;font-family:var(--ig-font-ui);font-size:11.5px;padding:0 6px">
+                <div class="rebase-entry" data-index="${i}" draggable="true" tabindex="0" aria-label="Commit ${escapeHtml(e.hash.substring(0, 8))}: ${escapeHtml(e.subject)}. Use Up and Down arrows to reorder.">
+                  <span class="rebase-drag-handle codicon codicon-gripper" aria-hidden="true"></span>
+                  <select class="rebase-action dialog-input" data-index="${i}" aria-label="Action for ${escapeHtml(e.hash.substring(0, 8))}: ${escapeHtml(e.subject)}" style="width:auto;height:24px;font-family:var(--ig-font-ui);font-size:11.5px;padding:0 6px">
                     <option value="pick" ${e.action === "pick" ? "selected" : ""}>pick</option>
                     <option value="reword" ${e.action === "reword" ? "selected" : ""}>reword</option>
                     <option value="edit" ${e.action === "edit" ? "selected" : ""}>edit</option>
@@ -4182,6 +5265,37 @@ function setupRebaseDragReorder(): void {
   if (!container) return;
 
   let dragIdx: number | null = null;
+  const reorder = (from: number, to: number) => {
+    const rows = Array.from(
+      container.querySelectorAll<HTMLElement>(".rebase-entry"),
+    );
+    const movedRow = rows[from];
+    const targetRow = rows[to];
+    if (!movedRow || !targetRow || from === to) return;
+    const [moved] = state.rebaseEntries.splice(from, 1);
+    state.rebaseEntries.splice(to, 0, moved);
+    if (from < to) targetRow.after(movedRow);
+    else targetRow.before(movedRow);
+    Array.from(
+      container.querySelectorAll<HTMLElement>(".rebase-entry"),
+    ).forEach((row, index) => {
+      row.dataset.index = String(index);
+      const entry = state.rebaseEntries[index];
+      row.setAttribute(
+        "aria-label",
+        `Commit ${entry.hash.substring(0, 8)}: ${entry.subject}. Use Up and Down arrows to reorder.`,
+      );
+      const select = row.querySelector<HTMLSelectElement>(".rebase-action");
+      if (select) {
+        select.dataset.index = String(index);
+        select.setAttribute(
+          "aria-label",
+          `Action for ${entry.hash.substring(0, 8)}: ${entry.subject}`,
+        );
+      }
+    });
+    movedRow.focus();
+  };
 
   container.querySelectorAll(".rebase-entry").forEach((el) => {
     el.addEventListener("dragstart", (e) => {
@@ -4200,10 +5314,22 @@ function setupRebaseDragReorder(): void {
       if (dragIdx === null) return;
       const dropIdx = parseInt((el as HTMLElement).dataset.index!);
       if (dragIdx !== dropIdx) {
-        const [moved] = state.rebaseEntries.splice(dragIdx, 1);
-        state.rebaseEntries.splice(dropIdx, 0, moved);
-        showInteractiveRebaseDialog(); // re-render
+        reorder(dragIdx, dropIdx);
       }
+    });
+    el.addEventListener("keydown", (event) => {
+      if (event.target !== el) return;
+      if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+      const from = parseInt((el as HTMLElement).dataset.index!, 10);
+      const to = Math.max(
+        0,
+        Math.min(
+          state.rebaseEntries.length - 1,
+          from + (event.key === "ArrowDown" ? 1 : -1),
+        ),
+      );
+      reorder(from, to);
+      event.preventDefault();
     });
   });
 }
@@ -4317,6 +5443,52 @@ function closeRemotesDialog(): void {
   document.getElementById("remote-dialog")?.remove();
 }
 
+function showInputDialog(options: {
+  title: string;
+  primaryLabel: string;
+  fields: Array<{
+    key: string;
+    label: string;
+    value?: string;
+    placeholder?: string;
+  }>;
+}): Promise<Record<string, string> | null> {
+  return new Promise((resolve) => {
+    const overlay = document.createElement("div");
+    overlay.className = "modal-overlay";
+    overlay.innerHTML = `
+      <div class="modal-dialog" style="width:440px;max-width:calc(100vw - 24px)">
+        <div class="modal-header"><span>${escapeHtml(options.title)}</span><button class="modal-close" id="generic-input-close">×</button></div>
+        <div class="modal-body"><div class="dialog-stack">
+          ${options.fields.map((field) => `<div><label class="dialog-label" for="generic-input-${escapeHtml(field.key)}">${escapeHtml(field.label)}</label><input class="dialog-input generic-dialog-input" id="generic-input-${escapeHtml(field.key)}" data-key="${escapeHtml(field.key)}" value="${escapeHtml(field.value || "")}" placeholder="${escapeHtml(field.placeholder || "")}"></div>`).join("")}
+        </div></div>
+        <div class="modal-footer"><button class="btn btn-primary" id="generic-input-confirm">${escapeHtml(options.primaryLabel)}</button><button class="btn" id="generic-input-cancel">Cancel</button></div>
+      </div>`;
+    document.body.appendChild(overlay);
+    let settled = false;
+    const finish = (value: Record<string, string> | null) => {
+      if (settled) return;
+      settled = true;
+      overlay.remove();
+      resolve(value);
+    };
+    overlay.querySelector("#generic-input-close")?.addEventListener("click", () => finish(null));
+    overlay.querySelector("#generic-input-cancel")?.addEventListener("click", () => finish(null));
+    overlay.querySelector("#generic-input-confirm")?.addEventListener("click", () => {
+      const result: Record<string, string> = {};
+      overlay.querySelectorAll<HTMLInputElement>(".generic-dialog-input").forEach((input) => {
+        result[input.dataset.key || ""] = input.value.trim();
+      });
+      if (options.fields.some((field) => !result[field.key])) {
+        const missing = options.fields.find((field) => !result[field.key]);
+        overlay.querySelector<HTMLInputElement>(`[data-key="${CSS.escape(missing?.key || "")}"]`)?.focus();
+        return;
+      }
+      finish(result);
+    });
+  });
+}
+
 function showRemotesDialog(): void {
   removeContextMenu();
   document.getElementById("remote-dialog")?.remove();
@@ -4375,40 +5547,57 @@ function showRemotesDialog(): void {
   document.getElementById("btn-close-remotes")?.addEventListener("click", closeRemotesDialog);
   document.getElementById("btn-cancel-remotes")?.addEventListener("click", closeRemotesDialog);
 
-  document.getElementById("btn-add-remote")?.addEventListener("click", () => {
-    const name = window.prompt("Remote name", "origin")?.trim();
-    if (!name) return;
-    const url = window.prompt("Remote URL", "https://example.com/repo.git")?.trim();
-    if (!url) return;
-    vscode.postMessage({ type: "add-remote", name, url });
+  document.getElementById("btn-add-remote")?.addEventListener("click", async () => {
+    const values = await showInputDialog({
+      title: "Add Remote",
+      primaryLabel: "Add",
+      fields: [
+        { key: "name", label: "Name", value: "origin" },
+        { key: "url", label: "URL", placeholder: "https://… or git@…" },
+      ],
+    });
+    if (values) vscode.postMessage({ type: "add-remote", name: values.name, url: values.url });
   });
 
   document.querySelectorAll<HTMLButtonElement>(".remote-rename-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", async () => {
       const oldName = btn.dataset.remoteName || "";
       if (!oldName) return;
-      const newName = window.prompt("New remote name", oldName)?.trim();
-      if (!newName || newName === oldName) return;
-      vscode.postMessage({ type: "rename-remote", oldName, newName });
+      const values = await showInputDialog({
+        title: "Rename Remote",
+        primaryLabel: "Rename",
+        fields: [{ key: "name", label: "New Name", value: oldName }],
+      });
+      if (values && values.name !== oldName) vscode.postMessage({ type: "rename-remote", oldName, newName: values.name });
     });
   });
 
   document.querySelectorAll<HTMLButtonElement>(".remote-url-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", async () => {
       const name = btn.dataset.remoteName || "";
       const remote = state.remotes.find((item) => item.name === name);
       if (!remote) return;
-      const url = window.prompt("New remote URL", remote.fetchUrl)?.trim();
-      if (!url || url === remote.fetchUrl) return;
-      vscode.postMessage({ type: "set-remote-url", name, url });
+      const values = await showInputDialog({
+        title: `Change URL for ${name}`,
+        primaryLabel: "Save",
+        fields: [{ key: "url", label: "Remote URL", value: remote.fetchUrl }],
+      });
+      if (values && values.url !== remote.fetchUrl) vscode.postMessage({ type: "set-remote-url", name, url: values.url });
     });
   });
 
   document.querySelectorAll<HTMLButtonElement>(".remote-remove-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", async () => {
       const name = btn.dataset.remoteName || "";
       if (!name) return;
-      if (!window.confirm(`Remove remote "${name}"?`)) return;
+      const confirmed = await showDangerConfirmDialog({
+        title: "Remove remote?",
+        primaryLabel: "Remove",
+        message: "This removes the configured remote",
+        ref: name,
+        secondary: "Local branches and commits are not deleted.",
+      });
+      if (!confirmed) return;
       vscode.postMessage({ type: "remove-remote", name });
     });
   });
@@ -4423,115 +5612,8 @@ function renderTrackingProgress(branch: BranchInfo): string {
   // Synced (no ahead/behind) shows nothing — matches IntelliJ. The row stays
   // clean and only diverged branches get visual weight.
   if (ahead === 0 && behind === 0) return "";
-  const total = ahead + behind;
-  const aheadPct = total > 0 ? (ahead / total) * 100 : 0;
-  return `<span class="tracking-bar" title="↑${ahead} ↓${behind}">
-    <span class="tracking-ahead" style="width:${aheadPct}%"></span>
-    <span class="tracking-behind" style="width:${100 - aheadPct}%"></span>
-  </span>
-  <span class="tracking-counts">↑${ahead} ↓${behind}</span>`;
+  return `<span class="tracking-counts" title="Ahead ${ahead}, behind ${behind}">${behind ? `↓${behind}` : ""}${ahead && behind ? " " : ""}${ahead ? `↑${ahead}` : ""}</span>`;
 }
-
-// ── Worktree Section (in branch panel) ──
-
-function renderWorktreeSection(count?: number): void {
-  const container = document.getElementById("worktree-section");
-  if (!container) return;
-  container.innerHTML = `
-    <div class="stash-section">
-      <div class="section-header clickable-header" id="worktree-section-header" style="cursor:pointer">
-        <span class="section-title">Worktrees${count !== undefined ? ` (${count})` : ""}</span>
-        <span class="codicon codicon-source-control-view-icon" style="opacity:0.6;font-size:12px"></span>
-      </div>
-    </div>
-  `;
-  document.getElementById("worktree-section-header")?.addEventListener("click", () => {
-    vscode.postMessage({ type: "fetch-worktrees" });
-  });
-}
-
-// ── Submodule Section (in branch panel) ──
-
-function renderSubmoduleSection(count?: number): void {
-  const container = document.getElementById("submodule-section");
-  if (!container) return;
-  container.innerHTML = `
-    <div class="stash-section">
-      <div class="section-header clickable-header" id="submodule-section-header" style="cursor:pointer">
-        <span class="section-title">Submodules${count !== undefined ? ` (${count})` : ""}</span>
-        <span class="codicon codicon-source-control-view-icon" style="opacity:0.6;font-size:12px"></span>
-      </div>
-    </div>
-  `;
-  document.getElementById("submodule-section-header")?.addEventListener("click", () => {
-    vscode.postMessage({ type: "fetch-submodules" });
-  });
-}
-
-// ── Header Buttons ──
-
-function setupHeaderButtons(): void {
-  // Settings gear → GPG config
-  document.querySelector<HTMLButtonElement>('[title="Settings"]')?.addEventListener("click", () => {
-    vscode.postMessage({ type: "fetch-gpg-config" });
-  });
-
-  // Toggle Details panel
-  let detailHidden = false;
-  document.querySelector<HTMLButtonElement>('[title="Toggle Details"]')?.addEventListener("click", () => {
-    const detailPanel = document.getElementById("detail-panel");
-    if (detailPanel) {
-      detailHidden = !detailHidden;
-      detailPanel.style.display = detailHidden ? "none" : "";
-    }
-  });
-
-  // Maximize: toggle a CSS class on the root container
-  document.querySelector<HTMLButtonElement>('[title="Maximize"]')?.addEventListener("click", () => {
-    document.querySelector(".git-log-container")?.classList.toggle("maximized");
-  });
-
-  // Close: ask the extension to close the bottom panel area
-  document.querySelector<HTMLButtonElement>('[title="Close"]')?.addEventListener("click", () => {
-    vscode.postMessage({ type: "close-panel" });
-  });
-}
-
-function setupStatusBarHandlers(): void {
-  document.getElementById("status-hash")?.addEventListener("click", () => {
-    if (state.selectedCommit) {
-      vscode.postMessage({
-        type: "copy-to-clipboard",
-        text: state.selectedCommit.hash,
-      });
-    }
-  });
-}
-
-function updateStatusBar(): void {
-  const bar = document.querySelector(".status-bar");
-  if (!bar) return;
-  const branchName = state.currentBranch || "—";
-  const { ahead, behind } = getStatusBarCounts();
-  const hash = state.selectedCommit?.shortHash || "";
-  const commitCount = state.commits.length;
-
-  bar.innerHTML = `
-    <span class="status-branch" title="Current branch">
-      <span class="codicon codicon-git-branch"></span>${escapeHtml(branchName)}
-    </span>
-    <span class="${ahead > 0 ? "status-ahead has" : "status-ahead"}" title="Ahead of upstream">↑ ${ahead}</span>
-    <span class="${behind > 0 ? "status-behind has" : "status-behind"}" title="Behind upstream">↓ ${behind}</span>
-    <span class="status-divider">·</span>
-    <span title="Total commits in view">${commitCount} commits</span>
-    <span class="status-spacer"></span>
-    ${hash ? `<span class="status-hash" id="status-hash" title="Click to copy hash">${escapeHtml(hash)}</span><span class="status-divider">·</span>` : ""}
-    <span>UTF-8</span>
-  `;
-  setupStatusBarHandlers();
-}
-
-
 
 // ── GPG Config Info Dialog ──
 
@@ -4551,7 +5633,7 @@ function showGpgConfigInfo(signCommits: boolean, signingKey: string): void {
           </label>
           <div>
             <label class="dialog-label" for="gpg-signing-key">Signing Key</label>
-            <input type="text" id="gpg-signing-key" class="dialog-input" value="${signingKey}" placeholder="GPG key ID">
+            <input type="text" id="gpg-signing-key" class="dialog-input" value="${escapeHtml(signingKey)}" placeholder="GPG key ID">
             <div class="dialog-hint">Long-form GPG key ID used to sign commits and tags.</div>
           </div>
         </div>
@@ -4588,8 +5670,10 @@ function showGpgConfigInfo(signCommits: boolean, signingKey: string): void {
 function showSubmodulesInfo(
   submodules: { path: string; hash: string; name: string }[],
 ): void {
+  document.getElementById("submodules-dialog")?.remove();
   const overlay = document.createElement("div");
   overlay.className = "modal-overlay";
+  overlay.id = "submodules-dialog";
   overlay.innerHTML = `
     <div class="modal-dialog" style="width:500px;max-height:400px">
       <div class="modal-header">
@@ -4598,6 +5682,14 @@ function showSubmodulesInfo(
       </div>
       <div class="modal-body">
         <div class="dialog-stack">
+          <div>
+            <div class="dialog-section-title"><span>Add Submodule</span></div>
+            <div class="dialog-cols">
+              <div class="dialog-col"><label class="dialog-label" for="submodule-url">Repository URL</label><input class="dialog-input" id="submodule-url" placeholder="https://… or git@…"></div>
+              <div class="dialog-col"><label class="dialog-label" for="submodule-path">Path (optional)</label><input class="dialog-input" id="submodule-path" placeholder="vendor/module"></div>
+            </div>
+            <button class="btn" id="btn-add-submodule" style="margin-top:8px">Add Submodule</button>
+          </div>
           <div>
             <div class="dialog-section-title">
               <span>Submodules</span>
@@ -4632,6 +5724,18 @@ function showSubmodulesInfo(
   document.body.appendChild(overlay);
 
   document
+    .getElementById("btn-add-submodule")
+    ?.addEventListener("click", () => {
+      const url = (document.getElementById("submodule-url") as HTMLInputElement)?.value.trim();
+      const path = (document.getElementById("submodule-path") as HTMLInputElement)?.value.trim();
+      if (!url) {
+        (document.getElementById("submodule-url") as HTMLInputElement)?.focus();
+        return;
+      }
+      vscode.postMessage({ type: "submodule-add", url, path: path || undefined });
+      overlay.remove();
+    });
+  document
     .getElementById("btn-update-submodules")
     ?.addEventListener("click", () => {
       vscode.postMessage({ type: "submodule-update", init: true });
@@ -4656,8 +5760,10 @@ function showSubmodulesInfo(
 function showWorktreesInfo(
   worktrees: WorktreeInfo[],
 ): void {
+  document.getElementById("worktrees-dialog")?.remove();
   const overlay = document.createElement("div");
   overlay.className = "modal-overlay";
+  overlay.id = "worktrees-dialog";
   overlay.innerHTML = `
     <div class="modal-dialog" style="width:500px;max-height:400px">
       <div class="modal-header">
@@ -4666,6 +5772,14 @@ function showWorktreesInfo(
       </div>
       <div class="modal-body">
         <div class="dialog-stack">
+          <div>
+            <div class="dialog-section-title"><span>Add Worktree</span></div>
+            <div class="dialog-cols">
+              <div class="dialog-col"><label class="dialog-label" for="worktree-path">Directory</label><input class="dialog-input" id="worktree-path" placeholder="/path/to/worktree"></div>
+              <div class="dialog-col"><label class="dialog-label" for="worktree-branch">Branch</label><select class="dialog-input" id="worktree-branch">${state.branches.filter((branch) => !branch.remote).map((branch) => `<option value="${escapeHtml(branch.name)}">${escapeHtml(branch.name)}</option>`).join("")}</select></div>
+            </div>
+            <button class="btn" id="btn-add-worktree" style="margin-top:8px">Add Worktree</button>
+          </div>
           <div>
             <div class="dialog-section-title">
               <span>Worktrees</span>
@@ -4699,7 +5813,7 @@ function showWorktreesInfo(
                     <div style="font-size:11px;color:var(--ig-fg-muted);font-family:var(--ig-font-mono);overflow:hidden;text-overflow:ellipsis">${escapeHtml(wt.path)}</div>
                     ${meta ? `<div style="font-size:11px;color:var(--ig-fg-muted)">${escapeHtml(meta)}</div>` : ""}
                   </div>
-                  <button class="btn btn-remove-wt" data-path="${wt.path}" title="${escapeHtml(removeTitle)}" style="padding:2px 8px;flex-shrink:0" ${removeDisabled ? "disabled" : ""}>×</button>
+                  <button class="btn btn-remove-wt" data-path="${escapeHtml(wt.path)}" title="${escapeHtml(removeTitle)}" style="padding:2px 8px;flex-shrink:0" ${removeDisabled ? "disabled" : ""}>×</button>
                 </div>
               `;
                   },
@@ -4715,6 +5829,17 @@ function showWorktreesInfo(
     </div>
   `;
   document.body.appendChild(overlay);
+
+  document.getElementById("btn-add-worktree")?.addEventListener("click", () => {
+    const wtPath = (document.getElementById("worktree-path") as HTMLInputElement)?.value.trim();
+    const branch = (document.getElementById("worktree-branch") as HTMLSelectElement)?.value;
+    if (!wtPath) {
+      (document.getElementById("worktree-path") as HTMLInputElement)?.focus();
+      return;
+    }
+    if (!branch) return;
+    vscode.postMessage({ type: "worktree-add", path: wtPath, branch });
+  });
 
   overlay.querySelectorAll(".btn-remove-wt").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -4744,7 +5869,7 @@ function showBisectOutput(output: string): void {
         <button class="modal-close" id="btn-close-bisect">×</button>
       </div>
       <div class="modal-body">
-        <pre class="dialog-pre">${output}</pre>
+        <pre class="dialog-pre">${escapeHtml(output)}</pre>
       </div>
       <div class="modal-footer">
         <button class="btn btn-primary" id="btn-bisect-good">Good</button>
@@ -4787,8 +5912,8 @@ function renderSavedFilters(
     .map(
       (f) => `
     <div class="saved-filter-item" style="display:flex;justify-content:space-between;align-items:center;padding:2px 4px">
-      <span class="saved-filter-name" data-filter="${escapeHtml(encodeURIComponent(JSON.stringify(f.filter)))}">${escapeHtml(f.name)}</span>
-      <button class="btn-delete-filter" data-name="${escapeHtml(f.name)}" style="opacity:0.5;cursor:pointer;border:none;background:none;color:inherit">×</button>
+      <span class="saved-filter-name" data-filter="${escapeHtml(encodeURIComponent(JSON.stringify(f.filter)))}" role="button" tabindex="0">${escapeHtml(f.name)}</span>
+      <button class="btn-delete-filter" data-name="${escapeHtml(f.name)}" aria-label="Delete saved filter ${escapeHtml(f.name)}" style="opacity:0.5;cursor:pointer;border:none;background:none;color:inherit">×</button>
     </div>
   `,
     )
@@ -4801,6 +5926,11 @@ function renderSavedFilters(
       state.filter = { ...state.filter, ...filterData };
       vscode.postMessage({ type: "fetch-log", filter: state.filter });
       render();
+    });
+    el.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      (el as HTMLElement).click();
+      event.preventDefault();
     });
   });
   container.querySelectorAll(".btn-delete-filter").forEach((el) => {

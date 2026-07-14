@@ -5,8 +5,7 @@
 
 /* ── Design Tokens ───────────────────────────────────────────── */
 :root,
-body.vscode-dark,
-body.vscode-high-contrast:not(.vscode-high-contrast-light) {
+body.vscode-dark {
   --ig-bg: #1f2123;
   --ig-panel: #26282b;
   --ig-header: #2b2d30;
@@ -14,8 +13,9 @@ body.vscode-high-contrast:not(.vscode-high-contrast-light) {
   --ig-border-soft: #2d2f33;
   --ig-fg: #dfe1e5;
   --ig-fg-muted: #9ea1a8;
-  --ig-fg-dim: #6c707e;
-  --ig-accent: #3574f0;
+  --ig-fg-dim: #8f939c;
+  --ig-accent: #5a8be2;
+  --ig-accent-action: #2f65d0;
   --ig-accent-soft: rgba(53, 116, 240, 0.16);
   --ig-sel-bg: #2e436e;
   --ig-sel-fg: #ffffff;
@@ -23,6 +23,7 @@ body.vscode-high-contrast:not(.vscode-high-contrast-light) {
   --ig-add: #73be73;
   --ig-add-soft: rgba(98, 180, 98, 0.14);
   --ig-del: #d6636b;
+  --ig-del-action: #a93c45;
   --ig-del-soft: rgba(214, 99, 107, 0.14);
   --ig-warn: #cfa45f;
   --ig-info: #5e9bd6;
@@ -36,8 +37,7 @@ body.vscode-high-contrast:not(.vscode-high-contrast-light) {
   --ig-lane-6: #d6636b;
 }
 
-body.vscode-light,
-body.vscode-high-contrast-light {
+body.vscode-light {
   --ig-bg: #f7f8fa;
   --ig-panel: #ffffff;
   --ig-header: #ebecf0;
@@ -45,26 +45,28 @@ body.vscode-high-contrast-light {
   --ig-border-soft: #e8e9eb;
   --ig-fg: #1f2329;
   --ig-fg-muted: #62656a;
-  --ig-fg-dim: #90939a;
+  --ig-fg-dim: #6c7077;
   --ig-accent: #2f6ad9;
+  --ig-accent-action: #2a5fc6;
   --ig-accent-soft: rgba(47, 106, 217, 0.10);
   --ig-sel-bg: #cfdef9;
   --ig-sel-fg: #1f2329;
   --ig-hover: #eef0f3;
-  --ig-add: #3a8c3a;
+  --ig-add: #2f762f;
   --ig-add-soft: rgba(80, 160, 80, 0.10);
   --ig-del: #c43b43;
+  --ig-del-action: #a92f37;
   --ig-del-soft: rgba(214, 99, 107, 0.10);
-  --ig-warn: #a07520;
+  --ig-warn: #8a6413;
   --ig-info: #2f6ad9;
   --ig-row-divider: rgba(0, 0, 0, 0.05);
 
-  --ig-lane-1: #3478b8;
-  --ig-lane-2: #3e8b3e;
-  --ig-lane-3: #a07520;
-  --ig-lane-4: #7d52b0;
-  --ig-lane-5: #3d8a86;
-  --ig-lane-6: #b9343c;
+  --ig-lane-1: #2468a2;
+  --ig-lane-2: #2f762f;
+  --ig-lane-3: #8a6413;
+  --ig-lane-4: #7044a0;
+  --ig-lane-5: #2c706d;
+  --ig-lane-6: #a92f37;
 }
 
 /* Font stacks — Inter-style for UI, JetBrains Mono-style for code */
@@ -445,9 +447,11 @@ body {
   transition: background 0.1s;
 }
 
-.resize-handle:hover {
+.resize-handle:hover,
+.resize-handle:focus-visible {
   background: var(--ig-accent);
   opacity: 0.5;
+  outline: none;
 }
 
 .col-resizer {
@@ -1305,6 +1309,15 @@ body.vscode-light .commit-row.in-current-branch {
   padding: 0 8px;
   font-size: 11px;
 }
+
+.cmp-filter-group:first-child {
+  min-width: 90px;
+  flex: 0 1 220px;
+}
+
+.cmp-filter-group:first-child .cmp-filter-input {
+  width: 100%;
+}
 .filter-chip-btn {
   display: inline-flex;
   align-items: center;
@@ -2043,8 +2056,16 @@ body.vscode-light ::-webkit-scrollbar-thumb:hover {
   color: var(--ig-fg);
 }
 
-.stash-entry:hover {
+.stash-entry:hover,
+.stash-entry:focus-within {
   background: var(--ig-hover);
+}
+
+.stash-entry:focus-visible,
+.saved-filter-name:focus-visible,
+.rebase-entry:focus-visible {
+  outline: 1px solid var(--ig-accent);
+  outline-offset: -1px;
 }
 
 .stash-name {
@@ -2059,7 +2080,8 @@ body.vscode-light ::-webkit-scrollbar-thumb:hover {
   gap: 0;
 }
 
-.stash-entry:hover .stash-actions {
+.stash-entry:hover .stash-actions,
+.stash-entry:focus-within .stash-actions {
   display: flex;
 }
 
@@ -2283,6 +2305,7 @@ mark,
   display: flex;
   align-items: center;
   justify-content: center;
+  padding: 12px;
   font-family: var(--ig-font-ui);
 }
 
@@ -2297,7 +2320,7 @@ body.vscode-light .modal-overlay {
   box-shadow:
     0 24px 56px rgba(0, 0, 0, 0.55),
     0 4px 12px rgba(0, 0, 0, 0.35);
-  min-width: 420px;
+  min-width: min(420px, calc(100vw - 24px));
   max-width: 640px;
   max-height: 80vh;
   display: flex;
@@ -2322,6 +2345,7 @@ body.vscode-light .modal-dialog {
   font-size: 13px;
   font-weight: 600;
   color: var(--ig-fg);
+  flex-shrink: 0;
 }
 
 .modal-close {
@@ -2345,6 +2369,7 @@ body.vscode-light .modal-dialog {
 
 .modal-body {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
   padding: 14px 16px;
   font-size: 12px;
@@ -2359,6 +2384,7 @@ body.vscode-light .modal-dialog {
   height: 44px;
   padding: 0 16px;
   border-top: 1px solid var(--ig-border-soft);
+  flex-shrink: 0;
 }
 
 .modal-btn,
@@ -2382,29 +2408,29 @@ body.vscode-light .modal-dialog {
 
 .modal-btn-primary,
 .btn-primary {
-  background: var(--ig-accent);
+  background: var(--ig-accent-action);
   color: #fff;
-  border-color: var(--ig-accent);
+  border-color: var(--ig-accent-action);
 }
 
 .modal-btn-primary:hover,
 .btn-primary:hover {
   filter: brightness(1.08);
-  background: var(--ig-accent);
+  background: var(--ig-accent-action);
   color: #fff;
-  border-color: var(--ig-accent);
+  border-color: var(--ig-accent-action);
 }
 
 .modal-btn-primary.danger,
 .btn-primary.danger {
-  background: var(--ig-del);
-  border-color: var(--ig-del);
+  background: var(--ig-del-action);
+  border-color: var(--ig-del-action);
 }
 
 .modal-btn-primary.danger:hover,
 .btn-primary.danger:hover {
-  background: var(--ig-del);
-  border-color: var(--ig-del);
+  background: var(--ig-del-action);
+  border-color: var(--ig-del-action);
 }
 
 .modal-btn-secondary {
@@ -2599,3 +2625,1004 @@ body.vscode-light .modal-dialog {
 .dialog-danger-text .secondary { color: var(--ig-fg-muted); font-size: 11.5px; margin-top: 6px; display: block; }
 .dialog-danger-text .hash { font-family: var(--ig-font-mono); color: var(--ig-accent); margin: 0 4px; }
 .dialog-danger-text .quote { color: var(--ig-fg-muted); margin-left: 4px; }
+
+/* ============================================================
+   IntelliJ VCS Log surface
+   The VS Code panel supplies the outer Git/Log chrome. This stylesheet only
+   owns the native VCS Log content: refs, log table, and the bottom details.
+   ============================================================ */
+
+.main-log-layout {
+  min-width: 0;
+  min-height: 0;
+}
+
+.log-main {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--ig-bg);
+}
+
+.log-primary {
+  flex: 1;
+  min-width: 0;
+  min-height: 64px;
+  display: flex;
+  overflow: hidden;
+}
+
+.log-primary > .commit-list-panel,
+.log-primary > .cmp-panel {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* Refs panel: one compact native toolbar, no secondary feature sections. */
+.main-log-layout .branch-panel {
+  min-height: 0;
+  border-right: 0;
+  background: var(--ig-bg);
+}
+
+.refs-toolbar {
+  height: 30px;
+  min-height: 30px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 6px 0 8px;
+  border-bottom: 1px solid var(--ig-border-soft);
+  user-select: none;
+}
+
+.refs-caption {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ig-fg);
+}
+
+.refs-search-wrap {
+  flex: 1;
+  min-width: 54px;
+  height: 22px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 5px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  color: var(--ig-fg-dim);
+}
+
+.refs-search-wrap:focus-within {
+  border-color: var(--ig-accent);
+  background: var(--ig-panel);
+}
+
+.refs-search-wrap .codicon {
+  font-size: 12px;
+}
+
+.refs-search {
+  width: 100%;
+  min-width: 0;
+  height: 20px;
+  color: var(--ig-fg);
+  background: transparent;
+  border: 0;
+  outline: 0;
+  font: inherit;
+  font-size: 11px;
+}
+
+.refs-search::placeholder {
+  color: var(--ig-fg-dim);
+}
+
+.branch-tree {
+  padding: 2px 0 5px;
+  outline: none;
+}
+
+.tree-node {
+  height: 22px;
+  padding-right: 4px;
+}
+
+.tree-node-label {
+  height: 22px;
+  gap: 4px;
+  border-radius: 0;
+  padding: 0 4px;
+  outline: none;
+  font-size: 11.5px;
+}
+
+.tree-node-label.selected {
+  color: var(--ig-sel-fg);
+  background: var(--ig-sel-bg);
+}
+
+.tree-node-label.selected .tree-icon,
+.tree-node-label.selected .tracking-counts {
+  color: var(--ig-sel-fg);
+}
+
+.tree-node-label[data-node-type="group"] {
+  font-weight: 500;
+}
+
+.tree-node-label.current-branch .tree-node-name {
+  font-weight: 600;
+}
+
+.tree-node-name {
+  flex: 1;
+  min-width: 0;
+}
+
+.tracking-counts {
+  flex-shrink: 0;
+  margin-left: auto;
+  color: var(--ig-fg-dim);
+  font-family: var(--ig-font-mono);
+  font-size: 9.5px;
+  font-feature-settings: "tnum";
+}
+
+/* One VCS Log toolbar row: text search, popup-like filters, presentation. */
+.filter-toolbar {
+  position: relative;
+  height: 30px;
+  min-height: 30px;
+  gap: 5px;
+  padding: 0 5px;
+  flex-wrap: nowrap;
+  overflow: visible;
+  background: var(--ig-bg);
+}
+
+.text-filter-control {
+  width: clamp(132px, 22vw, 250px);
+  min-width: 120px;
+  height: 22px;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding-left: 6px;
+  border: 1px solid var(--ig-border);
+  border-radius: 3px;
+  background: var(--ig-panel);
+  flex-shrink: 1;
+}
+
+.text-filter-control:focus-within {
+  border-color: var(--ig-accent);
+}
+
+.text-filter-control > .codicon {
+  flex-shrink: 0;
+  color: var(--ig-fg-dim);
+  font-size: 12px;
+}
+
+.text-filter-input {
+  flex: 1;
+  min-width: 30px;
+  height: 20px;
+  color: var(--ig-fg);
+  background: transparent;
+  border: 0;
+  outline: 0;
+  font: inherit;
+  font-size: 11px;
+}
+
+.text-option-btn {
+  width: 24px;
+  height: 20px;
+  flex-shrink: 0;
+  border: 0;
+  border-left: 1px solid var(--ig-border-soft);
+  background: transparent;
+  color: var(--ig-fg-dim);
+  cursor: pointer;
+  font: inherit;
+  font-size: 10px;
+}
+
+.text-option-btn:hover {
+  background: var(--ig-hover);
+  color: var(--ig-fg);
+}
+
+.text-option-btn.active {
+  background: var(--ig-accent-soft);
+  color: var(--ig-accent);
+}
+
+.filter-popup-strip {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  overflow: hidden;
+}
+
+.filter-popup-control {
+  height: 22px;
+  min-width: 76px;
+  max-width: 150px;
+  display: inline-flex;
+  align-items: center;
+  padding-left: 6px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  color: var(--ig-fg-muted);
+  white-space: nowrap;
+}
+
+.filter-popup-control:hover {
+  background: var(--ig-hover);
+}
+
+.filter-popup-control.active {
+  background: var(--ig-accent-soft);
+  color: var(--ig-accent);
+}
+
+.filter-control-label {
+  flex-shrink: 0;
+  font-size: 11px;
+}
+
+.filter-popup-control .filter-select {
+  min-width: 32px;
+  max-width: 86px;
+  height: 20px;
+  padding: 0 17px 0 4px;
+  border: 0;
+  color: inherit;
+  background-color: transparent;
+  font-size: 10.5px;
+  background-position: calc(100% - 9px) 8px, calc(100% - 5px) 8px;
+}
+
+.filter-popup-control.path-control {
+  width: clamp(78px, 13vw, 155px);
+  min-width: 70px;
+  max-width: 155px;
+  flex-shrink: 1;
+}
+
+.path-filter-input {
+  width: 100%;
+  min-width: 24px;
+  height: 20px;
+  padding: 0 3px;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  outline: 0;
+  font: inherit;
+  font-size: 10.5px;
+}
+
+.filter-actions {
+  flex-shrink: 0;
+  margin-left: auto;
+  gap: 0;
+}
+
+.aux-toolbar-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ig-fg);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.aux-toolbar-spacer {
+  flex: 1;
+}
+
+/* VcsLogGraphTable: graph/ref/subject are one Subject column. */
+.commit-list-header {
+  height: 24px;
+  padding: 0 6px;
+  font-size: 11px;
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--ig-fg-muted);
+}
+
+.commit-list-header .col-subject {
+  flex: 1;
+  min-width: 0;
+  padding-left: 2px;
+}
+
+.commit-list-header .col-author,
+.commit-list-header .col-date {
+  padding-left: 4px;
+  color: var(--ig-fg-muted);
+  font-size: 11px;
+}
+
+.commit-list-header .col-resizer {
+  margin-left: -4px;
+  position: relative;
+  z-index: 1;
+}
+
+.commit-list .virtual-scroll {
+  height: calc(100% - 24px) !important;
+}
+
+.commit-row {
+  padding: 0 6px;
+  border-bottom: 0;
+  font-size: 12px;
+}
+
+.col-subject {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  padding-right: 6px;
+}
+
+.subject-graph {
+  height: 22px;
+  min-width: 16px;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.graph-svg {
+  overflow: visible;
+}
+
+.commit-row:hover .graph-node-filled,
+.commit-row.selected .graph-node-filled,
+.commit-row.multi-selected .graph-node-filled {
+  /* Filled node color comes from its inline lane color. */
+}
+
+.commit-row:hover .graph-node-head {
+  fill: var(--ig-hover);
+}
+
+.commit-row.selected .graph-node-head,
+.commit-row.multi-selected .graph-node-head {
+  fill: var(--ig-sel-bg);
+}
+
+.commit-subject {
+  flex: 1 1 auto;
+  min-width: 24px;
+  order: initial;
+}
+
+.ref-labels {
+  max-width: 52%;
+  min-width: 0;
+  margin: 0 6px 0 2px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  overflow: hidden;
+  flex-shrink: 1;
+}
+
+.col-author {
+  gap: 0;
+  padding: 0 4px;
+  font-size: 11px;
+}
+
+.col-date {
+  padding-left: 4px;
+  font-family: var(--ig-font-ui);
+  font-size: 11px;
+}
+
+/* IntelliJ LabelPainter-like refs: compact neutral labels with a color mark. */
+.ref-tag {
+  height: 17px;
+  max-width: 160px;
+  gap: 4px;
+  padding: 0 5px 0 3px;
+  border: 0;
+  border-radius: 3px;
+  color: var(--ig-fg);
+  background: var(--ig-header);
+  font-family: var(--ig-font-ui);
+  font-size: 10.5px;
+  line-height: 17px;
+  letter-spacing: 0;
+}
+
+.ref-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ref-color {
+  width: 4px;
+  height: 11px;
+  flex-shrink: 0;
+  border-radius: 1px;
+  background: var(--ig-fg-dim);
+}
+
+.ref-head .ref-color { background: var(--ig-accent); }
+.ref-local .ref-color { background: var(--ig-add); }
+.ref-remote .ref-color { background: var(--ig-info); }
+.ref-tag-label .ref-color { background: var(--ig-warn); }
+
+.ref-head,
+.ref-local,
+.ref-remote,
+.ref-tag-label,
+.ref-combined {
+  color: var(--ig-fg);
+  border: 0;
+}
+
+.ref-head {
+  font-weight: 600;
+  background: var(--ig-header);
+  font-size: 10.5px;
+  letter-spacing: 0;
+}
+
+.ref-overflow {
+  padding-left: 5px;
+  color: var(--ig-fg-muted);
+}
+
+.commit-row.selected .ref-tag,
+.commit-row.multi-selected .ref-tag {
+  color: var(--ig-sel-fg);
+  border: 0;
+  background: rgba(255, 255, 255, 0.13);
+}
+
+/* MainFrame: commit table over a resizable Changes + Details splitter. */
+.details-resize-handle {
+  height: 4px;
+  min-height: 4px;
+  cursor: row-resize;
+  border-top: 1px solid var(--ig-border);
+  background: transparent;
+  flex-shrink: 0;
+}
+
+.details-resize-handle:hover,
+.details-resize-handle:focus-visible {
+  background: color-mix(in srgb, var(--ig-accent) 45%, transparent);
+  outline: none;
+}
+
+.details-resize-handle.hidden {
+  display: none;
+}
+
+.detail-panel.main-detail {
+  width: 100%;
+  min-width: 0;
+  max-width: none;
+  border-left: 0;
+  border-top: 0;
+  display: flex;
+  flex-shrink: 0;
+}
+
+.detail-panel.main-detail.is-empty {
+  display: none;
+}
+
+.commit-detail-layout {
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+.main-detail .detail-files {
+  flex: 1 1 58%;
+  min-width: 0;
+  border-right: 1px solid var(--ig-border-soft);
+}
+
+.main-detail .detail-meta {
+  flex: 0 1 42%;
+  min-width: 260px;
+  padding: 10px 12px;
+  border-bottom: 0;
+  overflow: auto;
+}
+
+.detail-subject {
+  margin-bottom: 5px;
+  font-size: 12.5px;
+}
+
+.detail-body {
+  margin-bottom: 6px;
+  line-height: 1.4;
+}
+
+.detail-info {
+  gap: 5px 8px;
+  margin-bottom: 5px;
+}
+
+.detail-commit-date {
+  margin-top: 0;
+}
+
+.detail-refs {
+  gap: 3px;
+  margin: 5px 0;
+}
+
+.files-header {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 10px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+/* Compare editor keeps its original side detail panel and early-return path. */
+.compare-layout .detail-panel {
+  width: 340px;
+  min-width: 200px;
+  max-width: 600px;
+  height: auto;
+  min-height: 0;
+  max-height: none;
+  display: flex;
+  border-top: 0;
+  border-left: 1px solid var(--ig-border);
+}
+
+.compare-layout .commit-detail-layout {
+  flex-direction: column;
+}
+
+.compare-layout .detail-meta {
+  order: 1;
+}
+
+.compare-layout .detail-files {
+  order: 2;
+}
+
+.stash-manager-dialog .modal-body {
+  min-height: 120px;
+  overflow: auto;
+}
+
+.stash-manager-content .stash-section {
+  border: 1px solid var(--ig-border-soft);
+  border-radius: 3px;
+  overflow: hidden;
+}
+
+/* ── Full-surface QA fixes ─────────────────────────────────── */
+.main-log-layout.refs-hidden .branch-panel,
+.main-log-layout.refs-hidden #resize-left,
+.file-history-layout .branch-panel,
+.file-history-layout #resize-left {
+  display: none;
+}
+
+.tree-node-count {
+  flex-shrink: 0;
+  margin-left: auto;
+  color: var(--ig-fg-dim);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.tree-empty,
+.detail-empty,
+.console-empty {
+  padding: 12px;
+  color: var(--ig-fg-muted);
+  font-size: 11.5px;
+}
+
+.tree-node-label:focus-visible,
+.file-node:focus-visible,
+.detail-hash:focus-visible,
+.virtual-scroll:focus-visible,
+.icon-btn:focus-visible,
+.btn:focus-visible,
+.btn-link:focus-visible,
+.context-menu-item:focus-visible {
+  outline: 1px solid var(--ig-accent);
+  outline-offset: -1px;
+}
+
+.file-node.selected {
+  color: var(--ig-sel-fg);
+  background: var(--ig-sel-bg);
+}
+
+.file-node.selected .file-dir-hint,
+.file-node.selected .file-icon {
+  color: inherit;
+  opacity: 0.82;
+}
+
+.detail-loading,
+.log-state-view {
+  height: 100%;
+  min-height: 72px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 8px;
+  padding: 16px;
+  color: var(--ig-fg-muted);
+  text-align: center;
+}
+
+.log-state-view > .codicon {
+  color: var(--ig-fg-dim);
+  font-size: 20px;
+}
+
+.log-state-view strong {
+  color: var(--ig-fg);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.log-error-state > .codicon,
+.log-error-state > span {
+  color: var(--ig-del);
+}
+
+.state-spinner {
+  width: 16px;
+  height: 16px;
+  border: 2px solid var(--ig-border);
+  border-top-color: var(--ig-accent);
+  border-radius: 50%;
+  animation: ig-spin 0.8s linear infinite;
+}
+
+@keyframes ig-spin {
+  to { transform: rotate(360deg); }
+}
+
+.file-history-banner {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.file-history-title {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ig-fg-muted);
+}
+
+.file-history-title strong {
+  color: var(--ig-fg);
+  font-weight: 500;
+}
+
+.compact-filter-btn {
+  display: none;
+}
+
+.log-main.toolbar-compact .filter-popup-control.path-control {
+  display: none;
+}
+
+.log-main.toolbar-very-compact .filter-popup-strip {
+  display: none;
+}
+
+.log-main.toolbar-very-compact .compact-filter-btn {
+  display: inline-flex;
+}
+
+.context-menu-item.disabled,
+.context-menu-item.disabled:hover,
+.context-menu-item.disabled:focus {
+  color: var(--ig-fg-dim);
+  background: transparent;
+  cursor: default;
+  opacity: 0.58;
+}
+
+.context-menu-item.disabled .menu-icon,
+.context-menu-item.disabled .menu-kbd {
+  color: inherit;
+}
+
+.context-menu-item:focus {
+  color: var(--ig-sel-fg);
+  background: var(--ig-sel-bg);
+}
+
+.cmp-select-wrap {
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding-left: 6px;
+  border-radius: 3px;
+  color: var(--ig-fg-muted);
+  font-size: 11px;
+}
+
+.cmp-filter-input {
+  width: clamp(110px, 30vw, 220px);
+  min-width: 90px;
+}
+
+.cmp-pane-toolbar {
+  overflow: hidden;
+}
+
+.cmp-select-wrap:hover {
+  background: var(--ig-hover);
+}
+
+.cmp-select-wrap.active {
+  color: var(--ig-accent);
+  background: var(--ig-accent-soft);
+}
+
+.cmp-select-wrap select {
+  width: 72px;
+  min-width: 34px;
+  height: 20px;
+  padding: 0 14px 0 2px;
+  border: 0;
+  outline: 0;
+  color: inherit;
+  background-color: transparent;
+  font: inherit;
+}
+
+.cmp-pane-resize {
+  height: 4px;
+  min-height: 4px;
+  flex-shrink: 0;
+  cursor: row-resize;
+  border-top: 1px solid var(--ig-border);
+  background: transparent;
+}
+
+.cmp-pane-resize:hover,
+.cmp-pane-resize:focus-visible {
+  background: color-mix(in srgb, var(--ig-accent) 45%, transparent);
+  outline: none;
+}
+
+.cmp-commit-row:focus-visible {
+  outline: 1px solid var(--ig-accent);
+  outline-offset: -1px;
+}
+
+.console-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 80px;
+  font-family: var(--ig-font-ui);
+}
+
+.modal-dialog {
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 24px) !important;
+}
+
+.modal-dialog:focus-visible {
+  outline: none;
+}
+
+body.vscode-high-contrast,
+body.vscode-high-contrast-light {
+  --ig-bg: var(--vscode-sideBar-background, var(--vscode-editor-background));
+  --ig-panel: var(--vscode-menu-background, var(--vscode-editor-background));
+  --ig-header: var(--vscode-sideBarSectionHeader-background, var(--ig-bg));
+  --ig-border: var(--vscode-contrastBorder, #ffffff);
+  --ig-border-soft: var(--vscode-contrastBorder, #ffffff);
+  --ig-fg: var(--vscode-foreground, #ffffff);
+  --ig-fg-muted: var(--vscode-descriptionForeground, var(--ig-fg));
+  --ig-fg-dim: var(--vscode-descriptionForeground, var(--ig-fg));
+  --ig-accent: var(--vscode-focusBorder, #ffffff);
+  --ig-accent-action: var(--vscode-button-background, var(--ig-accent));
+  --ig-accent-soft: var(--vscode-list-hoverBackground, transparent);
+  --ig-sel-bg: var(--vscode-list-activeSelectionBackground, #000000);
+  --ig-sel-fg: var(--vscode-list-activeSelectionForeground, #ffffff);
+  --ig-hover: var(--vscode-list-hoverBackground, transparent);
+}
+
+body.vscode-high-contrast .commit-row.selected,
+body.vscode-high-contrast-light .commit-row.selected,
+body.vscode-high-contrast .tree-node-label.selected,
+body.vscode-high-contrast-light .tree-node-label.selected,
+body.vscode-high-contrast .file-node.selected,
+body.vscode-high-contrast-light .file-node.selected {
+  outline: 1px solid var(--vscode-contrastActiveBorder, var(--ig-accent));
+  outline-offset: -1px;
+}
+
+@media (max-width: 760px) {
+  .main-log-layout .branch-panel {
+    width: 170px !important;
+    min-width: 170px !important;
+    max-width: 170px !important;
+  }
+
+  .filter-toolbar {
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+  }
+
+  .filter-toolbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .text-filter-control {
+    width: 126px;
+    min-width: 126px;
+  }
+
+  .filter-popup-control {
+    min-width: 68px;
+  }
+
+  .filter-popup-control.path-control {
+    display: none;
+  }
+
+  .filter-actions {
+    position: sticky;
+    right: 0;
+    padding-left: 3px;
+    background: var(--ig-bg);
+  }
+
+  .main-detail .detail-meta {
+    min-width: 210px;
+  }
+
+  .cmp-col-author {
+    width: 88px;
+  }
+
+  .cmp-col-date {
+    width: 84px;
+  }
+}
+
+@media (max-width: 900px) {
+  .compare-layout {
+    flex-direction: column;
+  }
+
+  .compare-layout > .cmp-panel {
+    flex: 1 1 auto;
+    min-height: 0;
+  }
+
+  .compare-layout > #resize-right {
+    display: none;
+  }
+
+  .compare-layout > .detail-panel {
+    width: 100% !important;
+    min-width: 0 !important;
+    max-width: none !important;
+    height: 36%;
+    min-height: 110px;
+    max-height: 42%;
+    border-left: 0;
+    border-top: 1px solid var(--ig-border);
+  }
+
+  .compare-layout > .detail-panel.is-empty {
+    display: none;
+  }
+}
+
+@media (max-width: 560px) {
+  .main-log-layout .branch-panel {
+    width: 148px !important;
+    min-width: 148px !important;
+    max-width: 148px !important;
+  }
+
+  .commit-list-header .col-date,
+  .commit-row .col-date,
+  .commit-list-header .col-resizer[data-col="date"] {
+    display: none;
+  }
+
+  .commit-detail-layout {
+    flex-direction: column;
+  }
+
+  .main-detail .detail-files {
+    min-height: 72px;
+    border-right: 0;
+    border-bottom: 1px solid var(--ig-border-soft);
+  }
+
+  .main-detail .detail-meta {
+    flex: 0 0 auto;
+    min-width: 0;
+    max-height: 48%;
+  }
+
+  .cmp-summary-count,
+  .cmp-col-date,
+  .cmp-pane-list-header .cmp-col-date {
+    display: none;
+  }
+
+  .cmp-select-wrap select {
+    width: 56px;
+  }
+}
+
+@media (max-height: 300px) {
+  .modal-header {
+    height: 34px;
+    padding: 0 12px;
+  }
+
+  .modal-body {
+    padding: 8px 12px;
+  }
+
+  .modal-footer {
+    height: 38px;
+    padding: 0 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

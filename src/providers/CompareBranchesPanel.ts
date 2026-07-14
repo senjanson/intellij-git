@@ -3,6 +3,10 @@ import * as path from "path";
 import { GitService } from "../git/GitService";
 import { GitFileContentProvider } from "./GitFileContentProvider";
 import { getNonce } from "../utils/nonce";
+import {
+  ExtensionToWebviewMessage,
+  WebviewToExtensionMessage,
+} from "../types";
 
 /**
  * Editor-area webview panel that mirrors IntelliJ's "Compare with 'X'" view —
@@ -16,6 +20,7 @@ export class CompareBranchesPanel {
 
   private readonly _panel: vscode.WebviewPanel;
   private readonly _disposables: vscode.Disposable[] = [];
+  private readonly _workspaceRoot: string;
   private _disposed = false;
 
   static show(
@@ -24,7 +29,11 @@ export class CompareBranchesPanel {
     branch: string,
     otherBranch: string,
   ): void {
-    const key = CompareBranchesPanel._key(branch, otherBranch);
+    const key = CompareBranchesPanel._key(
+      gitService.workspaceRoot,
+      branch,
+      otherBranch,
+    );
     const existing = CompareBranchesPanel._panels.get(key);
     if (existing) {
       existing._panel.reveal(vscode.ViewColumn.One);
@@ -34,8 +43,12 @@ export class CompareBranchesPanel {
     new CompareBranchesPanel(extensionUri, gitService, branch, otherBranch);
   }
 
-  private static _key(branch: string, otherBranch: string): string {
-    return `${branch}↔${otherBranch}`;
+  private static _key(
+    workspaceRoot: string,
+    branch: string,
+    otherBranch: string,
+  ): string {
+    return `${workspaceRoot}\0${branch}↔${otherBranch}`;
   }
 
   private constructor(
@@ -44,6 +57,7 @@ export class CompareBranchesPanel {
     private readonly _branch: string,
     private readonly _otherBranch: string,
   ) {
+    this._workspaceRoot = _gitService.workspaceRoot;
     this._panel = vscode.window.createWebviewPanel(
       CompareBranchesPanel._viewType,
       `Compare: ${_branch} ↔ ${_otherBranch}`,
@@ -70,15 +84,20 @@ export class CompareBranchesPanel {
     this._panel.onDidDispose(() => this._dispose(), null, this._disposables);
 
     CompareBranchesPanel._panels.set(
-      CompareBranchesPanel._key(this._branch, this._otherBranch),
+      CompareBranchesPanel._key(
+        this._workspaceRoot,
+        this._branch,
+        this._otherBranch,
+      ),
       this,
     );
   }
 
   private _wireMessages(): void {
     this._disposables.push(
-      this._panel.webview.onDidReceiveMessage(async (msg: any) => {
-        switch (msg.type) {
+      this._panel.webview.onDidReceiveMessage(
+        async (msg: WebviewToExtensionMessage) => {
+          switch (msg.type) {
           case "webview-ready":
             await this._loadCompareData();
             break;
@@ -96,6 +115,10 @@ export class CompareBranchesPanel {
                 files,
               });
             } catch (e: any) {
+              this._post({
+                type: "error",
+                message: `Failed to load commit: ${e.message}`,
+              });
               vscode.window.showErrorMessage(
                 `Failed to load commit: ${e.message}`,
               );
@@ -119,7 +142,6 @@ export class CompareBranchesPanel {
             }
             break;
           case "open-diff": {
-            const workspaceRoot = this._gitService.workspaceRoot;
             let leftRef = msg.leftRef;
             let rightRef = msg.rightRef;
             if (!leftRef || !rightRef) {
@@ -136,12 +158,12 @@ export class CompareBranchesPanel {
             const leftUri = GitFileContentProvider.createUri(
               leftPath,
               leftRef,
-              workspaceRoot,
+              this._workspaceRoot,
             );
             const rightUri = GitFileContentProvider.createUri(
               rightPath,
               rightRef,
-              workspaceRoot,
+              this._workspaceRoot,
             );
             const title =
               msg.title ||
@@ -169,7 +191,7 @@ export class CompareBranchesPanel {
             const uri = GitFileContentProvider.createUri(
               msg.filePath,
               msg.hash,
-              this._gitService.workspaceRoot,
+              this._workspaceRoot,
             );
             await vscode.commands.executeCommand("vscode.open", uri);
             break;
@@ -178,12 +200,9 @@ export class CompareBranchesPanel {
             const leftUri = GitFileContentProvider.createUri(
               msg.filePath,
               msg.hash,
-              this._gitService.workspaceRoot,
+              this._workspaceRoot,
             );
-            const absPath = path.join(
-              this._gitService.workspaceRoot,
-              msg.filePath,
-            );
+            const absPath = path.join(this._workspaceRoot, msg.filePath);
             const rightUri = vscode.Uri.file(absPath);
             const title = `${msg.filePath} (${msg.hash.substring(0, 8)} ↔ Local)`;
             await vscode.commands.executeCommand(
@@ -200,13 +219,14 @@ export class CompareBranchesPanel {
             await vscode.commands.executeCommand(
               "intellijGit.showFileHistory",
               msg.filePath,
+              this._workspaceRoot,
             );
             break;
           }
           case "copy-file-path": {
             const copyPath = msg.relative
               ? msg.path
-              : path.join(this._gitService.workspaceRoot, msg.path);
+              : path.join(this._workspaceRoot, msg.path);
             await vscode.env.clipboard.writeText(copyPath);
             break;
           }
@@ -220,13 +240,15 @@ export class CompareBranchesPanel {
               vscode.window.showErrorMessage(`Ignore failed: ${e.message}`);
             }
             break;
-        }
-      }),
+          }
+        },
+      ),
     );
   }
 
   private async _loadCompareData(): Promise<void> {
     if (this._disposed) return;
+    this._post({ type: "loading", loading: true });
     try {
       const { onlyInBranch, onlyInOther } =
         await this._gitService.compareBranchCommits(
@@ -241,11 +263,14 @@ export class CompareBranchesPanel {
         onlyInOther,
       });
     } catch (e: any) {
+      this._post({ type: "error", message: `Compare failed: ${e.message}` });
       vscode.window.showErrorMessage(`Compare failed: ${e.message}`);
+    } finally {
+      this._post({ type: "loading", loading: false });
     }
   }
 
-  private _post(message: unknown): void {
+  private _post(message: ExtensionToWebviewMessage): void {
     if (this._disposed) return;
     void this._panel.webview.postMessage(message);
   }
@@ -253,7 +278,11 @@ export class CompareBranchesPanel {
   private _dispose(): void {
     this._disposed = true;
     CompareBranchesPanel._panels.delete(
-      CompareBranchesPanel._key(this._branch, this._otherBranch),
+      CompareBranchesPanel._key(
+        this._workspaceRoot,
+        this._branch,
+        this._otherBranch,
+      ),
     );
     while (this._disposables.length) {
       this._disposables.pop()?.dispose();
@@ -293,7 +322,12 @@ export class CompareBranchesPanel {
     const initJson = JSON.stringify({
       branch: this._branch,
       otherBranch: this._otherBranch,
-    });
+    }).replace(/</g, "\\u003c");
+    const title = `Compare: ${this._branch} ↔ ${this._otherBranch}`
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
 
     return /* html */ `<!DOCTYPE html>
 <html lang="en">
@@ -308,7 +342,7 @@ export class CompareBranchesPanel {
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <link href="${codiconsUri}" rel="stylesheet">
   <link href="${styleUri}" rel="stylesheet">
-  <title>Compare: ${this._branch} ↔ ${this._otherBranch}</title>
+  <title>${title}</title>
 </head>
 <body class="ig-compare-panel">
   <div id="root"></div>

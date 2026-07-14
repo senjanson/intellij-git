@@ -377,6 +377,69 @@ describe("ShelfManager", () => {
     }
   });
 
+  it("迁移失败时保留并继续使用旧 shelf 数据", () => {
+    const freshRoot = makeTempGitRepo();
+    try {
+      const oldShelfDir = path.join(freshRoot, ".intellij-git", "shelf");
+      fs.mkdirSync(oldShelfDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(oldShelfDir, "legacy.json"),
+        JSON.stringify({
+          id: "legacy",
+          name: "Legacy Safe Shelf",
+          createdAt: Date.now(),
+          files: [],
+          patches: {},
+        }),
+        "utf-8",
+      );
+      const destinationDir = path.join(freshRoot, ".git", "intellij-git");
+      fs.mkdirSync(destinationDir, { recursive: true });
+      fs.chmodSync(destinationDir, 0o555);
+
+      const mgr = new ShelfManager(makeMockGitService(freshRoot), freshRoot);
+
+      fs.chmodSync(destinationDir, 0o755);
+      expect(mgr.getEntries()[0].name).toBe("Legacy Safe Shelf");
+      expect(fs.existsSync(oldShelfDir)).toBe(true);
+    } finally {
+      const destinationDir = path.join(freshRoot, ".git", "intellij-git");
+      if (fs.existsSync(destinationDir)) fs.chmodSync(destinationDir, 0o755);
+      cleanup(freshRoot);
+    }
+  });
+
+  it("支持 .git 文件形式的 linked worktree shelf 目录", async () => {
+    const freshRoot = makeTempGitRepo();
+    try {
+      fs.rmSync(path.join(freshRoot, ".git"), { recursive: true, force: true });
+      const actualGitDir = path.join(freshRoot, "actual-git-dir");
+      fs.mkdirSync(actualGitDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(freshRoot, ".git"),
+        `gitdir: ${actualGitDir}\n`,
+        "utf-8",
+      );
+      const linkedService = makeMockGitService(freshRoot);
+      linkedService.getStatus.mockResolvedValue({
+        staged: [],
+        unstaged: [
+          { path: "linked.ts", status: "modified", staged: false } as FileChange,
+        ],
+      });
+
+      const mgr = new ShelfManager(linkedService, freshRoot);
+      await mgr.shelveFiles(["linked.ts"], "Linked Shelf");
+
+      expect(
+        fs.existsSync(path.join(actualGitDir, "intellij-git", "shelf")),
+      ).toBe(true);
+      expect(mgr.getEntries()[0].name).toBe("Linked Shelf");
+    } finally {
+      cleanup(freshRoot);
+    }
+  });
+
   // ── getEntries 按时间倒序 ────────────────────────────────
   it("getEntries 按 createdAt 倒序返回", async () => {
     gitService.getStatus.mockResolvedValue({
