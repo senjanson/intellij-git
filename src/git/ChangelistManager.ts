@@ -1,5 +1,6 @@
 import * as fs from "fs";
 import * as path from "path";
+import { randomBytes } from "crypto";
 import { Changelist } from "../types";
 import { resolveGitDir } from "./GitPaths";
 
@@ -13,6 +14,7 @@ const DEFAULT_CHANGELIST_NAME = "Changes";
 export class ChangelistManager {
   private _storePath: string;
   private _changelists: Changelist[] = [];
+  private _persistedChangelists: Changelist[] = [];
 
   constructor(workspaceRoot: string) {
     const storeDir = path.join(resolveGitDir(workspaceRoot), "intellij-git");
@@ -50,13 +52,37 @@ export class ChangelistManager {
     try {
       if (fs.existsSync(this._storePath)) {
         const data = JSON.parse(fs.readFileSync(this._storePath, "utf-8"));
-        if (Array.isArray(data)) {
-          this._changelists = data;
+        if (Array.isArray(data) && data.length > 0 && data.every((item) =>
+          item && typeof item.id === "string" && item.id && typeof item.name === "string" &&
+          Array.isArray(item.files) && item.files.every((file: unknown) => typeof file === "string"))) {
+          const ids = new Set<string>();
+          const files = new Set<string>();
+          this._changelists = data.filter((item) => {
+            if (ids.has(item.id)) return false;
+            ids.add(item.id);
+            return true;
+          }).map((item) => ({
+            id: item.id,
+            name: item.name,
+            isDefault: item.isDefault === true,
+            files: item.files.filter((file: string) => {
+              if (files.has(file)) return false;
+              files.add(file);
+              return true;
+            }),
+          }));
+          const defaultIndex = Math.max(0, this._changelists.findIndex((item) => item.isDefault));
+          this._changelists.forEach((item, index) => { item.isDefault = index === defaultIndex; });
+          this._persistedChangelists = this.getAll();
           return;
         }
       }
-    } catch {
-      // corrupt file, reset
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+    }
+    // Keep malformed data recoverable instead of overwriting the only copy.
+    if (fs.existsSync(this._storePath)) {
+      fs.copyFileSync(this._storePath, `${this._storePath}.corrupt-${Date.now()}-${randomBytes(4).toString("hex")}`);
     }
     // Default: one changelist called "Changes"
     this._changelists = [
@@ -71,11 +97,17 @@ export class ChangelistManager {
   }
 
   private _save(): void {
-    fs.writeFileSync(
-      this._storePath,
-      JSON.stringify(this._changelists, null, 2),
-      "utf-8",
-    );
+    const tempPath = `${this._storePath}.tmp-${randomBytes(6).toString("hex")}`;
+    try {
+      fs.writeFileSync(tempPath, JSON.stringify(this._changelists, null, 2), "utf-8");
+      fs.renameSync(tempPath, this._storePath);
+      this._persistedChangelists = this.getAll();
+    } catch (error) {
+      this._changelists = this._persistedChangelists.map((item) => ({ ...item, files: [...item.files] }));
+      throw error;
+    } finally {
+      fs.rmSync(tempPath, { force: true });
+    }
   }
 
   getAll(): Changelist[] {
@@ -87,7 +119,7 @@ export class ChangelistManager {
     const cl: Changelist = { id, name, files: [], isDefault: false };
     this._changelists.push(cl);
     this._save();
-    return cl;
+    return { ...cl, files: [...cl.files] };
   }
 
   remove(id: string): boolean {
@@ -156,6 +188,7 @@ export class ChangelistManager {
     for (const fp of filePaths) {
       if (!assigned.has(fp)) {
         defaultCl.files.push(fp);
+        assigned.add(fp);
         changed = true;
       }
     }

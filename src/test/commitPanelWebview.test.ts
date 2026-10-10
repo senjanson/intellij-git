@@ -1,0 +1,511 @@
+import { describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { runInNewContext } from "node:vm";
+import ts from "typescript";
+
+// Run the actual webview script with a small DOM boundary and a mocked VS Code
+// bridge. No extension commands or real Git processes run in these tests.
+const script = ts.transpileModule(
+  readFileSync(resolve(__dirname, "../webview/commit-panel/index.tsx"), "utf8") + `
+    globalThis.testApi = {
+      state, requestStaging, requestIgnoredFiles, openPartialStagingView,
+      beginPartialStaging, selectFileRow, getVisibleFileRows, mountCommitPopup,
+      renderFileLists, renderHunkDiffPanel, doCommit, doCommitAndPush,
+      buildCommitPanelDiffMessage, confirmStashDrop, saveState, requestOperation,
+    };
+  `,
+  { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS } },
+).outputText;
+
+function createHarness(saved: unknown = null) {
+  const listeners = new Map<string, Set<(event: any) => void>>();
+  const windowListeners = new Map<string, (event: any) => void>();
+  const postMessage = vi.fn();
+  const elements = new Map<string, any>();
+  const document: any = {
+    activeElement: null,
+    getElementById: (id: string) => elements.get(id) ?? null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: (type: string, listener: (event: any) => void) => {
+      const items = listeners.get(type) ?? new Set();
+      items.add(listener);
+      listeners.set(type, items);
+    },
+    removeEventListener: (type: string, listener: (event: any) => void) => listeners.get(type)?.delete(listener),
+  };
+  function element(path = "", hidden = false): any {
+    const attributes = new Map<string, string>();
+    const result: any = {
+      dataset: { path, staged: "false" }, style: {}, tabIndex: -1,
+      classList: { toggle: vi.fn(), add: vi.fn(), remove: vi.fn() },
+      textContent: "", innerHTML: "", children: [],
+      setAttribute: (key: string, value: string) => attributes.set(key, value),
+      getAttribute: (key: string) => attributes.get(key),
+      hasAttribute: (key: string) => attributes.has(key),
+      closest: (selector: string) => selector === "[hidden]" && hidden ? result : null,
+      querySelectorAll: () => result.children,
+      querySelector: () => null,
+      contains: (target: any) => result.children.includes(target),
+      appendChild: (child: any) => result.children.push(child),
+      addEventListener: vi.fn(), remove: vi.fn(), scrollIntoView: vi.fn(),
+      getBoundingClientRect: () => ({ top: 0, bottom: 20, left: 0, right: 100, width: 100, height: 20 }),
+      focus: vi.fn(() => { document.activeElement = result; }),
+    };
+    return result;
+  }
+  document.createElement = () => element();
+  document.body = element();
+  const context: any = {
+    exports: {}, document,
+    window: {
+      innerHeight: 800, innerWidth: 500, setTimeout: vi.fn(), clearTimeout: vi.fn(),
+      addEventListener: (type: string, listener: (event: any) => void) => windowListeners.set(type, listener),
+    },
+    acquireVsCodeApi: () => ({ postMessage, getState: () => saved, setState: vi.fn() }),
+    setTimeout: vi.fn(), clearTimeout: vi.fn(),
+  };
+  runInNewContext(script, context);
+  const api = context.testApi;
+  api.state.statusLoaded = true;
+  api.state.statusLoading = false;
+  return {
+    ...api, document, element, elements, postMessage,
+    message: (message: any) => windowListeners.get("message")!({ data: message }),
+    key: (key: string) => [...(listeners.get("keydown") ?? [])].forEach((listener) => listener({ key, preventDefault() {} })),
+    listenerCount: (type: string) => listeners.get(type)?.size ?? 0,
+  };
+}
+const file = (path: string, staged = false) => ({ path, staged, status: "modified" });
+
+describe("Commit panel webview behavior", () => {
+  it("keeps the authoritative snapshot and waits for each operation's own acknowledgement", () => {
+    const h = createHarness();
+    h.state.unstaged = [file("a.ts"), file("b.ts")];
+    h.requestStaging(["a.ts"], true);
+    h.requestStaging(["b.ts"], true);
+    const [first, second] = h.postMessage.mock.calls.map(([message]: any[]) => message);
+    expect(h.state.staged).toEqual([]);
+    expect(h.state.unstaged).toHaveLength(2);
+    h.message({ type: "staged-files-updated", staged: [file("a.ts", true)], unstaged: [file("b.ts")] });
+    expect(h.state.pendingPaths).toEqual(["a.ts", "b.ts"]);
+    h.message({ type: "staging-operation-finished", requestId: first.requestId });
+    expect(h.state.pendingPaths).toEqual(["b.ts"]);
+    h.requestStaging(["b.ts"], true);
+    expect(h.postMessage).toHaveBeenCalledTimes(2);
+    h.message({ type: "staging-operation-finished", requestId: first.requestId });
+    expect(h.state.pendingPaths).toEqual(["b.ts"]);
+    h.message({ type: "staging-operation-finished", requestId: second.requestId, error: "index locked" });
+    expect(h.state.pendingPaths).toEqual([]);
+    expect(h.state.unstaged).toEqual([file("b.ts")]);
+    expect(h.state.statusError).toBe("index locked");
+    h.requestStaging(["b.ts"], true);
+    expect(h.postMessage).toHaveBeenCalledTimes(3);
+  });
+
+  it("blocks further operations after a failed snapshot until a successful retry", () => {
+    const h = createHarness();
+    h.state.unstaged = [file("a.ts")];
+    h.requestStaging(["a.ts"], true);
+    const requestId = h.postMessage.mock.calls[0][0].requestId;
+    h.message({ type: "commit-status-error", message: "status failed" });
+    h.message({ type: "staging-operation-finished", requestId });
+    h.requestStaging(["a.ts"], true);
+    expect(h.postMessage).toHaveBeenCalledTimes(1);
+    h.message({ type: "staged-files-updated", staged: [], unstaged: [file("a.ts")] });
+    h.requestStaging(["a.ts"], true);
+    expect(h.postMessage).toHaveBeenCalledTimes(2);
+  });
+
+  it("rejects stale, duplicate and disabled ignored-file responses", () => {
+    const h = createHarness();
+    h.state.showIgnored = true;
+    h.requestIgnoredFiles();
+    h.requestIgnoredFiles();
+    const [first, second] = h.postMessage.mock.calls.map(([message]: any[]) => message);
+    h.message({ type: "ignored-files-loaded", requestId: first.requestId, files: ["old"] });
+    expect(h.state.ignoredLoading).toBe(true);
+    h.message({ type: "ignored-files-loaded", requestId: second.requestId, files: ["new"] });
+    expect(h.state.ignoredFiles).toEqual(["new"]);
+    h.message({ type: "ignored-files-loaded", requestId: second.requestId, files: ["duplicate"] });
+    expect(h.state.ignoredFiles).toEqual(["new"]);
+    h.requestIgnoredFiles();
+    h.state.showIgnored = false;
+    h.message({ type: "ignored-files-loaded", requestId: h.postMessage.mock.lastCall![0].requestId, files: ["late"] });
+    expect(h.state.ignoredFiles).toEqual(["new"]);
+  });
+
+  it("correlates diff requests even when the same file is reopened", () => {
+    const h = createHarness();
+    h.openPartialStagingView("a.ts", false);
+    const first = h.postMessage.mock.lastCall![0];
+    h.openPartialStagingView("b.ts", false);
+    const second = h.postMessage.mock.lastCall![0];
+    h.openPartialStagingView("a.ts", false);
+    const latest = h.postMessage.mock.lastCall![0];
+    for (const request of [first, second]) {
+      h.message({ type: "file-diff-loaded", filePath: request.path, staged: false, requestId: request.requestId, diff: "" });
+      expect(h.state.hunkLoading).toBe(true);
+    }
+    h.message({ type: "file-diff-loaded", filePath: "a.ts", staged: false, requestId: latest.requestId, diff: "", error: "diff failed" });
+    expect(h.state.hunkLoading).toBe(false);
+    expect(h.state.hunkError).toBe("diff failed");
+  });
+
+  it("a partial operation remains pending when the preview changes or closes", () => {
+    const h = createHarness();
+    h.state.hunkFile = "a.ts";
+    const requestId = h.beginPartialStaging();
+    expect(requestId).not.toBeNull();
+    expect(h.beginPartialStaging()).toBeNull();
+    h.openPartialStagingView("b.ts", false);
+    h.message({ type: "file-diff-loaded", filePath: "a.ts", staged: false, requestId, diff: "" });
+    expect(h.state.hunkLoading).toBe(true);
+    expect(h.state.pendingPaths).toEqual(["a.ts"]);
+    h.message({ type: "staging-operation-finished", requestId });
+    expect(h.state.pendingPaths).toEqual([]);
+    expect(h.state.hunkLoading).toBe(true);
+  });
+
+  it("range selection excludes collapsed directory rows and recovers from a hidden anchor", () => {
+    const h = createHarness();
+    const first = h.element("a.ts");
+    const hidden = h.element("hidden.ts", true);
+    const last = h.element("z.ts");
+    const container = h.element();
+    container.children = [first, hidden, last];
+    h.selectFileRow(container, first, "a.ts", false);
+    h.selectFileRow(container, last, "z.ts", false, true, { range: true });
+    expect(h.state.selectedFileKeys).toEqual(["unstaged:a.ts", "unstaged:z.ts"]);
+    expect(last.scrollIntoView).toHaveBeenCalledWith({ block: "nearest" });
+    h.state.selectionAnchorKey = "unstaged:hidden.ts";
+    h.selectFileRow(container, first, "a.ts", false, true, { range: true });
+    expect(h.state.selectedFileKeys).toEqual(["unstaged:a.ts"]);
+    expect(h.state.selectionAnchorKey).toBe("unstaged:a.ts");
+  });
+
+  it("replacing a popup removes old listeners and Escape returns focus to the current anchor", () => {
+    const h = createHarness();
+    const firstAnchor = h.element();
+    const nextAnchor = h.element();
+    firstAnchor.setAttribute("aria-haspopup", "menu");
+    nextAnchor.setAttribute("aria-haspopup", "menu");
+    const first = h.element();
+    const next = h.element();
+    h.mountCommitPopup(first, firstAnchor);
+    h.mountCommitPopup(next, nextAnchor);
+    expect(first.remove).toHaveBeenCalledTimes(1);
+    expect(firstAnchor.getAttribute("aria-expanded")).toBe("false");
+    expect(h.listenerCount("keydown")).toBe(1);
+    expect(h.listenerCount("mousedown")).toBe(1);
+    h.key("Escape");
+    expect(next.remove).toHaveBeenCalledTimes(1);
+    expect(nextAnchor.focus).toHaveBeenCalledTimes(1);
+    expect(firstAnchor.focus).not.toHaveBeenCalled();
+    expect(h.listenerCount("keydown")).toBe(0);
+    expect(h.listenerCount("mousedown")).toBe(0);
+  });
+  it("coalesces watcher updates while ignored files are loading", () => {
+    const h = createHarness();
+    h.state.showIgnored = true;
+    for (let i = 0; i < 20; i++) h.message({ type: "staged-files-updated", staged: [], unstaged: [] });
+    expect(h.postMessage).toHaveBeenCalledTimes(1);
+    const requestId = h.postMessage.mock.lastCall![0].requestId;
+    h.message({ type: "ignored-files-loaded", requestId, files: ["first"] });
+    expect(h.state.ignoredFiles).toEqual(["first"]);
+    expect(h.postMessage).toHaveBeenCalledTimes(2);
+    h.message({ type: "ignored-files-loaded", requestId: h.postMessage.mock.lastCall![0].requestId, files: ["latest"] });
+    expect(h.state.ignoredFiles).toEqual(["latest"]);
+    expect(h.state.ignoredLoading).toBe(false);
+    expect(h.postMessage).toHaveBeenCalledTimes(2);
+  });
+
+  it("sends the repository identity of the displayed snapshot with each action", () => {
+    const h = createHarness();
+    h.message({ type: "commit-repository-changed", workspaceRoot: "/a", generation: 7 });
+    h.state.unstaged = [file("a.ts")];
+    h.requestStaging(["a.ts"], true);
+    expect(h.postMessage).toHaveBeenCalledWith(expect.objectContaining({
+      type: "stage-files", workspaceRoot: "/a", repositoryGeneration: 7,
+    }));
+  });
+
+  it("keeps multi-selection and its anchor when a batch moves to the other group", () => {
+    const h = createHarness();
+    h.state.unstaged = [file("a.ts"), file("b.ts")];
+    h.state.selectedFileKeys = ["unstaged:a.ts", "unstaged:b.ts"];
+    h.state.selectedFile = { path: "b.ts", staged: false };
+    h.state.selectionAnchorKey = "unstaged:a.ts";
+    h.requestStaging(["a.ts", "b.ts"], true);
+    h.message({ type: "staged-files-updated", staged: [file("a.ts", true), file("b.ts", true)], unstaged: [] });
+    h.message({ type: "staging-operation-finished", requestId: h.postMessage.mock.lastCall![0].requestId });
+    expect(h.state.selectedFileKeys).toEqual(["staged:a.ts", "staged:b.ts"]);
+    expect(h.state.selectionAnchorKey).toBe("staged:a.ts");
+  });
+
+  it("clears repository-bound state on a switch while preserving the commit draft", () => {
+    const h = createHarness();
+    h.elements.set("root", h.element());
+    h.message({ type: "commit-repository-changed", workspaceRoot: "/a", generation: 1 });
+    h.state.commitMessage = "my draft";
+    h.state.unstaged = [file("a.ts")];
+    h.state.selectedFileKeys = ["unstaged:a.ts"];
+    h.requestStaging(["a.ts"], true);
+    const oldRequest = h.postMessage.mock.lastCall![0].requestId;
+    h.message({ type: "commit-repository-changed", workspaceRoot: "/b", generation: 2 });
+    expect(h.state.pendingPaths).toEqual([]);
+    expect(h.state.unstaged).toEqual([]);
+    expect(h.state.selectedFileKeys).toEqual([]);
+    expect(h.state.statusLoaded).toBe(false);
+    expect(h.state.commitMessage).toBe("my draft");
+    h.message({ type: "staging-operation-finished", requestId: oldRequest, error: "old error" });
+    expect(h.state.statusError).toBeNull();
+    expect(h.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: "webview-ready", workspaceRoot: "/b", repositoryGeneration: 2 }));
+  });
+
+  it("preserves selected lines on an unchanged refresh but clears them when the diff changes", () => {
+    const h = createHarness();
+    h.openPartialStagingView("a.ts", false);
+    const receive = (diff: string) => h.message({
+      type: "file-diff-loaded", filePath: "a.ts", staged: false,
+      requestId: h.postMessage.mock.lastCall![0].requestId, diff,
+    });
+    const diff = "@@ -1 +1 @@\n-old\n+new\n";
+    receive(diff);
+    h.state.selectedLines.add("0:add:1");
+    h.message({ type: "staged-files-updated", staged: [], unstaged: [file("a.ts")] });
+    receive(diff);
+    expect([...h.state.selectedLines]).toEqual(["0:add:1"]);
+    h.message({ type: "staged-files-updated", staged: [], unstaged: [file("a.ts")] });
+    receive(diff.replace("new", "changed"));
+    expect([...h.state.selectedLines]).toEqual([]);
+  });
+
+  it("refreshes the open partial staging diff without changing the file selection", () => {
+    const h = createHarness();
+    h.elements.set("root", h.element());
+    h.state.unstaged = [file("x.ts"), file("y.ts")];
+    h.openPartialStagingView("x.ts", false);
+    const diff = "@@ -1 +1 @@\n-old\n+new\n";
+    h.message({ type: "file-diff-loaded", filePath: "x.ts", staged: false, requestId: h.postMessage.mock.lastCall![0].requestId, diff });
+    h.state.selectedFile = { path: "y.ts", staged: false };
+    h.state.selectedFileKeys = ["unstaged:y.ts"];
+    h.message({ type: "staged-files-updated", staged: [], unstaged: [file("x.ts"), file("y.ts")] });
+    expect(h.state.selectedFile).toEqual({ path: "y.ts", staged: false });
+    expect(h.state.selectedFileKeys).toEqual(["unstaged:y.ts"]);
+    // The visible diff stays usable while the refresh is in flight.
+    expect(h.state.hunkLoading).toBe(false);
+    expect(h.state.hunkDiffText).toBe(diff);
+    const refresh = h.postMessage.mock.calls.map(([m]: any[]) => m).filter((m: any) => m.type === "get-file-diff");
+    expect(refresh).toHaveLength(2);
+    expect(refresh[1]).toEqual(expect.objectContaining({ path: "x.ts", staged: false }));
+  });
+
+  it("a commit finishing after a repository switch clears only its own unchanged draft", () => {
+    const h = createHarness();
+    h.elements.set("root", h.element());
+    const commitIn = (workspaceRoot: string, generation: number, message: string) => {
+      h.message({ type: "commit-repository-changed", workspaceRoot, generation });
+      h.state.statusLoaded = true;
+      h.state.statusLoading = false;
+      h.state.staged = [file("a.ts", true)];
+      h.state.commitMessage = message;
+      h.doCommit();
+      expect(h.state.committing).toBe(true);
+    };
+    commitIn("/a", 1, "A change");
+    h.message({ type: "commit-repository-changed", workspaceRoot: "/b", generation: 2 });
+    expect(h.state.committing).toBe(false);
+    expect(h.state.commitMessage).toBe("A change");
+    h.message({ type: "commit-success", hash: "abc", generation: 1 });
+    expect(h.state.commitMessage).toBe("");
+    expect(h.state.messageHistory).toEqual(["A change"]);
+
+    commitIn("/a", 3, "second");
+    h.message({ type: "commit-repository-changed", workspaceRoot: "/b", generation: 4 });
+    h.state.commitMessage = "typed in B";
+    h.message({ type: "commit-success", hash: "def", generation: 3 });
+    expect(h.state.commitMessage).toBe("typed in B");
+    expect(h.state.messageHistory).toEqual(["second", "A change"]);
+    // A repeated or unknown report changes nothing.
+    h.message({ type: "commit-success", hash: "def", generation: 3 });
+    expect(h.state.messageHistory).toEqual(["second", "A change"]);
+  });
+
+  it("preserves the next draft typed while a commit is running and records the actual submitted message", () => {
+    const h = createHarness();
+    h.elements.set("root", h.element());
+    h.state.staged = [file("a.ts", true)];
+    h.state.commitMessage = "submitted message";
+    h.doCommit();
+    expect(h.state.committing).toBe(true);
+    h.state.commitMessage = "next draft";
+    h.message({ type: "commit-success", hash: "committed" });
+    expect(h.state.commitMessage).toBe("next draft");
+    expect(h.state.messageHistory).toEqual(["submitted message"]);
+    expect(h.state.statusLoaded).toBe(false);
+    h.doCommit();
+    expect(h.postMessage).toHaveBeenCalledTimes(1);
+    h.message({ type: "staged-files-updated", staged: [], unstaged: [] });
+    expect(h.state.statusLoaded).toBe(true);
+  });
+
+  it("a single-file completion cannot unlock a different main commit", () => {
+    const h = createHarness();
+    h.elements.set("root", h.element());
+    h.state.staged = [file("a.ts", true)];
+    h.state.commitMessage = "main message";
+    h.doCommit();
+    h.message({ type: "commit-success", preserveDraft: true });
+    expect(h.state.committing).toBe(true);
+    expect(h.state.commitMessage).toBe("main message");
+    h.message({ type: "commit-success" });
+    expect(h.state.committing).toBe(false);
+    expect(h.state.commitMessage).toBe("");
+    expect(h.state.messageHistory).toEqual(["main message"]);
+  });
+
+  it("restores repository-specific amend options only for the saved repository", () => {
+    for (const workspaceRoot of ["/a", "/b"]) {
+      const h = createHarness({ workspaceRoot: "/a", amend: true, amendTargetHash: "old-hash", commitMessage: "draft" });
+      h.elements.set("root", h.element());
+      h.message({ type: "commit-repository-changed", workspaceRoot, generation: 8 });
+      expect(h.state.amend).toBe(workspaceRoot === "/a");
+      expect(h.state.amendTargetHash).toBe(workspaceRoot === "/a" ? "old-hash" : "HEAD");
+      expect(h.state.commitMessage).toBe("draft");
+    }
+  });
+
+  it("uses an empty document for a deleted working-tree file", () => {
+    const h = createHarness();
+    h.state.unstaged = [{ path: "deleted.ts", staged: false, status: "deleted" }];
+    expect(h.buildCommitPanelDiffMessage("deleted.ts", false)).toMatchObject({
+      leftRef: "HEAD", rightRef: "__empty__",
+    });
+  });
+
+  it("sends the displayed diff with selected lines so newer edits cannot be substituted", () => {
+    const h = createHarness();
+    const panel = h.element();
+    const button = h.element();
+    h.elements.set("hunk-diff-panel", panel);
+    h.elements.set("btn-stage-lines", button);
+    h.state.hunkFile = "a.ts";
+    h.state.hunkDiffText = "@@ -1 +1 @@\n-old\n+shown\n";
+    h.state.selectedLines.add("0:add:1");
+    h.renderHunkDiffPanel();
+    const click = button.addEventListener.mock.calls.find(([event]: any[]) => event === "click")[1];
+    click();
+    expect(h.postMessage).toHaveBeenCalledWith(expect.objectContaining({
+      type: "stage-lines", filePath: "a.ts", lineRefs: ["0:add:1"],
+      expectedDiff: "@@ -1 +1 @@\n-old\n+shown\n",
+    }));
+  });
+
+  it("does not silently ignore signing or hook options for a specific amend target", () => {
+    const h = createHarness();
+    h.state.staged = [file("a.ts", true)];
+    h.state.commitMessage = "amend target";
+    h.state.amend = true;
+    h.state.amendTargetHash = "past-hash";
+    h.state.signCommit = true;
+    h.doCommit();
+    expect(h.postMessage).not.toHaveBeenCalled();
+    expect(h.state.committing).toBe(false);
+  });
+
+  it("does not silently ignore author or sign-off for a specific amend target", () => {
+    for (const option of [{ author: "Other <other@example.com>" }, { signOff: true }]) {
+      const h = createHarness();
+      h.state.staged = [file("a.ts", true)];
+      h.state.commitMessage = "amend target";
+      h.state.amend = true;
+      h.state.amendTargetHash = "past-hash";
+      Object.assign(h.state, option);
+      h.doCommit();
+      expect(h.postMessage).not.toHaveBeenCalled();
+      expect(h.state.committing).toBe(false);
+    }
+    const h = createHarness();
+    h.state.staged = [file("a.ts", true)];
+    h.state.commitMessage = "amend target";
+    h.state.amend = true;
+    h.state.amendTargetHash = "past-hash";
+    h.doCommit();
+    expect(h.postMessage).toHaveBeenCalledWith(expect.objectContaining({
+      type: "commit-amend-specific", targetHash: "past-hash",
+    }));
+  });
+
+  it("falls back to HEAD when the remembered amend target is no longer offered", () => {
+    const h = createHarness();
+    // render() after the message only needs placeholder elements.
+    h.document.getElementById = (id: string) => {
+      if (!h.elements.has(id)) h.elements.set(id, h.element());
+      return h.elements.get(id);
+    };
+    h.state.amend = true;
+    h.state.amendTargetHash = "pushed-hash";
+    h.message({ type: "recent-commits-loaded", commits: [
+      { hash: "head-hash", subject: "head", message: "head" },
+      { hash: "local-hash", subject: "local" },
+    ] });
+    expect(h.state.amendTargetHash).toBe("HEAD");
+    h.state.amendTargetHash = "local-hash";
+    h.message({ type: "recent-commits-loaded", commits: [
+      { hash: "head-hash", subject: "head", message: "head" },
+      { hash: "local-hash", subject: "local" },
+    ] });
+    expect(h.state.amendTargetHash).toBe("local-hash");
+  });
+
+  it("keeps an operation locked across unrelated snapshots until its own acknowledgement", () => {
+    const h = createHarness();
+    h.state.operationState = { type: "rebase" };
+    h.state.unstaged = [file("a.ts")];
+    h.requestOperation("rebase-skip");
+    const requestId = h.postMessage.mock.lastCall![0].requestId;
+    h.message({ type: "operation-state", state: { type: "rebase" } });
+    h.message({ type: "staged-files-updated", staged: [], unstaged: [file("a.ts")] });
+    h.requestOperation("rebase-skip");
+    h.requestStaging(["a.ts"], true);
+    h.message({ type: "commit-operation-finished", requestId: requestId + 1 });
+    expect(h.postMessage).toHaveBeenCalledTimes(1);
+    expect(h.state.operationRequestId).toBe(requestId);
+    h.message({ type: "commit-operation-finished", requestId, error: "conflict remains" });
+    expect(h.state.operationRequestId).toBeNull();
+    expect(h.state.statusError).toBe("conflict remains");
+    h.requestOperation("rebase-skip");
+    expect(h.postMessage).toHaveBeenCalledTimes(2);
+  });
+
+  it("enables Commit when a delayed template supplies the message", () => {
+    const h = createHarness();
+    const button = h.element();
+    h.elements.set("btn-commit", button);
+    h.state.staged = [file("a.ts", true)];
+    button.disabled = true;
+    h.message({ type: "commit-message-template", template: "template message" });
+    expect(button.disabled).toBe(false);
+  });
+
+  it("reenables operation controls when a staging acknowledgement releases the last pending path", () => {
+    const h = createHarness();
+    const banner = h.element();
+    const button = h.element();
+    Object.defineProperty(banner, "innerHTML", { set: () => { button.disabled = false; }, get: () => "" });
+    banner.children = [button];
+    h.elements.set("operation-banner", banner);
+    h.state.operationState = { type: "rebase" };
+    h.state.unstaged = [file("a.ts")];
+    h.requestStaging(["a.ts"], true);
+    const requestId = h.postMessage.mock.lastCall![0].requestId;
+    expect(button.disabled).toBe(true);
+    h.message({ type: "staged-files-updated", staged: [file("a.ts", true)], unstaged: [] });
+    expect(button.disabled).toBe(true);
+    h.message({ type: "staging-operation-finished", requestId });
+    expect(button.disabled).toBe(false);
+  });
+
+});

@@ -13,7 +13,18 @@ import {
   RemoteInfo,
 } from "../shared/types";
 
-const vscode = acquireVsCodeApi();
+import type { WebviewToExtensionMessage } from "../../types";
+import { GraphBuilder } from "../../git/GraphBuilder";
+
+const vscodeApi = acquireVsCodeApi();
+let repositoryIdentity: { workspaceRoot: string; repositoryGeneration: number } | undefined;
+const vscode = {
+  getState: () => vscodeApi.getState(),
+  setState: (value: unknown) => vscodeApi.setState(value),
+  postMessage: (message: WebviewToExtensionMessage) =>
+    vscodeApi.postMessage({ ...message, ...repositoryIdentity }),
+};
+let commitDetailRequestSequence = 0;
 
 type PersistedLogUiState = {
   expandedBranchKeys?: Record<string, boolean>;
@@ -50,10 +61,13 @@ let state = {
   selectedCommit: null as CommitInfo | null,
   selectedFiles: [] as FileChange[],
   requestedCommitDetailHash: null as string | null,
+  requestedCommitDetailId: null as number | null,
   filter: { sortOrder: "topo" } as LogFilter,
   loading: false,
   errorMessage: "",
   hasMore: false,
+  /** A page request is in flight (IntelliJ loads more rows while scrolling). */
+  loadingMore: false,
   branchSearchText: "",
   // New state fields
   authors: [] as string[],
@@ -75,7 +89,7 @@ let state = {
   selectedCommits: new Set<string>(), // multi-select hashes for batch operations
   inCurrentBranchHashes: new Set<string>(), // commits reachable from HEAD (visible subset)
   pendingAction: null as null | {
-    kind: "diff-first-file" | "diff-with-local-first-file";
+    kind: "diff-first-file";
     hash: string;
   },
   // Feature state
@@ -106,8 +120,10 @@ let state = {
   pushPreview: null as null | {
     remote: string;
     branch: string;
+    remoteBranch?: string;
     upstream?: string;
     commits: CommitInfo[];
+    upToHash?: string;
   },
   remotes: [] as RemoteInfo[],
   remotesDialogOpen: false,
@@ -218,13 +234,91 @@ document.addEventListener("DOMContentLoaded", () => {
 window.addEventListener("message", (event) => {
   const msg = event.data;
   switch (msg.type) {
+    case "git-log-repository-changed": {
+      const changed = repositoryIdentity !== undefined && (
+        repositoryIdentity.workspaceRoot !== msg.workspaceRoot ||
+        repositoryIdentity.repositoryGeneration !== msg.generation
+      );
+      // Keep the same object for an unchanged identity: pending debounced
+      // filter input compares identities by reference.
+      if (repositoryIdentity === undefined || changed) {
+        repositoryIdentity = { workspaceRoot: msg.workspaceRoot, repositoryGeneration: msg.generation };
+      }
+      if (!changed) break;
+      closeDangerConfirm?.();
+      removeContextMenu();
+      document.querySelectorAll(".modal-overlay").forEach((overlay) => overlay.remove());
+      state.commits = [];
+      state.branches = [];
+      state.tags = [];
+      state.currentBranch = "";
+      state.statusBarSync = null;
+      state.currentRepositoryName = getRepositoryName(msg.workspaceRoot);
+      state.selectedCommit = null;
+      state.selectedFiles = [];
+      state.selectedDetailFilePath = "";
+      state.requestedCommitDetailHash = null;
+      state.requestedCommitDetailId = null;
+      state.detailLoading = false;
+      state.pendingAction = null;
+      state.filter = { sortOrder: "topo" };
+      state.loading = false;
+      state.errorMessage = "";
+      state.hasMore = false;
+      state.loadingMore = false;
+      state.authors = [];
+      state.selectedIndex = -1;
+      state.branchesContaining = {};
+      state.fileHistoryMode = false;
+      state.fileHistoryFilePath = "";
+      state.fileHistorySourcePath = "";
+      state.fileHistoryBlockRange = null;
+      state.operationState = { type: "none" };
+      state.conflictFiles = [];
+      state.showingConflicts = false;
+      state.stashes = [];
+      state.compareHash = null;
+      state.selectedCommits.clear();
+      state.inCurrentBranchHashes.clear();
+      state.activeTab = "log";
+      state.compare = null;
+      state.consoleEntries = [];
+      state.rebaseEntries = [];
+      state.rebaseOnto = "";
+      state.pushPreview = null;
+      state.remotes = [];
+      state.remotesDialogOpen = false;
+      state.cherryPickedHashes.clear();
+      state.cherryHighlightEnabled = false;
+      state.cherryHighlightBranch = "";
+      state.branchSearchText = "";
+      state.selectedBranch = "";
+      state.searchHighlight = "";
+      state.logScrollTop = 0;
+      _lastClickedIndex = -1;
+      persistUiState();
+      render();
+      vscode.postMessage({ type: "fetch-authors" });
+      break;
+    }
     case "git-log-loaded":
+      state.loadingMore = false;
       state.errorMessage = "";
       state.commits = msg.append
         ? [...state.commits, ...msg.commits]
         : msg.commits;
+      if (msg.append) GraphBuilder.buildGraph(state.commits);
       state.hasMore = msg.hasMore;
-      syncSelectionWithCommitList();
+      if (!msg.append && state.fileHistoryMode) {
+        // The extension only sends the full log after leaving history mode
+        // (e.g. a history reload failed); don't show it under the history title.
+        state.fileHistoryMode = false;
+        state.fileHistoryFilePath = "";
+        state.fileHistorySourcePath = "";
+        state.fileHistoryBlockRange = null;
+      }
+      // Appended rows keep existing indexes, so the Shift+click anchor stays valid.
+      syncSelectionWithCommitList(msg.append === true);
       recomputeInCurrentBranch();
       render();
       break;
@@ -264,36 +358,57 @@ window.addEventListener("message", (event) => {
       break;
     }
     case "commit-detail-loaded":
-      if (state.requestedCommitDetailHash !== msg.commit.hash) {
+      // The request id identifies the response; the requested "hash" may be a
+      // branch, tag, HEAD~1 or an upper-case abbreviation from Go to Hash.
+      if (
+        !state.requestedCommitDetailHash ||
+        (msg.requestId !== undefined
+          ? msg.requestId !== state.requestedCommitDetailId
+          : !msg.commit.hash.startsWith(state.requestedCommitDetailHash.toLowerCase()))
+      ) {
         break;
       }
+      const unresolvedSelection = state.selectedIndex < 0;
+      if (unresolvedSelection) {
+        // selectCommit could not resolve the full hash that branch membership
+        // is keyed by; request it now that the commit is known.
+        vscode.postMessage({ type: "fetch-branches-containing", hash: msg.commit.hash });
+      }
       state.selectedCommit = msg.commit;
+      state.selectedIndex = state.commits.findIndex((commit) => commit.hash === msg.commit.hash);
+      if (unresolvedSelection && state.selectedIndex >= 0) ensureRowVisible(state.selectedIndex);
+      renderVisible();
       state.selectedFiles = msg.files;
       state.selectedDetailFilePath = "";
       state.detailLoading = false;
       state.requestedCommitDetailHash = null;
+      state.requestedCommitDetailId = null;
       renderCommitDetail();
       if (
         state.pendingAction &&
-        state.pendingAction.hash === msg.commit.hash &&
-        msg.files.length > 0
+        state.pendingAction.hash === msg.commit.hash
       ) {
+        if (msg.files.length === 0) { state.pendingAction = null; break; }
         const filePath = msg.files[0].path;
-        if (state.pendingAction.kind === "diff-first-file") {
-          vscode.postMessage({
-            type: "open-diff",
-            hash: msg.commit.hash,
-            filePath,
-          });
-        } else {
-          vscode.postMessage({
-            type: "diff-with-local",
-            hash: msg.commit.hash,
-            filePath,
-          });
-        }
+        vscode.postMessage({
+          type: "open-diff",
+          hash: msg.commit.hash,
+          filePath,
+          leftFilePath: msg.files[0].oldPath || filePath,
+          rightFilePath: filePath,
+        });
         state.pendingAction = null;
       }
+      break;
+    case "commit-detail-error":
+      if (msg.hash !== state.requestedCommitDetailHash ||
+          (msg.requestId !== undefined && msg.requestId !== state.requestedCommitDetailId)) break;
+      state.detailLoading = false;
+      state.requestedCommitDetailHash = null;
+      state.requestedCommitDetailId = null;
+      state.pendingAction = null;
+      renderCommitDetail();
+      showError(msg.message);
       break;
     case "loading":
       state.loading = msg.loading;
@@ -301,13 +416,8 @@ window.addEventListener("message", (event) => {
       renderLoading();
       break;
     case "error":
+      state.loadingMore = false;
       state.errorMessage = msg.message;
-      if (state.detailLoading) {
-        state.detailLoading = false;
-        state.requestedCommitDetailHash = null;
-        state.pendingAction = null;
-        renderCommitDetail();
-      }
       showError(msg.message);
       if (state.commits.length === 0) renderCommitList();
       if (_isComparePanel) render();
@@ -331,11 +441,13 @@ window.addEventListener("message", (event) => {
       state.fileHistoryBlockRange = msg.blockRange || null;
       state.commits = msg.commits;
       state.hasMore = false;
+      state.loadingMore = false;
       syncSelectionWithCommitList();
       render();
       break;
     case "select-commit":
       selectCommit(msg.hash);
+      if (state.selectedIndex >= 0) ensureRowVisible(state.selectedIndex);
       break;
     case "operation-state":
       state.operationState = msg.state;
@@ -348,6 +460,7 @@ window.addEventListener("message", (event) => {
       break;
     case "stash-list-loaded":
       state.stashes = msg.entries;
+      renderStashSection();
       break;
     case "compare-commits-loaded":
       showCompareResult(msg.hash1, msg.hash2, msg.files);
@@ -389,9 +502,15 @@ window.addEventListener("message", (event) => {
       state.consoleEntries = msg.entries;
       if (state.activeTab === "console") renderConsoleTab();
       break;
+    case "reword-dialog":
+      showRewordDialog(msg.hash, msg.message, msg.author);
+      break;
+    case "squash-commits-dialog":
+      showRewordDialog(msg.hashes[0], msg.message, "", msg.hashes);
+      break;
     case "interactive-rebase-loaded":
       state.rebaseEntries = msg.entries;
-      state.rebaseOnto = msg.onto;
+      state.rebaseOnto = msg.onto ?? "";
       showInteractiveRebaseDialog();
       break;
     case "interactive-rebase-done":
@@ -403,8 +522,10 @@ window.addEventListener("message", (event) => {
       state.pushPreview = {
         remote: msg.remote,
         branch: msg.branch,
+        remoteBranch: msg.remoteBranch,
         upstream: msg.upstream,
         commits: msg.commits,
+        upToHash: msg.upToHash,
       };
       showPushDialog();
       break;
@@ -433,59 +554,6 @@ window.addEventListener("message", (event) => {
     case "saved-filters-loaded":
       renderSavedFilters(msg.filters);
       break;
-    case "commit-files-for-extract-loaded": {
-      const overlay = document.createElement("div");
-      overlay.className = "modal-overlay";
-      const files: string[] = msg.files;
-      overlay.innerHTML = `
-        <div class="modal-dialog" style="width:480px;max-height:500px">
-          <div class="modal-header">
-            <span>Extract Files from Commit ${escapeHtml(msg.hash.substring(0, 8))}</span>
-            <button class="modal-close" id="btn-close-extract">×</button>
-          </div>
-          <div class="modal-body">
-            <div class="dialog-stack">
-              <div>
-                <div class="dialog-section-title">
-                  <span>Files to extract</span>
-                  <span class="accent-count">${files.length}</span>
-                </div>
-                <div class="dialog-hint" style="margin-top:0;margin-bottom:8px">Select files to checkout into working tree from <code>${escapeHtml(msg.hash.substring(0, 8))}</code>.</div>
-                <div class="dialog-list">
-                  ${files.map((f, i) => `
-                    <label class="dialog-list-row" style="cursor:pointer">
-                      <input type="checkbox" class="extract-file-cb" data-index="${i}" checked style="width:13px;height:13px;accent-color:var(--ig-accent);margin:0">
-                      <span class="dialog-list-text" style="font-family:var(--ig-font-mono)">${escapeHtml(f)}</span>
-                    </label>
-                  `).join("")}
-                </div>
-              </div>
-            </div>
-          </div>
-          <div class="modal-footer">
-            <button class="btn btn-primary" id="btn-do-extract">Extract</button>
-            <button class="btn" id="btn-cancel-extract">Cancel</button>
-          </div>
-        </div>
-      `;
-      document.body.appendChild(overlay);
-      const close = () => overlay.remove();
-      document.getElementById("btn-close-extract")?.addEventListener("click", close);
-      document.getElementById("btn-cancel-extract")?.addEventListener("click", close);
-      document.getElementById("btn-do-extract")?.addEventListener("click", () => {
-        const selected = Array.from(
-          overlay.querySelectorAll<HTMLInputElement>(".extract-file-cb:checked")
-        ).map((cb) => files[parseInt(cb.dataset.index!)]);
-        if (selected.length === 0) { close(); return; }
-        vscode.postMessage({
-          type: "extract-changes-from-commit",
-          hash: msg.hash,
-          filePaths: selected,
-        });
-        close();
-      });
-      break;
-    }
   }
 });
 
@@ -1033,14 +1101,25 @@ function renderVisible(): void {
     rows.push(renderCommitRow(commit, i, isSelected));
   }
 
-  // Add "Load More" button if there are more commits
+  // IntelliJ has no "Load More" button: the next page is requested as the
+  // last loaded rows come into view.
   if (state.hasMore) {
     const loadMoreY = state.commits.length * ROW_HEIGHT;
     rows.push(`
-      <div class="load-more-row" style="position: absolute; top: ${loadMoreY}px; height: 36px; left: 0; right: 0;">
-        <button class="btn-load-more" id="btn-load-more">Load More Commits...</button>
+      <div class="load-more-row" style="position: absolute; top: ${loadMoreY}px; height: 36px; left: 0; right: 0;" role="status">
+        <span class="codicon codicon-loading codicon-modifier-spin" aria-hidden="true"></span>
+        <span>Loading more commits…</span>
       </div>
     `);
+    const prefetchRows = Math.ceil(viewHeight / ROW_HEIGHT) * 2;
+    if (!state.loadingMore && endIdx >= state.commits.length - prefetchRows) {
+      state.loadingMore = true;
+      vscode.postMessage({
+        type: "fetch-more-log",
+        offset: state.commits.length,
+        filter: state.filter,
+      });
+    }
   }
 
   _contentEl.innerHTML = rows.join("");
@@ -1060,15 +1139,6 @@ function renderVisible(): void {
   if (state.selectedCommits.size > 0) {
     updateMultiSelectVisuals();
   }
-
-  // Load More click handler
-  document.getElementById("btn-load-more")?.addEventListener("click", () => {
-    vscode.postMessage({
-      type: "fetch-more-log",
-      offset: state.commits.length,
-      filter: state.filter,
-    });
-  });
 
   // Attach click handlers
   _contentEl.querySelectorAll(".commit-row").forEach((row) => {
@@ -1152,31 +1222,10 @@ function renderVisible(): void {
 
 function openCommitFirstDiff(hash: string): void {
   if (state.selectedCommit?.hash === hash && !state.detailLoading && state.selectedFiles.length > 0) {
-    vscode.postMessage({
-      type: "open-diff",
-      hash,
-      filePath: state.selectedFiles[0].path,
-    });
+    openDetailFileDiff(hash, state.selectedFiles[0].path, state.selectedFiles);
     return;
   }
   state.pendingAction = { kind: "diff-first-file", hash };
-  selectCommit(hash);
-}
-
-function openCommitFirstDiffWithLocal(hash: string): void {
-  if (
-    state.selectedCommit?.hash === hash &&
-    !state.detailLoading &&
-    state.selectedFiles.length > 0
-  ) {
-    vscode.postMessage({
-      type: "diff-with-local",
-      hash,
-      filePath: state.selectedFiles[0].path,
-    });
-    return;
-  }
-  state.pendingAction = { kind: "diff-with-local-first-file", hash };
   selectCommit(hash);
 }
 
@@ -1785,7 +1834,7 @@ function renderCommitDetail(): void {
   }
 
   panel?.classList.remove("is-empty");
-  if (state.activeTab !== "console") resizeHandle?.classList.remove("hidden");
+  resizeHandle?.classList.remove("hidden");
 
   const commit = state.selectedCommit;
   const files = state.selectedFiles;
@@ -2147,7 +2196,7 @@ function showCompareCommitContextMenu(e: MouseEvent, hash: string): void {
     {
       label: "Compare with Local",
       icon: "⇆",
-      action: () => openCommitFirstDiffWithLocal(hash),
+      action: () => vscode.postMessage({ type: "compare-with-local", hash }),
     },
   ];
 
@@ -2169,546 +2218,378 @@ function showCommitContextMenu(e: MouseEvent, hash: string): void {
   const isHead = commit.refs.some((r) => r.type === "head");
   const multiSelected =
     state.selectedCommits.size > 1 && state.selectedCommits.has(hash);
-
+  // Oldest first, as IntelliJ applies multi-commit operations.
+  const selected = multiSelected
+    ? state.commits.filter((c) => state.selectedCommits.has(c.hash)).reverse()
+    : [commit];
+  const selectedHashes = selected.map((c) => c.hash);
+  const child = state.commits.find((candidate) => candidate.parents.includes(hash));
+  const parent = commit.parents[0];
   const items: MenuItem[] = [];
 
-  // Multi-select operations
-  if (multiSelected) {
-    items.push(
-      {
-        label: `Cherry-Pick ${state.selectedCommits.size} Commits`,
-        icon: "⌘",
-        action: () => {
-          // Sort by commit order (oldest first) to cherry-pick in correct sequence
-          const ordered = state.commits
-            .filter((c) => state.selectedCommits.has(c.hash))
-            .map((c) => c.hash)
-            .reverse();
-          vscode.postMessage({ type: "cherry-pick-multiple", hashes: ordered });
-          state.selectedCommits.clear();
-        },
-      },
-      {
-        label: `Compare First ↔ Last`,
-        icon: "⇆",
-        action: () => {
-          const hashes = Array.from(state.selectedCommits);
-          vscode.postMessage({
-            type: "compare-two-commits",
-            hash1: hashes[0],
-            hash2: hashes[hashes.length - 1],
-          });
-        },
-      },
-      { kind: "separator" },
-    );
-  }
-
+  // ── Vcs.Log.ContextMenu (IntelliJ order) ──
   items.push(
-    { kind: "group", label: "Copy" },
-    {
-      label: "Copy Commit Hash",
-      icon: "⧉",
-      action: () =>
-        vscode.postMessage({ type: "copy-to-clipboard", text: hash }),
-    },
     {
       label: "Copy Revision Number",
       icon: "⧉",
       action: () =>
-        vscode.postMessage({
-          type: "copy-to-clipboard",
-          text: commit.shortHash,
-        }),
+        vscode.postMessage({ type: "copy-to-clipboard", text: selectedHashes.slice().reverse().join(" ") }),
     },
     {
-      label: "Copy Commit Message",
-      icon: "⌶",
-      action: () =>
-        vscode.postMessage({ type: "copy-to-clipboard", text: commit.subject }),
+      label: "Create Patch…",
+      disabled: multiSelected,
+      action: () => vscode.postMessage({ type: "create-patch-from-commit", hash }),
     },
-    { kind: "separator" },
-    { kind: "group", label: "Compare" },
-    {
-      label: "Compare with Local",
-      icon: "⇆",
-      action: () => openCommitFirstDiffWithLocal(hash),
-    },
-  );
-
-  // Compare Two Commits
-  if (state.compareHash && state.compareHash !== hash) {
-    items.push({
-      label: `Compare with ${state.compareHash.substring(0, 8)}`,
-      icon: "⇆",
-      action: () => {
-        vscode.postMessage({
-          type: "compare-two-commits",
-          hash1: state.compareHash!,
-          hash2: hash,
-        });
-        state.compareHash = null;
-      },
-    });
-  }
-  items.push({
-    label: "Select for Compare",
-    icon: "⇆",
-    action: () => {
-      state.compareHash = hash;
-    },
-  });
-
-  items.push({ kind: "separator" });
-  items.push(
-    { kind: "group", label: "Branch" },
-    {
-      label: "Create Branch from Here...",
-      icon: "+",
-      action: () =>
-        vscode.postMessage({ type: "new-branch-from-commit", from: hash }),
-    },
-    {
-      label: "Checkout This Commit",
-      icon: "↧",
-      action: () => vscode.postMessage({ type: "checkout-branch", name: hash }),
-    },
-  );
-
-  items.push({ kind: "separator" });
-  items.push(
-    { kind: "group", label: "Apply" },
     {
       label: "Cherry-Pick",
       icon: "⌘",
-      action: () => vscode.postMessage({ type: "cherry-pick", hash }),
+      action: () => {
+        if (multiSelected) {
+          vscode.postMessage({ type: "cherry-pick-multiple", hashes: selectedHashes });
+          state.selectedCommits.clear();
+        } else {
+          vscode.postMessage({ type: "cherry-pick", hash });
+        }
+      },
+    },
+    { kind: "separator" },
+  );
+  if (!multiSelected) {
+    items.push(
+      {
+        label: `Checkout Revision '${commit.shortHash}'`,
+        icon: "↧",
+        action: () => vscode.postMessage({ type: "checkout-branch", name: hash }),
+      },
+      {
+        label: "Show Repository at Revision",
+        action: () => vscode.postMessage({ type: "browse-repo-at-revision", hash }),
+      },
+    );
+  }
+  if (selected.length === 2) {
+    items.push({
+      label: "Compare Versions",
+      icon: "⇆",
+      action: () =>
+        vscode.postMessage({
+          type: "compare-two-commits",
+          hash1: selectedHashes[0],
+          hash2: selectedHashes[1],
+        }),
+    });
+  }
+  if (!multiSelected) {
+    items.push({
+      label: "Compare with Local",
+      icon: "⇆",
+      action: () => vscode.postMessage({ type: "compare-with-local", hash }),
+    });
+  }
+  items.push({ kind: "separator" });
+
+  // ── Git.Log.ContextMenu ──
+  items.push(
+    {
+      label: "Reset Current Branch to Here…",
+      icon: "↶",
+      disabled: multiSelected,
+      action: () => showResetDialog(commit),
     },
     {
       label: "Revert Commit",
-      icon: "↶",
+      disabled: multiSelected,
       action: () => vscode.postMessage({ type: "revert-commit", hash }),
     },
     {
-      label: "Extract Files from This Commit...",
-      action: () => showExtractFilesDialog(hash),
-    },
-  );
-
-  // HEAD-specific actions
-  if (isHead) {
-    items.push({ kind: "separator" });
-    items.push({
-      label: "Uncommit (Undo Last Commit)",
-      icon: "↶",
+      label: "Undo Commit…",
+      disabled: multiSelected || !isHead,
       action: () => vscode.postMessage({ type: "uncommit" }),
-    });
-  }
-
-  // Rewrite actions
-  items.push({ kind: "separator" });
-  items.push(
-    { kind: "group", label: "Edit" },
+    },
+    { kind: "separator" },
     {
-      label: "Reword Commit Message...",
+      label: "Edit Commit Message…",
       icon: "✎",
+      disabled: multiSelected,
       action: () => vscode.postMessage({ type: "reword-commit", hash }),
     },
     {
-      label: "Drop Commit",
-      icon: "✕",
-      danger: true,
-      action: async () => {
-        const confirmed = await showDangerConfirmDialog({
-          title: "Drop commit?",
-          primaryLabel: "Drop Commit",
-          message: "This will rebase the current branch and remove",
-          hash,
-          ref: commit.subject,
-        });
-        if (!confirmed) return;
-        vscode.postMessage({ type: "drop-commit", hash });
-      },
-    },
-    {
-      label: "Fixup to This Commit",
+      label: "Fixup…",
+      disabled: multiSelected,
       action: () => vscode.postMessage({ type: "fixup-commit", hash }),
     },
     {
-      label: "Squash Commit for This...",
+      label: "Squash Into…",
+      disabled: multiSelected,
       action: () => vscode.postMessage({ type: "squash-commit", hash }),
     },
     {
-      label: "Interactive Rebase from Here...",
-      icon: "↻",
-      action: () =>
-        vscode.postMessage({ type: "fetch-interactive-rebase", onto: hash }),
-    },
-  );
-
-  items.push({ kind: "separator" });
-  items.push(
-    { kind: "group", label: "Reset" },
-    {
-      label: "Reset Current Branch → Soft",
-      action: async () => {
-        const confirmed = await showDangerConfirmDialog({
-          title: "Reset current branch (soft)?",
-          primaryLabel: "Reset Soft",
-          message: "Move HEAD to",
-          hash,
-          ref: commit.subject,
-          secondary: "Index and working tree are kept.",
-          severity: "info",
-        });
-        if (!confirmed) return;
-        vscode.postMessage({ type: "reset-to-commit", hash, mode: "soft" });
-      },
-    },
-    {
-      label: "Reset Current Branch → Mixed",
-      action: async () => {
-        const confirmed = await showDangerConfirmDialog({
-          title: "Reset current branch (mixed)?",
-          primaryLabel: "Reset Mixed",
-          message: "Move HEAD and reset the index to",
-          hash,
-          ref: commit.subject,
-          secondary: "Working tree changes are kept.",
-          severity: "info",
-        });
-        if (!confirmed) return;
-        vscode.postMessage({ type: "reset-to-commit", hash, mode: "mixed" });
-      },
-    },
-    {
-      label: "Reset Current Branch → Hard",
+      // GitDropLogAction: the extension checks the history first and asks
+      // for confirmation only when the commits can be dropped.
+      label: selected.length > 1 ? "Drop Commits" : "Drop Commit",
+      icon: "✕",
       danger: true,
-      action: async () => {
-        const confirmed = await showDangerConfirmDialog({
-          title: "Reset current branch (hard)?",
-          primaryLabel: "Reset Hard",
-          message: "This will discard all local changes and move HEAD to",
-          hash,
-          ref: commit.subject,
-        });
-        if (!confirmed) return;
-        vscode.postMessage({
-          type: "reset-to-commit-with-mode",
-          hash,
-          mode: "hard",
-        });
+      action: () => {
+        if (selected.length > 1) {
+          vscode.postMessage({ type: "drop-commits", hashes: selectedHashes });
+        } else {
+          vscode.postMessage({ type: "drop-commit", hash });
+        }
       },
     },
     {
-      label: "Reset Current Branch → Keep",
-      action: async () => {
-        const confirmed = await showDangerConfirmDialog({
-          title: "Reset current branch (keep)?",
-          primaryLabel: "Reset Keep",
-          message: "Move HEAD to",
-          hash,
-          ref: commit.subject,
-          secondary: "Local modifications are kept (refuses if conflicting).",
-          severity: "info",
-        });
-        if (!confirmed) return;
-        vscode.postMessage({
-          type: "reset-to-commit-with-mode",
-          hash,
-          mode: "keep",
-        });
-      },
+      label: "Squash Commits…",
+      disabled: selected.length < 2,
+      action: () => vscode.postMessage({ type: "squash-commits", hashes: selectedHashes }),
     },
-  );
-
-  items.push({ kind: "separator" });
-  items.push(
     {
-      label: "Create Tag...",
+      label: "Interactively Rebase from Here…",
+      icon: "↻",
+      disabled: multiSelected,
+      action: () => vscode.postMessage({ type: "fetch-interactive-rebase", hash }),
+    },
+    {
+      label: "Push All up to Here…",
+      icon: "↑",
+      disabled: multiSelected,
+      action: () => vscode.postMessage({ type: "push-up-to-commit", hash }),
+    },
+    { kind: "separator" },
+    {
+      label: "New Branch…",
       icon: "+",
+      disabled: multiSelected,
+      action: () => vscode.postMessage({ type: "new-branch-from-commit", from: hash }),
+    },
+    {
+      label: "New Tag…",
+      disabled: multiSelected,
       action: () => vscode.postMessage({ type: "new-tag-at-commit", hash }),
     },
+    { kind: "separator" },
     {
-      label: "Push Up To This Commit...",
-      icon: "↑",
-      danger: true,
-      action: async () => {
-        const confirmed = await showDangerConfirmDialog({
-          title: "Push up to this commit?",
-          primaryLabel: "Force Push",
-          message:
-            "This rewrites remote history (uses --force-with-lease). HEAD will move to",
-          hash,
-          ref: commit.subject,
-        });
-        if (!confirmed) return;
-        vscode.postMessage({
-          type: "push-up-to-commit",
-          hash,
-          remote: "origin",
-        });
-      },
+      label: "Go to Child Commit",
+      disabled: multiSelected || !child,
+      action: () => child && goToCommit(child.hash),
     },
     {
-      label: "Create Patch from Commit",
-      action: () =>
-        vscode.postMessage({ type: "create-patch-from-commit", hash }),
+      label: "Go to Parent Commit",
+      disabled: multiSelected || !parent,
+      action: () => parent && goToCommit(parent),
     },
-  );
-
-  // Browser integration
-  items.push({ kind: "separator" });
-  items.push(
+    { kind: "separator" },
     {
       label: "Open in Browser",
       icon: "→",
+      disabled: multiSelected,
       action: () => vscode.postMessage({ type: "open-in-browser", hash }),
     },
     {
       label: "Copy Web Link",
       icon: "⧉",
+      disabled: multiSelected,
       action: () => vscode.postMessage({ type: "copy-web-link", hash }),
     },
   );
 
   showContextMenu(e.clientX, e.clientY, items, {
     hash: commit.shortHash,
-    subject: commit.subject,
+    subject: multiSelected ? `${selected.length} commits selected` : commit.subject,
   });
+}
+
+/** Vcs.Log.GoToParent / GoToChild: select a commit, loading it if needed. */
+function goToCommit(hash: string): void {
+  state.selectedCommits.clear();
+  selectCommit(hash);
+  if (state.selectedIndex >= 0) ensureRowVisible(state.selectedIndex);
+}
+
+/** IntelliJ GitResetDialog: one dialog with the four reset modes. */
+function showResetDialog(commit: CommitInfo): void {
+  removeContextMenu();
+  document.getElementById("reset-dialog")?.remove();
+  const modes: Array<{ value: "soft" | "mixed" | "hard" | "keep"; label: string; description: string }> = [
+    { value: "soft", label: "Soft", description: "Files won't change, differences will be staged for commit." },
+    { value: "mixed", label: "Mixed", description: "Files won't change, differences won't be staged." },
+    { value: "hard", label: "Hard", description: "Files will be reverted to the state of the selected commit. Warning: any local changes will be lost." },
+    { value: "keep", label: "Keep", description: "Files will be reverted to the state of the selected commit, but local changes will be kept intact." },
+  ];
+  const overlay = document.createElement("div");
+  overlay.className = "modal-overlay";
+  overlay.id = "reset-dialog";
+  overlay.innerHTML = `
+    <div class="modal-dialog" style="width:500px;max-width:calc(100vw - 24px)" role="dialog" aria-labelledby="reset-title">
+      <div class="modal-header"><span id="reset-title">Git Reset</span><button class="modal-close" id="reset-close" aria-label="Close">×</button></div>
+      <div class="modal-body"><div class="dialog-stack">
+        <div class="dialog-hint">This will reset the current branch head to the selected commit, and update the working tree and the index according to the selected mode:</div>
+        <div class="dialog-hint"><code>${escapeHtml(commit.shortHash)}</code> "${escapeHtml(commit.subject)}" by ${escapeHtml(commit.authorName)}</div>
+        <div class="reset-modes" role="radiogroup" aria-label="Reset mode">
+          ${modes.map((mode) => `
+            <label class="reset-mode">
+              <input type="radio" name="reset-mode" value="${mode.value}" ${mode.value === "mixed" ? "checked" : ""}>
+              <span class="reset-mode-label">${mode.label}</span>
+              <span class="reset-mode-description">${escapeHtml(mode.description)}</span>
+            </label>`).join("")}
+        </div>
+      </div></div>
+      <div class="modal-footer"><button class="btn btn-primary" id="reset-confirm">Reset</button><button class="btn" id="reset-cancel">Cancel</button></div>
+    </div>`;
+  document.body.appendChild(overlay);
+  const confirm = overlay.querySelector<HTMLButtonElement>("#reset-confirm")!;
+  const selectedMode = () =>
+    (overlay.querySelector<HTMLInputElement>('input[name="reset-mode"]:checked')?.value ?? "mixed") as
+      "soft" | "mixed" | "hard" | "keep";
+  const update = () => {
+    const hard = selectedMode() === "hard";
+    confirm.textContent = hard ? "Hard Reset" : "Reset";
+    confirm.classList.toggle("danger", hard);
+  };
+  overlay.querySelectorAll('input[name="reset-mode"]').forEach((input) => input.addEventListener("change", update));
+  const close = () => overlay.remove();
+  overlay.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") close();
+  });
+  confirm.addEventListener("click", () => {
+    vscode.postMessage({ type: "reset-to-commit-with-mode", hash: commit.hash, mode: selectedMode() });
+    close();
+  });
+  overlay.querySelector("#reset-cancel")?.addEventListener("click", close);
+  overlay.querySelector("#reset-close")?.addEventListener("click", close);
+  update();
+  overlay.querySelector<HTMLInputElement>('input[name="reset-mode"]:checked')?.focus();
 }
 
 function showBranchContextMenu(e: MouseEvent, branchName: string): void {
   removeContextMenu();
   const branchInfo = state.branches.find((b) => b.name === branchName);
-  const isRemote = branchInfo?.remote;
-  const needsUpstream = !branchInfo?.upstream;
+  const isRemote = !!branchInfo?.remote;
+  const isCurrent = branchInfo?.current === true;
+  const current = state.currentBranch;
+  const quoted = (name: string) => `'${name}'`;
   const pushRemote = getUpstreamRemote(branchInfo?.upstream) || "origin";
   const items: MenuItem[] = [];
 
-  if (isRemote) {
-    // Remote branch context menu
+  // Git.Branch.Backend.Checkout
+  if (!isCurrent) {
+    items.push({
+      label: "Checkout",
+      icon: "↧",
+      action: () => vscode.postMessage({ type: "checkout-branch", name: branchName }),
+    });
+  }
+  items.push({
+    label: `New Branch from ${quoted(branchName)}…`,
+    icon: "+",
+    action: () => vscode.postMessage({ type: "new-branch-from-branch", from: branchName }),
+  });
+  if (!isCurrent && current) {
+    items.push({
+      label: `Checkout and Rebase onto ${quoted(current)}`,
+      icon: "↻",
+      action: () => vscode.postMessage({ type: "checkout-and-rebase", name: branchName }),
+    });
+  }
+
+  // Git.Branch.Backend
+  if (!isCurrent && current) {
     items.push(
-      { kind: "group", label: "Branch" },
+      { kind: "separator" },
       {
-        label: "Checkout (create local branch)",
-        icon: "↧",
-        action: () =>
-          vscode.postMessage({ type: "checkout-branch", name: branchName }),
+        label: `Compare with ${quoted(current)}`,
+        icon: "⇆",
+        action: () => vscode.postMessage({ type: "compare-with-current", name: branchName }),
       },
       {
-        label: `New Branch from '${branchName}'...`,
-        icon: "+",
-        action: () =>
-          vscode.postMessage({
-            type: "new-branch-from-branch",
-            from: branchName,
-          }),
+        label: "Show Diff with Working Tree",
+        icon: "⇆",
+        action: () => vscode.postMessage({ type: "compare-with-local", hash: branchName }),
       },
       { kind: "separator" },
-      { kind: "group", label: "Sync" },
       {
-        label: "Merge into Current...",
+        label: `Rebase ${quoted(current)} onto ${quoted(branchName)}`,
+        icon: "↻",
+        action: () => vscode.postMessage({ type: "rebase-onto", name: branchName }),
+      },
+      {
+        label: `Merge ${quoted(branchName)} into ${quoted(current)}`,
         icon: "⤳",
         action: () => showMergeOptionsDialog(branchName),
-      },
-      {
-        label: "Rebase Current onto This",
-        icon: "↻",
-        action: () =>
-          vscode.postMessage({ type: "rebase-onto", name: branchName }),
-      },
-      {
-        label: "Checkout and Rebase onto Current",
-        icon: "↻",
-        action: () =>
-          vscode.postMessage({
-            type: "checkout-and-rebase",
-            name: branchName,
-          }),
-      },
-      { kind: "separator" },
-      { kind: "group", label: "Compare" },
-      {
-        label: "Compare with Current",
-        icon: "⇆",
-        action: () =>
-          vscode.postMessage({
-            type: "compare-with-current",
-            name: branchName,
-          }),
-      },
-      { kind: "separator" },
-      {
-        label: "Delete Remote Branch",
-        icon: "✕",
-        danger: true,
-        action: async () => {
-          const remote = isRemote || "origin";
-          const shortName = branchName.replace(/^[^/]+\//, "");
-          const confirmed = await showDangerConfirmDialog({
-            title: "Delete remote branch?",
-            primaryLabel: "Delete",
-            message: "This permanently deletes the remote branch",
-            ref: `${remote}/${shortName}`,
-          });
-          if (!confirmed) return;
-          vscode.postMessage({
-            type: "delete-remote-branch",
-            name: shortName,
-            remote,
-          });
-        },
-      },
-    );
-  } else {
-    // Local branch context menu
-    items.push(
-      { kind: "group", label: "Branch" },
-      {
-        label: "Checkout",
-        icon: "↧",
-        disabled: branchInfo?.current === true,
-        action: () =>
-          vscode.postMessage({ type: "checkout-branch", name: branchName }),
-      },
-      {
-        label: `New Branch from '${branchName}'...`,
-        icon: "+",
-        action: () =>
-          vscode.postMessage({
-            type: "new-branch-from-branch",
-            from: branchName,
-          }),
-      },
-      {
-        label: "Rename Branch...",
-        icon: "✎",
-        action: () =>
-          vscode.postMessage({
-            type: "rename-branch-dialog",
-            name: branchName,
-          }),
-      },
-      { kind: "separator" },
-      { kind: "group", label: "Sync" },
-      {
-        label: "Merge into Current...",
-        icon: "⤳",
-        disabled: branchInfo?.current === true,
-        action: () => showMergeOptionsDialog(branchName),
-      },
-      {
-        label: "Rebase Current onto This",
-        icon: "↻",
-        disabled: branchInfo?.current === true,
-        action: () =>
-          vscode.postMessage({ type: "rebase-onto", name: branchName }),
-      },
-      {
-        label: "Checkout and Rebase onto Current",
-        icon: "↻",
-        disabled: branchInfo?.current === true,
-        action: () =>
-          vscode.postMessage({
-            type: "checkout-and-rebase",
-            name: branchName,
-          }),
-      },
-      {
-        label: "Update Branch (Fetch + Merge Upstream)",
-        action: () => {
-          vscode.postMessage({ type: "update-branch", name: branchName, strategy: "merge" });
-        },
-      },
-      {
-        label: "Update Branch (Fetch + Rebase Upstream)",
-        action: () => {
-          vscode.postMessage({ type: "update-branch", name: branchName, strategy: "rebase" });
-        },
-      },
-      { kind: "separator" },
-      { kind: "group", label: "Compare" },
-      {
-        label: "Compare with Current",
-        icon: "⇆",
-        disabled: branchInfo?.current === true,
-        action: () =>
-          vscode.postMessage({
-            type: "compare-with-current",
-            name: branchName,
-          }),
-      },
-      {
-        label: "Compare File Tree...",
-        icon: "⇆",
-        disabled: branchInfo?.current === true,
-        action: () =>
-          vscode.postMessage({
-            type: "compare-branches",
-            from: state.currentBranch,
-            to: branchName,
-          }),
-      },
-      { kind: "separator" },
-      { kind: "group", label: "Push" },
-      {
-        label: "Push Branch",
-        icon: "↑",
-        kbd: "⌘⇧K",
-        action: () =>
-          vscode.postMessage({
-            type: "push-branch",
-            name: branchName,
-            remote: pushRemote,
-            force: false,
-            setUpstream: needsUpstream,
-            upstream: branchInfo?.upstream,
-          }),
-      },
-      {
-        label: "Push with Preview...",
-        icon: "↑",
-        action: () =>
-          vscode.postMessage({
-            type: "fetch-push-preview",
-            remote: pushRemote,
-            branch: branchName,
-            upstream: branchInfo?.upstream,
-          }),
-      },
-      {
-        label: "Set as Upstream",
-        action: () =>
-          vscode.postMessage({
-            type: "set-upstream",
-            branch: branchName,
-            upstream: `${pushRemote}/${branchName}`,
-          }),
-      },
-      { kind: "separator" },
-      {
-        label: "Delete Branch",
-        icon: "✕",
-        danger: true,
-        disabled: branchInfo?.current === true,
-        action: async () => {
-          const confirmed = await showDangerConfirmDialog({
-            title: "Delete branch?",
-            primaryLabel: "Delete Branch",
-            message: "This will permanently delete branch",
-            ref: branchName,
-            secondary: "This action cannot be undone.",
-          });
-          if (!confirmed) return;
-          vscode.postMessage({
-            type: "delete-branch",
-            name: branchName,
-            force: true,
-          });
-        },
       },
     );
   }
+
+  items.push({ kind: "separator" });
+  if (isRemote) {
+    if (current) {
+      const slash = branchName.indexOf("/");
+      const pull = (strategy: "rebase" | "merge") =>
+        vscode.postMessage({
+          type: "pull-with-options",
+          remote: branchName.slice(0, slash),
+          branch: branchName.slice(slash + 1),
+          strategy,
+        });
+      items.push(
+        { label: `Pull into ${quoted(current)} Using Rebase`, action: () => pull("rebase") },
+        { label: `Pull into ${quoted(current)} Using Merge`, action: () => pull("merge") },
+      );
+    }
+  } else {
+    if (branchInfo?.upstream) {
+      items.push({
+        label: "Update",
+        icon: "↓",
+        action: () => vscode.postMessage({ type: "update-branch", name: branchName, strategy: "merge" }),
+      });
+    }
+    items.push({
+      label: "Push…",
+      icon: "↑",
+      kbd: isCurrent ? "⌘⇧K" : undefined,
+      action: () =>
+        vscode.postMessage({
+          type: "fetch-push-preview",
+          remote: pushRemote,
+          branch: branchName,
+          upstream: branchInfo?.upstream,
+        }),
+    });
+    items.push(
+      { kind: "separator" },
+      {
+        label: "Rename…",
+        icon: "✎",
+        action: () => vscode.postMessage({ type: "rename-branch-dialog", name: branchName }),
+      },
+    );
+  }
+
+  if (!isCurrent) {
+    items.push({
+      label: "Delete",
+      icon: "✕",
+      danger: true,
+      action: async () => {
+        if (!isRemote) {
+          // Like IntelliJ: no confirmation, the notification offers Restore.
+          vscode.postMessage({ type: "delete-branch", name: branchName, force: false });
+          return;
+        }
+        const remote = branchInfo?.remote || "origin";
+        const shortName = branchName.replace(/^[^/]+\//, "");
+        const confirmed = await showDangerConfirmDialog({
+          title: "Delete remote branch?",
+          primaryLabel: "Delete",
+          message: "This permanently deletes the remote branch",
+          ref: `${remote}/${shortName}`,
+        });
+        if (!confirmed) return;
+        vscode.postMessage({ type: "delete-remote-branch", name: shortName, remote });
+      },
+    });
+  }
+
   const branchGlyph = isRemote ? "⇡" : "⎇";
   showContextMenu(e.clientX, e.clientY, items, {
     caption: isRemote ? "Remote Branch" : "Local Branch",
@@ -2905,10 +2786,8 @@ function showContextMenu(
   clampContextMenuToViewport(menu, x, y);
   menu.querySelector<HTMLElement>(".context-menu-item:not(.disabled)")?.focus();
   // Use mousedown (not click) so dismissal works even if DOM is rebuilt during the event
-  setTimeout(() => {
-    document.addEventListener("mousedown", removeContextMenu, { once: true });
-    document.addEventListener("keydown", _onContextMenuKeyDown);
-  }, 0);
+  document.addEventListener("mousedown", removeContextMenu, { once: true });
+  document.addEventListener("keydown", _onContextMenuKeyDown);
 }
 
 // Reposition the menu so it stays inside the viewport. If it would overflow
@@ -2970,6 +2849,7 @@ function _onContextMenuKeyDown(e: KeyboardEvent): void {
 function removeContextMenu(): void {
   document.querySelector(".context-menu")?.remove();
   document.removeEventListener("keydown", _onContextMenuKeyDown);
+  document.removeEventListener("mousedown", removeContextMenu);
   document
     .querySelectorAll<HTMLElement>("[aria-expanded='true']")
     .forEach((trigger) => trigger.setAttribute("aria-expanded", "false"));
@@ -2980,14 +2860,19 @@ function removeContextMenu(): void {
 
 // ── Filter Handlers ──
 
+// Typed filter text is recorded immediately and only the request is
+// debounced: render() rebuilds the inputs from state.filter, which would
+// otherwise discard text typed within the debounce window. One shared timer
+// survives those rebuilds.
+const fetchFilteredLog = debounce(() => {
+  vscode.postMessage({ type: "fetch-log", filter: state.filter });
+}, 500);
+
 function setupFilterHandlers(): void {
-  document.getElementById("text-filter")?.addEventListener(
-    "input",
-    debounce((e: Event) => {
-      state.filter.text = (e.target as HTMLInputElement).value || undefined;
-      vscode.postMessage({ type: "fetch-log", filter: state.filter });
-    }, 500),
-  );
+  document.getElementById("text-filter")?.addEventListener("input", (e) => {
+    state.filter.text = (e.target as HTMLInputElement).value || undefined;
+    fetchFilteredLog();
+  });
 
   document.getElementById("btn-regex")?.addEventListener("click", () => {
     state.filter.textRegex = !state.filter.textRegex;
@@ -3011,14 +2896,11 @@ function setupFilterHandlers(): void {
     vscode.postMessage({ type: "fetch-log", filter: state.filter });
   });
 
-  document.getElementById("paths-filter")?.addEventListener(
-    "input",
-    debounce((e: Event) => {
-      const value = (e.target as HTMLInputElement).value;
-      state.filter.paths = value ? [value] : undefined;
-      vscode.postMessage({ type: "fetch-log", filter: state.filter });
-    }, 500),
-  );
+  document.getElementById("paths-filter")?.addEventListener("input", (e) => {
+    const value = (e.target as HTMLInputElement).value;
+    state.filter.paths = value ? [value] : undefined;
+    fetchFilteredLog();
+  });
 
   document.getElementById("date-filter")?.addEventListener("change", (e) => {
     const val = (e.target as HTMLSelectElement).value;
@@ -3171,6 +3053,9 @@ function setupAuxToolbarHandlers(): void {
       vscode.postMessage({ type: "refresh" });
     }
   });
+  // The log tab's filter toolbar binds these buttons in setupFilterHandlers;
+  // binding them twice opened two menus and made the refs toggle a no-op.
+  if (state.activeTab === "log") return;
   document.getElementById("btn-toggle-refs")?.addEventListener("click", () => {
     state.refsVisible = !state.refsVisible;
     persistUiState();
@@ -3691,7 +3576,9 @@ window.addEventListener("resize", applyRenderedDetailsHeight);
 
 // ── Helpers ──
 
-function syncSelectionWithCommitList(): void {
+function syncSelectionWithCommitList(preserveClickAnchor = false): void {
+  if (!preserveClickAnchor) _lastClickedIndex = -1;
+  _isDragSelecting = false;
   const visibleHashes = new Set(state.commits.map((commit) => commit.hash));
   state.selectedCommits = new Set(
     Array.from(state.selectedCommits).filter((hash) => visibleHashes.has(hash)),
@@ -3700,7 +3587,6 @@ function syncSelectionWithCommitList(): void {
   if (!state.selectedCommit) {
     state.selectedIndex = -1;
     state.selectedFiles = [];
-    state.requestedCommitDetailHash = null;
     return;
   }
 
@@ -3755,6 +3641,7 @@ function findCommitByHash(hash: string): CommitInfo | undefined {
 }
 
 function selectCommit(hash: string): void {
+  if (state.pendingAction?.hash !== hash) state.pendingAction = null;
   // In compare-panel mode `state.commits` is empty — the diverged commits live
   // on `state.compare`. Look there too so things like clicking a parent hash
   // in the detail panel don't blow away the current selection.
@@ -3767,23 +3654,18 @@ function selectCommit(hash: string): void {
     state.detailLoading = true;
     state.selectedIndex = state.commits.indexOf(commit);
     state.requestedCommitDetailHash = hash;
-  } else if (_isComparePanel) {
-    // Parent / ancestor commit not in the diverged set — fetch detail anyway
-    // so the user can still inspect it, but keep the previous selection
-    // metadata intact rather than blanking the panel.
-    state.requestedCommitDetailHash = hash;
-    state.detailLoading = true;
   } else {
     state.selectedIndex = -1;
     state.selectedCommit = null;
     state.selectedFiles = [];
     state.selectedDetailFilePath = "";
-    state.detailLoading = false;
-    state.requestedCommitDetailHash = null;
-    return;
+    state.detailLoading = true;
+    state.requestedCommitDetailHash = hash;
   }
-  vscode.postMessage({ type: "fetch-commit-detail", hash });
-  vscode.postMessage({ type: "fetch-branches-containing", hash });
+  state.requestedCommitDetailId = ++commitDetailRequestSequence;
+  vscode.postMessage({ type: "fetch-commit-detail", hash, requestId: state.requestedCommitDetailId });
+  // An unresolved name is fetched by full hash once the detail arrives.
+  if (commit) vscode.postMessage({ type: "fetch-branches-containing", hash: commit.hash });
   renderVisible();
   renderCommitDetail();
 }
@@ -3871,7 +3753,13 @@ function debounce<T extends (...args: any[]) => void>(fn: T, ms: number): T {
   let timer: ReturnType<typeof setTimeout>;
   return ((...args: any[]) => {
     clearTimeout(timer);
-    timer = setTimeout(() => fn(...args), ms);
+    const identity = repositoryIdentity;
+    timer = setTimeout(() => {
+      if (repositoryIdentity !== identity) return;
+      const target = args[0] instanceof Event ? args[0].target : undefined;
+      if (target instanceof HTMLElement && !target.isConnected) return;
+      fn(...args);
+    }, ms);
   }) as unknown as T;
 }
 
@@ -3984,12 +3872,12 @@ function renderStashSection(): void {
           ${state.stashes
             .map(
               (s) => `
-            <div class="stash-entry" data-index="${s.index}" tabindex="0" role="group" aria-label="Stash ${s.index}: ${escapeHtml(s.message || `stash@{${s.index}}`)}">
+            <div class="stash-entry" data-index="${s.index}" data-hash="${escapeHtml(s.hash)}" tabindex="0" role="group" aria-label="Stash ${s.index}: ${escapeHtml(s.message || `stash@{${s.index}}`)}">
               <span class="stash-name" title="${escapeHtml(s.message)}">${escapeHtml(s.message || `stash@{${s.index}}`)}</span>
               <div class="stash-actions">
-                <button class="icon-btn stash-apply-btn" data-index="${s.index}" title="Apply" aria-label="Apply stash ${s.index}"><span class="codicon codicon-run"></span></button>
-                <button class="icon-btn stash-pop-btn" data-index="${s.index}" title="Pop" aria-label="Pop stash ${s.index}"><span class="codicon codicon-reply"></span></button>
-                <button class="icon-btn stash-drop-btn" data-index="${s.index}" title="Drop" aria-label="Drop stash ${s.index}"><span class="codicon codicon-close"></span></button>
+                <button class="icon-btn stash-apply-btn" data-index="${s.index}" data-hash="${escapeHtml(s.hash)}" title="Apply" aria-label="Apply stash ${s.index}"><span class="codicon codicon-run"></span></button>
+                <button class="icon-btn stash-pop-btn" data-index="${s.index}" data-hash="${escapeHtml(s.hash)}" title="Pop" aria-label="Pop stash ${s.index}"><span class="codicon codicon-reply"></span></button>
+                <button class="icon-btn stash-drop-btn" data-index="${s.index}" data-hash="${escapeHtml(s.hash)}" title="Drop" aria-label="Drop stash ${s.index}"><span class="codicon codicon-close"></span></button>
               </div>
             </div>
           `,
@@ -4020,7 +3908,8 @@ function renderStashSection(): void {
     el.addEventListener("click", (e) => {
       e.stopPropagation();
       const index = parseInt((el as HTMLElement).dataset.index!, 10);
-      vscode.postMessage({ type: "stash-apply", index });
+      const hash = (el as HTMLElement).dataset.hash;
+      vscode.postMessage({ type: "stash-apply", index, hash });
     });
   });
 
@@ -4028,7 +3917,8 @@ function renderStashSection(): void {
     el.addEventListener("click", (e) => {
       e.stopPropagation();
       const index = parseInt((el as HTMLElement).dataset.index!, 10);
-      vscode.postMessage({ type: "stash-pop", index });
+      const hash = (el as HTMLElement).dataset.hash;
+      vscode.postMessage({ type: "stash-pop", index, hash });
     });
   });
 
@@ -4036,13 +3926,14 @@ function renderStashSection(): void {
     el.addEventListener("click", async (e) => {
       e.stopPropagation();
       const index = parseInt((el as HTMLElement).dataset.index!, 10);
+      const hash = (el as HTMLElement).dataset.hash;
       const confirmed = await showDangerConfirmDialog({
         title: "Drop stash?",
         primaryLabel: "Drop",
         message: "This permanently deletes",
         ref: `stash@{${index}}`,
       });
-      if (confirmed) vscode.postMessage({ type: "stash-drop", index });
+      if (confirmed) vscode.postMessage({ type: "stash-drop", index, hash });
     });
   });
 
@@ -4082,17 +3973,18 @@ function renderStashSection(): void {
 
 function showStashContextMenu(e: MouseEvent, index: number): void {
   removeContextMenu();
+  const hash = state.stashes.find((stash) => stash.index === index)?.hash;
   const items: MenuItem[] = [
     { kind: "group", label: "Apply" },
     {
       label: "Apply Stash",
       icon: "↧",
-      action: () => vscode.postMessage({ type: "stash-apply", index }),
+      action: () => vscode.postMessage({ type: "stash-apply", index, hash }),
     },
     {
       label: "Pop Stash",
       icon: "↥",
-      action: () => vscode.postMessage({ type: "stash-pop", index }),
+      action: () => vscode.postMessage({ type: "stash-pop", index, hash }),
     },
     { kind: "separator" },
     {
@@ -4106,7 +3998,7 @@ function showStashContextMenu(e: MouseEvent, index: number): void {
           message: "This permanently deletes",
           ref: `stash@{${index}}`,
         });
-        if (confirmed) vscode.postMessage({ type: "stash-drop", index });
+        if (confirmed) vscode.postMessage({ type: "stash-drop", index, hash });
       },
     },
   ];
@@ -4224,10 +4116,11 @@ function showCompareResult(
     const openDiff = () => {
       const filePath = (el as HTMLElement).dataset.path!;
       const file = files.find((candidate) => candidate.path === filePath);
+      const missingLocally = hash2 === "__working__" && file?.status === "deleted";
       vscode.postMessage({
         type: "open-diff",
         leftRef: hash1,
-        rightRef: hash2,
+        rightRef: missingLocally ? "__empty__" : hash2,
         title: `${filePath} (${leftLabel} ↔ ${rightLabel})`,
         filePath,
         leftFilePath: file?.oldPath || filePath,
@@ -4512,7 +4405,8 @@ function setupCompareHandlers(scope: ParentNode = document): void {
       state.selectedDetailFilePath = "";
       state.detailLoading = true;
       state.requestedCommitDetailHash = hash;
-      vscode.postMessage({ type: "fetch-commit-detail", hash });
+      state.requestedCommitDetailId = ++commitDetailRequestSequence;
+      vscode.postMessage({ type: "fetch-commit-detail", hash, requestId: state.requestedCommitDetailId });
       vscode.postMessage({ type: "fetch-branches-containing", hash });
 
       // Selection class toggle still runs across the whole document — both
@@ -4862,6 +4756,13 @@ function showFileContextMenu(
       action: () =>
         vscode.postMessage({ type: "diff-with-local", hash, filePath }),
     },
+    {
+      // VcsBundle "Get from Revision": take this file's version into the working tree.
+      label: "Get from Revision",
+      icon: "↧",
+      action: () =>
+        vscode.postMessage({ type: "extract-changes-from-commit", hash, filePaths: [filePath] }),
+    },
     { kind: "separator" },
     {
       label: "Open in Editor (Read-only)",
@@ -4913,6 +4814,7 @@ function setupFocusTracking(): void {
 }
 
 function formatRefLabel(ref: string): string {
+  if (ref === "__working__") return "Local";
   return /^[a-f0-9]{8,40}$/i.test(ref) ? ref.substring(0, 8) : ref;
 }
 
@@ -5078,13 +4980,14 @@ interface DangerConfirmOptions {
   severity?: "danger" | "info";
 }
 
+let closeDangerConfirm: (() => void) | undefined;
+
 function showDangerConfirmDialog(
   opts: DangerConfirmOptions,
 ): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
     removeContextMenu();
-    const existing = document.getElementById("danger-confirm-dialog");
-    if (existing) existing.remove();
+    closeDangerConfirm?.();
 
     const shortHash = opts.hash ? opts.hash.substring(0, 8) : "";
     const hashHtml = shortHash
@@ -5135,20 +5038,19 @@ function showDangerConfirmDialog(
     const cleanup = (result: boolean) => {
       if (settled) return;
       settled = true;
+      closeDangerConfirm = undefined;
       document.removeEventListener("keydown", onKey, true);
       overlay.remove();
       resolve(result);
     };
+
+    closeDangerConfirm = () => cleanup(false);
 
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
         cleanup(false);
-      } else if (e.key === "Enter") {
-        e.preventDefault();
-        e.stopPropagation();
-        cleanup(true);
       }
     };
     document.addEventListener("keydown", onKey, true);
@@ -5172,164 +5074,219 @@ function showDangerConfirmDialog(
 
 // ── Feature 6: Interactive Rebase Dialog ──
 
+const REBASE_ACTIONS: Array<{ value: RebaseEntry["action"]; label: string }> = [
+  { value: "pick", label: "Pick" },
+  { value: "edit", label: "Stop to Edit" },
+  { value: "reword", label: "Reword" },
+  { value: "squash", label: "Squash" },
+  { value: "fixup", label: "Fixup" },
+  { value: "drop", label: "Drop" },
+];
+
+/** IntelliJ GitSquashedCommitsMessage.trimAutosquashSubject */
+function trimAutosquashSubject(message: string): string {
+  const newline = message.indexOf("\n");
+  return newline < 0 ? "" : message.slice(newline + 1).trim();
+}
+
+function isRebaseChainHead(entry: RebaseEntry): boolean {
+  return entry.action === "pick" || entry.action === "reword" || entry.action === "edit";
+}
+
+/**
+ * Index of the chain head each squash/fixup folds into, and whether the head
+ * needs a message (reword, or at least one squash in its chain).
+ */
+function rebaseMessageTargets(
+  entries: RebaseEntry[],
+): Map<number, { defaultMessage: string; squashed: boolean }> {
+  const targets = new Map<number, { defaultMessage: string; squashed: boolean }>();
+  for (let i = 0; i < entries.length; i++) {
+    const head = entries[i];
+    if (!isRebaseChainHead(head)) continue;
+    const folded: RebaseEntry[] = [];
+    let j = i + 1;
+    while (j < entries.length && !isRebaseChainHead(entries[j])) {
+      if (entries[j].action === "squash" || entries[j].action === "fixup") folded.push(entries[j]);
+      j++;
+    }
+    const squashed = folded.filter((entry) => entry.action === "squash");
+    if (head.action !== "reword" && squashed.length === 0) continue;
+    // Git's default for a squash chain: every squashed message, plain fixups
+    // omitted; `fixup -C` (amend!) replaces everything collected before it.
+    let messages = [head.message];
+    for (const entry of folded) {
+      if (entry.action === "squash") messages.push(entry.message);
+      else if (entry.overrideMessage) messages = [trimAutosquashSubject(entry.message)];
+    }
+    targets.set(i, { defaultMessage: messages.join("\n\n"), squashed: squashed.length > 0 });
+  }
+  return targets;
+}
+
+function renderRebaseEntriesHtml(): string {
+  const targets = rebaseMessageTargets(state.rebaseEntries);
+  return state.rebaseEntries
+    .map((e, i) => {
+      const target = targets.get(i);
+      const folded = e.action === "squash" || e.action === "fixup";
+      return `
+        <div class="rebase-entry${e.action === "drop" ? " rebase-entry-dropped" : ""}${folded ? " rebase-entry-folded" : ""}" data-index="${i}" draggable="true" tabindex="0" aria-label="Commit ${escapeHtml(e.hash.substring(0, 8))}: ${escapeHtml(e.subject)}. Use Up and Down arrows to reorder.">
+          <span class="rebase-drag-handle codicon codicon-gripper" aria-hidden="true"></span>
+          <select class="rebase-action-select" data-index="${i}" aria-label="Action for ${escapeHtml(e.hash.substring(0, 8))}: ${escapeHtml(e.subject)}">
+            ${REBASE_ACTIONS.map((action) => `<option value="${action.value}" ${e.action === action.value ? "selected" : ""}>${action.label}</option>`).join("")}
+          </select>
+          <span class="rebase-hash">${e.hash.substring(0, 8)}</span>
+          <span class="rebase-subject">${escapeHtml(e.subject)}</span>
+        </div>
+        ${target === undefined ? "" : `
+          <div class="rebase-message-editor" data-index="${i}">
+            <label class="dialog-label" for="rebase-message-${i}">${target.squashed ? "Message for the squashed commit" : "New commit message"}</label>
+            <textarea class="dialog-textarea rebase-message" id="rebase-message-${i}" data-index="${i}" rows="4">${escapeHtml(e.newMessage ?? target.defaultMessage)}</textarea>
+          </div>
+        `}`;
+    })
+    .join("");
+}
+
 function showInteractiveRebaseDialog(): void {
   removeContextMenu();
+  document.getElementById("rebase-dialog")?.remove();
   const overlay = document.createElement("div");
   overlay.className = "modal-overlay";
   overlay.id = "rebase-dialog";
   overlay.innerHTML = `
     <div class="modal-dialog rebase-dialog">
       <div class="modal-header">
-        <span>Interactive Rebase onto ${escapeHtml(state.rebaseOnto)}</span>
-        <button class="icon-btn" id="btn-close-rebase"><span class="codicon codicon-close"></span></button>
+        <span>Rebasing Commits</span>
+        <button class="icon-btn" id="btn-close-rebase" aria-label="Close"><span class="codicon codicon-close"></span></button>
       </div>
       <div class="modal-body">
         <div class="dialog-stack">
           <div>
             <div class="dialog-section-title">
-              <span>Commits to rebase</span>
+              <span>${state.rebaseOnto ? `Onto ${escapeHtml(state.rebaseOnto.substring(0, 8))}` : "From the root commit"}</span>
+              <button class="dialog-link" id="btn-reset-rebase" type="button">Reset</button>
               <span class="accent-count">${state.rebaseEntries.length}</span>
             </div>
-            <div class="dialog-list rebase-entries" id="rebase-entries">
-              ${state.rebaseEntries
-                .map(
-                  (e, i) => `
-                <div class="rebase-entry" data-index="${i}" draggable="true" tabindex="0" aria-label="Commit ${escapeHtml(e.hash.substring(0, 8))}: ${escapeHtml(e.subject)}. Use Up and Down arrows to reorder.">
-                  <span class="rebase-drag-handle codicon codicon-gripper" aria-hidden="true"></span>
-                  <select class="rebase-action dialog-input" data-index="${i}" aria-label="Action for ${escapeHtml(e.hash.substring(0, 8))}: ${escapeHtml(e.subject)}" style="width:auto;height:24px;font-family:var(--ig-font-ui);font-size:11.5px;padding:0 6px">
-                    <option value="pick" ${e.action === "pick" ? "selected" : ""}>pick</option>
-                    <option value="reword" ${e.action === "reword" ? "selected" : ""}>reword</option>
-                    <option value="edit" ${e.action === "edit" ? "selected" : ""}>edit</option>
-                    <option value="squash" ${e.action === "squash" ? "selected" : ""}>squash</option>
-                    <option value="fixup" ${e.action === "fixup" ? "selected" : ""}>fixup</option>
-                    <option value="drop" ${e.action === "drop" ? "selected" : ""}>drop</option>
-                  </select>
-                  <span class="rebase-hash">${e.hash.substring(0, 8)}</span>
-                  <span class="rebase-subject">${escapeHtml(e.subject)}</span>
-                </div>
-              `,
-                )
-                .join("")}
-            </div>
+            <div class="dialog-list rebase-entries" id="rebase-entries">${renderRebaseEntriesHtml()}</div>
+            <div class="dialog-validation" id="rebase-validation" role="alert"></div>
           </div>
         </div>
       </div>
       <div class="modal-footer">
-        <label class="dialog-checkbox" style="margin-right:auto;cursor:pointer">
-          <input type="checkbox" id="rebase-autosquash" />
-          Auto-squash (--autosquash)
-        </label>
-        <button class="btn btn-primary" id="btn-exec-rebase">Start Rebase</button>
+        <button class="btn btn-primary" id="btn-exec-rebase">Start Rebasing</button>
         <button class="btn" id="btn-cancel-rebase">Cancel</button>
       </div>
     </div>
   `;
   document.body.appendChild(overlay);
+  const original = state.rebaseEntries.map((entry) => ({ ...entry }));
 
-  // Action change handlers
-  overlay.querySelectorAll(".rebase-action").forEach((sel) => {
-    sel.addEventListener("change", (e) => {
-      const idx = parseInt((sel as HTMLElement).dataset.index!);
-      state.rebaseEntries[idx].action = (sel as HTMLSelectElement)
-        .value as RebaseEntry["action"];
-    });
+  const validate = (): string | null => {
+    const first = state.rebaseEntries.find((entry) => entry.action !== "drop");
+    if (first && (first.action === "squash" || first.action === "fixup")) {
+      return `Cannot ${first.action} the first commit: there is no previous commit to fold it into.`;
+    }
+    for (const [index] of rebaseMessageTargets(state.rebaseEntries)) {
+      const entry = state.rebaseEntries[index];
+      if (entry.newMessage !== undefined && !entry.newMessage.trim()) {
+        return `Commit message for ${entry.hash.substring(0, 8)} must not be empty.`;
+      }
+    }
+    return null;
+  };
+  const updateValidation = () => {
+    const error = validate();
+    const validation = document.getElementById("rebase-validation");
+    if (validation) validation.textContent = error ?? "";
+    const start = document.getElementById("btn-exec-rebase") as HTMLButtonElement | null;
+    if (start) start.disabled = !!error;
+  };
+  const rerender = (focusIndex?: number) => {
+    const container = document.getElementById("rebase-entries");
+    if (!container) return;
+    container.innerHTML = renderRebaseEntriesHtml();
+    bindRebaseEntries(rerender, updateValidation);
+    updateValidation();
+    if (focusIndex !== undefined) {
+      container.querySelector<HTMLElement>(`.rebase-entry[data-index="${focusIndex}"]`)?.focus();
+    }
+  };
+  bindRebaseEntries(rerender, updateValidation);
+  updateValidation();
+
+  const close = () => overlay.remove();
+  document.getElementById("btn-reset-rebase")?.addEventListener("click", () => {
+    state.rebaseEntries = original.map((entry) => ({ ...entry }));
+    rerender();
   });
-
-  // Drag reorder
-  setupRebaseDragReorder();
-
   document.getElementById("btn-exec-rebase")?.addEventListener("click", () => {
-    const autosquash =
-      (document.getElementById("rebase-autosquash") as HTMLInputElement)
-        ?.checked ?? false;
+    if (validate()) return;
+    const targets = rebaseMessageTargets(state.rebaseEntries);
     vscode.postMessage({
       type: "execute-interactive-rebase",
-      onto: state.rebaseOnto,
-      entries: state.rebaseEntries,
-      autosquash,
+      onto: state.rebaseOnto || null,
+      entries: state.rebaseEntries.map((entry, index) => ({
+        action: entry.action,
+        hash: entry.hash,
+        message: targets.has(index) ? entry.newMessage ?? targets.get(index)!.defaultMessage : undefined,
+        ...(entry.action === "fixup" && entry.overrideMessage ? { overrideMessage: true } : {}),
+      })),
     });
-    overlay.remove();
+    close();
   });
-  document
-    .getElementById("btn-cancel-rebase")
-    ?.addEventListener("click", () => {
-      overlay.remove();
-    });
-  document.getElementById("btn-close-rebase")?.addEventListener("click", () => {
-    overlay.remove();
-  });
+  document.getElementById("btn-cancel-rebase")?.addEventListener("click", close);
+  document.getElementById("btn-close-rebase")?.addEventListener("click", close);
 }
 
-function setupRebaseDragReorder(): void {
+function bindRebaseEntries(rerender: (focusIndex?: number) => void, updateValidation: () => void): void {
   const container = document.getElementById("rebase-entries");
   if (!container) return;
 
+  container.querySelectorAll<HTMLSelectElement>(".rebase-action-select").forEach((select) => {
+    select.addEventListener("change", () => {
+      const index = Number(select.dataset.index);
+      state.rebaseEntries[index].action = select.value as RebaseEntry["action"];
+      rerender(index);
+    });
+  });
+  container.querySelectorAll<HTMLTextAreaElement>(".rebase-message").forEach((textarea) => {
+    textarea.addEventListener("input", () => {
+      state.rebaseEntries[Number(textarea.dataset.index)].newMessage = textarea.value;
+      updateValidation();
+    });
+    textarea.addEventListener("keydown", (event) => event.stopPropagation());
+  });
+
   let dragIdx: number | null = null;
   const reorder = (from: number, to: number) => {
-    const rows = Array.from(
-      container.querySelectorAll<HTMLElement>(".rebase-entry"),
-    );
-    const movedRow = rows[from];
-    const targetRow = rows[to];
-    if (!movedRow || !targetRow || from === to) return;
+    if (from === to || to < 0 || to >= state.rebaseEntries.length) return;
     const [moved] = state.rebaseEntries.splice(from, 1);
     state.rebaseEntries.splice(to, 0, moved);
-    if (from < to) targetRow.after(movedRow);
-    else targetRow.before(movedRow);
-    Array.from(
-      container.querySelectorAll<HTMLElement>(".rebase-entry"),
-    ).forEach((row, index) => {
-      row.dataset.index = String(index);
-      const entry = state.rebaseEntries[index];
-      row.setAttribute(
-        "aria-label",
-        `Commit ${entry.hash.substring(0, 8)}: ${entry.subject}. Use Up and Down arrows to reorder.`,
-      );
-      const select = row.querySelector<HTMLSelectElement>(".rebase-action");
-      if (select) {
-        select.dataset.index = String(index);
-        select.setAttribute(
-          "aria-label",
-          `Action for ${entry.hash.substring(0, 8)}: ${entry.subject}`,
-        );
-      }
-    });
-    movedRow.focus();
+    rerender(to);
   };
 
-  container.querySelectorAll(".rebase-entry").forEach((el) => {
-    el.addEventListener("dragstart", (e) => {
-      dragIdx = parseInt((el as HTMLElement).dataset.index!);
-      (el as HTMLElement).classList.add("dragging");
+  container.querySelectorAll<HTMLElement>(".rebase-entry").forEach((el) => {
+    const index = Number(el.dataset.index);
+    el.addEventListener("dragstart", () => {
+      dragIdx = index;
+      el.classList.add("dragging");
     });
     el.addEventListener("dragend", () => {
-      (el as HTMLElement).classList.remove("dragging");
+      el.classList.remove("dragging");
       dragIdx = null;
     });
-    el.addEventListener("dragover", (e) => {
-      (e as DragEvent).preventDefault();
-    });
+    el.addEventListener("dragover", (e) => e.preventDefault());
     el.addEventListener("drop", (e) => {
-      (e as DragEvent).preventDefault();
-      if (dragIdx === null) return;
-      const dropIdx = parseInt((el as HTMLElement).dataset.index!);
-      if (dragIdx !== dropIdx) {
-        reorder(dragIdx, dropIdx);
-      }
+      e.preventDefault();
+      if (dragIdx !== null) reorder(dragIdx, index);
     });
     el.addEventListener("keydown", (event) => {
       if (event.target !== el) return;
       if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
-      const from = parseInt((el as HTMLElement).dataset.index!, 10);
-      const to = Math.max(
-        0,
-        Math.min(
-          state.rebaseEntries.length - 1,
-          from + (event.key === "ArrowDown" ? 1 : -1),
-        ),
-      );
-      reorder(from, to);
       event.preventDefault();
+      reorder(index, index + (event.key === "ArrowDown" ? 1 : -1));
     });
   });
 }
@@ -5339,10 +5296,11 @@ function setupRebaseDragReorder(): void {
 function showPushDialog(): void {
   if (!state.pushPreview) return;
   removeContextMenu();
-  const { remote, branch, upstream, commits } = state.pushPreview;
+  const { remote, branch, remoteBranch, upstream, commits, upToHash } = state.pushPreview;
   const branchInfo = state.branches.find((b) => b.name === branch);
-  const needsUpstream = !branchInfo?.upstream;
-  const upstreamTarget = upstream || `${remote}/${branch}`;
+  const needsUpstream = !branchInfo?.upstream && !upToHash;
+  // The branch the push updates: with a pushRemote it is not the upstream.
+  const pushTarget = `${remote}/${remoteBranch || branch}`;
 
   const overlay = document.createElement("div");
   overlay.className = "modal-overlay";
@@ -5358,12 +5316,12 @@ function showPushDialog(): void {
           <div class="dialog-cols">
             <div class="dialog-col">
               <label class="dialog-label">Local</label>
-              <div class="dialog-display"><span><span class="codicon codicon-git-branch"></span>${escapeHtml(branch)}</span></div>
+              <div class="dialog-display"><span><span class="codicon codicon-git-branch"></span>${escapeHtml(branch)}</span>${upToHash ? `<span style="color:var(--ig-fg-dim);font-size:10px">up to ${escapeHtml(upToHash.substring(0, 8))}</span>` : ""}</div>
             </div>
             <div class="dialog-arrow"><span class="codicon codicon-arrow-right"></span></div>
             <div class="dialog-col">
               <label class="dialog-label">Remote</label>
-              <div class="dialog-display"><span><span class="codicon codicon-cloud"></span>${escapeHtml(upstreamTarget)}</span><span style="color:var(--ig-fg-dim);font-size:10px">${escapeHtml(remote)}</span></div>
+              <div class="dialog-display"><span><span class="codicon codicon-cloud"></span>${escapeHtml(pushTarget)}</span><span style="color:var(--ig-fg-dim);font-size:10px">${escapeHtml(remote)}</span></div>
             </div>
           </div>
           <div>
@@ -5389,13 +5347,13 @@ function showPushDialog(): void {
           <label class="dialog-checkbox">
             <input type="checkbox" id="push-force"> Force push <span style="color:var(--ig-fg-muted);font-size:11px;margin-left:4px">(use with caution)</span>
           </label>
-          <label class="dialog-checkbox">
+          ${upToHash ? "" : `<label class="dialog-checkbox">
             <input type="checkbox" id="push-set-upstream" ${needsUpstream ? "checked" : ""}> Set upstream
-          </label>
+          </label>`}
         </div>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-primary" id="btn-exec-push" ${commits.length === 0 ? "disabled" : ""}>Push</button>
+        <button class="btn btn-primary" id="btn-exec-push">Push</button>
         <button class="btn" id="btn-cancel-push">Cancel</button>
       </div>
     </div>
@@ -5416,7 +5374,7 @@ function showPushDialog(): void {
           title: "Force push?",
           primaryLabel: "Force Push",
           message: "This will overwrite the remote branch",
-          ref: `${remote}/${branch}`,
+          ref: pushTarget,
         });
         if (!confirmed) return;
       }
@@ -5427,6 +5385,7 @@ function showPushDialog(): void {
         force,
         setUpstream,
         upstream,
+        upToHash,
       });
       overlay.remove();
     });
@@ -5441,6 +5400,58 @@ function showPushDialog(): void {
 function closeRemotesDialog(): void {
   state.remotesDialogOpen = false;
   document.getElementById("remote-dialog")?.remove();
+}
+
+/** IntelliJ "Edit Commit Message" (GitNewCommitMessageActionDialog). */
+function showRewordDialog(hash: string, message: string, author: string, squashHashes?: string[]): void {
+  removeContextMenu();
+  document.getElementById("reword-dialog")?.remove();
+  const overlay = document.createElement("div");
+  overlay.className = "modal-overlay";
+  overlay.id = "reword-dialog";
+  overlay.innerHTML = `
+    <div class="modal-dialog" style="width:520px;max-width:calc(100vw - 24px)" role="dialog" aria-labelledby="reword-title">
+      <div class="modal-header"><span id="reword-title">${squashHashes ? "Squash Commits" : "Edit Commit Message"}</span><button class="modal-close" id="reword-close" aria-label="Close">×</button></div>
+      <div class="modal-body"><div class="dialog-stack">
+        <div class="dialog-hint">${squashHashes
+          ? `Message for the commit combining ${squashHashes.length} commits`
+          : `Edit message for commit <code>${escapeHtml(hash.substring(0, 8))}</code> by ${escapeHtml(author)}`}</div>
+        <textarea class="dialog-textarea" id="reword-message" rows="8" aria-label="Commit message">${escapeHtml(message)}</textarea>
+      </div></div>
+      <div class="modal-footer"><button class="btn btn-primary" id="reword-confirm">OK</button><button class="btn" id="reword-cancel">Cancel</button></div>
+    </div>`;
+  document.body.appendChild(overlay);
+  const textarea = overlay.querySelector<HTMLTextAreaElement>("#reword-message")!;
+  const confirm = overlay.querySelector<HTMLButtonElement>("#reword-confirm")!;
+  const close = () => overlay.remove();
+  const update = () => {
+    confirm.disabled = !textarea.value.trim() || (!squashHashes && textarea.value === message);
+  };
+  const submit = () => {
+    if (confirm.disabled) return;
+    if (squashHashes) {
+      vscode.postMessage({ type: "squash-commits", hashes: squashHashes, message: textarea.value });
+    } else {
+      vscode.postMessage({ type: "reword-commit", hash, message: textarea.value });
+    }
+    close();
+  };
+  textarea.addEventListener("input", update);
+  textarea.addEventListener("keydown", (event) => {
+    event.stopPropagation();
+    if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+      event.preventDefault();
+      submit();
+    } else if (event.key === "Escape") {
+      close();
+    }
+  });
+  confirm.addEventListener("click", submit);
+  overlay.querySelector("#reword-cancel")?.addEventListener("click", close);
+  overlay.querySelector("#reword-close")?.addEventListener("click", close);
+  update();
+  textarea.focus();
+  textarea.setSelectionRange(0, textarea.value.split("\n")[0].length);
 }
 
 function showInputDialog(options: {
@@ -5665,11 +5676,28 @@ function showGpgConfigInfo(signCommits: boolean, signingKey: string): void {
     ?.addEventListener("click", () => overlay.remove());
 }
 
+// Preserve form drafts when background repository refreshes update a manager.
+function preserveManagerDraft(id: string): () => void {
+  const previous = document.getElementById(id);
+  const inputs = previous
+    ? Array.from(previous.querySelectorAll<HTMLInputElement | HTMLSelectElement>("input, select"))
+        .map((input) => ({ id: input.id, value: input.value }))
+    : [];
+  return () => {
+    const next = document.getElementById(id);
+    for (const input of inputs) {
+      const target = next?.querySelector<HTMLInputElement | HTMLSelectElement>(`#${CSS.escape(input.id)}`);
+      if (target) target.value = input.value;
+    }
+  };
+}
+
 // ── Submodules Info Dialog ──
 
 function showSubmodulesInfo(
   submodules: { path: string; hash: string; name: string }[],
 ): void {
+  const restoreDraft = preserveManagerDraft("submodules-dialog");
   document.getElementById("submodules-dialog")?.remove();
   const overlay = document.createElement("div");
   overlay.className = "modal-overlay";
@@ -5722,6 +5750,7 @@ function showSubmodulesInfo(
     </div>
   `;
   document.body.appendChild(overlay);
+  restoreDraft();
 
   document
     .getElementById("btn-add-submodule")
@@ -5760,6 +5789,7 @@ function showSubmodulesInfo(
 function showWorktreesInfo(
   worktrees: WorktreeInfo[],
 ): void {
+  const restoreDraft = preserveManagerDraft("worktrees-dialog");
   document.getElementById("worktrees-dialog")?.remove();
   const overlay = document.createElement("div");
   overlay.className = "modal-overlay";
@@ -5829,6 +5859,7 @@ function showWorktreesInfo(
     </div>
   `;
   document.body.appendChild(overlay);
+  restoreDraft();
 
   document.getElementById("btn-add-worktree")?.addEventListener("click", () => {
     const wtPath = (document.getElementById("worktree-path") as HTMLInputElement)?.value.trim();
@@ -5927,7 +5958,8 @@ function renderSavedFilters(
       vscode.postMessage({ type: "fetch-log", filter: state.filter });
       render();
     });
-    el.addEventListener("keydown", (event) => {
+    el.addEventListener("keydown", (rawEvent) => {
+      const event = rawEvent as KeyboardEvent;
       if (event.key !== "Enter" && event.key !== " ") return;
       (el as HTMLElement).click();
       event.preventDefault();
@@ -5986,7 +6018,7 @@ function showMergeOptionsDialog(branchName: string): void {
   document.getElementById("btn-close-merge-opts")?.addEventListener("click", close);
   document.getElementById("btn-cancel-merge-opts")?.addEventListener("click", close);
   document.getElementById("btn-do-merge")?.addEventListener("click", () => {
-    const strategy = (document.getElementById("merge-strategy") as HTMLSelectElement).value;
+    const strategy = (document.getElementById("merge-strategy") as HTMLSelectElement).value as "default" | "no-ff" | "ff-only" | "squash";
     const noCommit = (document.getElementById("merge-no-commit") as HTMLInputElement).checked;
     const noVerify = (document.getElementById("merge-no-verify") as HTMLInputElement).checked;
     const allowUnrelatedHistories = (document.getElementById("merge-allow-unrelated") as HTMLInputElement).checked;
@@ -6101,12 +6133,4 @@ function showCherryBranchPicker(branchNames: string[]): void {
     close();
     render(); // re-render toolbar to show active state
   });
-}
-
-// ── Extract Files Dialog ──
-
-function showExtractFilesDialog(hash: string): void {
-  // First fetch the file list for this commit
-  vscode.postMessage({ type: "fetch-commit-files-for-extract", hash });
-  // Response handled in message listener: "commit-files-for-extract-loaded"
 }

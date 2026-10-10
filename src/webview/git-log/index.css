@@ -1026,24 +1026,9 @@ body.vscode-light .commit-row.in-current-branch {
   display: flex;
   align-items: center;
   justify-content: center;
-}
-
-.btn-load-more {
-  height: 24px;
-  padding: 0 14px;
-  background: transparent;
-  color: var(--ig-fg);
-  border: 1px solid var(--ig-border);
-  border-radius: 3px;
-  cursor: pointer;
+  gap: 6px;
   font-size: 11.5px;
-  font-family: inherit;
-}
-
-.btn-load-more:hover {
-  background: var(--ig-hover);
-  border-color: var(--ig-accent);
-  color: var(--ig-accent);
+  color: var(--ig-fg-muted);
 }
 
 /* ── File-history banner ─────────────────────────────────────── */
@@ -1573,31 +1558,44 @@ body.vscode-light .commit-row.in-current-branch {
   color: var(--ig-fg);
 }
 
-/* File status colors */
-.file-status-added .file-name {
-  color: var(--ig-add);
+/* File status colors: IntelliJ FileStatus (renamed/copied are MODIFIED). */
+:root,
+body.vscode-dark {
+  --ig-status-modified: #6897bb;
+  --ig-status-added: #629755;
+  --ig-status-deleted: #6c6c6c;
+  --ig-status-unknown: #d1675a;
+  --ig-status-conflict: #d5756c;
 }
 
-.file-status-modified .file-name {
-  color: var(--ig-fg);
+body.vscode-light {
+  --ig-status-modified: #0032a0;
+  --ig-status-added: #0a7700;
+  --ig-status-deleted: #6c6c6c;
+  --ig-status-unknown: #993300;
+  --ig-status-conflict: #ff0000;
+}
+
+.file-status-added .file-name {
+  color: var(--ig-status-added);
+}
+
+.file-status-modified .file-name,
+.file-status-renamed .file-name,
+.file-status-copied .file-name {
+  color: var(--ig-status-modified);
 }
 
 .file-status-deleted .file-name {
-  color: var(--ig-fg-dim);
-  text-decoration: line-through;
-}
-
-.file-status-renamed .file-name {
-  color: var(--ig-warn);
+  color: var(--ig-status-deleted);
 }
 
 .file-status-untracked .file-name {
-  color: var(--ig-add);
+  color: var(--ig-status-unknown);
 }
 
 .file-status-conflicted .file-name {
-  color: var(--ig-del);
-  font-weight: 600;
+  color: var(--ig-status-conflict);
 }
 
 .file-dir-hint {
@@ -2570,6 +2568,95 @@ body.vscode-light .modal-dialog {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.rebase-entry-dropped .rebase-hash,
+.rebase-entry-dropped .rebase-subject {
+  text-decoration: line-through;
+  color: var(--ig-fg-dim);
+}
+
+.rebase-entry-folded {
+  padding-left: 22px;
+}
+
+.rebase-message-editor {
+  padding: 6px 8px 8px 32px;
+  border-bottom: 1px solid var(--ig-border-soft);
+  background: var(--ig-bg-soft, transparent);
+}
+
+.dialog-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  background: var(--ig-bg);
+  color: var(--ig-fg);
+  border: 1px solid var(--ig-border);
+  border-radius: 4px;
+  font-size: 12px;
+  font-family: var(--ig-font-mono);
+  line-height: 1.45;
+  resize: vertical;
+  outline: none;
+}
+
+.dialog-textarea:focus {
+  border-color: var(--ig-accent);
+  box-shadow: 0 0 0 2px var(--ig-accent-soft);
+}
+
+.dialog-link {
+  margin-left: 10px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--ig-accent);
+  font: inherit;
+  text-transform: none;
+  letter-spacing: normal;
+  cursor: pointer;
+}
+
+.dialog-link:hover {
+  text-decoration: underline;
+}
+
+.dialog-validation {
+  min-height: 16px;
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--vscode-errorForeground, #f85149);
+}
+
+.reset-modes {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.reset-mode {
+  display: grid;
+  grid-template-columns: 18px 56px 1fr;
+  align-items: start;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ig-fg);
+  cursor: pointer;
+}
+
+.reset-mode input {
+  margin: 2px 0 0;
+  accent-color: var(--ig-accent);
+}
+
+.reset-mode-label {
+  font-weight: 600;
+}
+
+.reset-mode-description {
+  color: var(--ig-fg-muted);
+  line-height: 1.45;
 }
 
 /* ── Maximized layout ────────────────────────────────────────── */

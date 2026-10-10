@@ -8,6 +8,11 @@ const workspaceFolders = [
 let activeEditorUri: { fsPath: string } | undefined = undefined;
 
 vi.mock("vscode", () => ({
+  EventEmitter: class {
+    event = vi.fn();
+    fire = vi.fn();
+    dispose() {}
+  },
   workspace: {
     workspaceFolders,
     getWorkspaceFolder: (uri: { fsPath: string }) => {
@@ -104,8 +109,16 @@ describe("GitServiceManager", () => {
 
       expect(proxy.workspaceRoot).toBe("/repo-a");
       expect(manager.getGitService()).toBe(serviceA);
+      expect(manager.getActiveGitService().workspaceRoot).toBe("/repo-b");
     });
 
     expect(manager.getGitService().workspaceRoot).toBe("/repo-b");
+  });
+
+  it("外部或虚拟文档处于活动状态时仍回退到可用工作区", async () => {
+    const { GitServiceManager } = await import("../git/GitServiceManager");
+    const manager = new GitServiceManager();
+    activeEditorUri = { fsPath: "/outside/file.ts" };
+    expect(manager.getActiveGitService().workspaceRoot).toBe("/repo-a");
   });
 });

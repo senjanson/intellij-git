@@ -15,8 +15,38 @@ function isBinaryBuffer(buf: Buffer): boolean {
 
 function atomicWriteJson(filePath: string, data: unknown): void {
   const tmpPath = `${filePath}.tmp-${crypto.randomBytes(6).toString("hex")}`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf-8");
-  fs.renameSync(tmpPath, filePath);
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), "utf-8");
+    fs.renameSync(tmpPath, filePath);
+  } finally {
+    fs.rmSync(tmpPath, { force: true });
+  }
+}
+
+function entryExists(filePath: string): boolean {
+  try {
+    fs.lstatSync(filePath);
+    return true;
+  } catch (error: any) {
+    if (error.code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+function parseEntry(content: string, id: string): ShelfEntry {
+  const entry = JSON.parse(content) as ShelfEntry;
+  if (!entry || entry.id !== id || typeof entry.name !== "string" ||
+      !Number.isFinite(entry.createdAt) || !Array.isArray(entry.files) ||
+      !entry.files.every((file) => file && typeof file.path === "string" && typeof file.status === "string") ||
+      !entry.patches || typeof entry.patches !== "object" || Array.isArray(entry.patches) ||
+      !Object.values(entry.patches).every((patch) => patch && typeof patch.content === "string" &&
+        (patch.kind === "patch" || (patch.kind === "untracked" &&
+          (patch.encoding === undefined || patch.encoding === "base64" || patch.encoding === "utf-8") &&
+          (patch.mode === undefined || (Number.isInteger(patch.mode) && patch.mode >= 0 && patch.mode <= 0o777)) &&
+          (patch.symlink === undefined || typeof patch.symlink === "boolean"))))) {
+    throw new Error("Invalid shelf entry");
+  }
+  return entry;
 }
 
 /**
@@ -24,6 +54,7 @@ function atomicWriteJson(filePath: string, data: unknown): void {
  * Supports shelving individual files or hunks, storing as patch files.
  */
 export class ShelfManager {
+  private static readonly _operations = new Map<string, Promise<unknown>>();
   private _shelfDir: string;
 
   constructor(
@@ -73,6 +104,52 @@ export class ShelfManager {
     return path.join(this._shelfDir, `${id}.json`);
   }
 
+  private _runExclusive<T>(operation: () => Promise<T>): Promise<T> {
+    const previous = ShelfManager._operations.get(this._shelfDir) ?? Promise.resolve();
+    const next = previous.catch(() => undefined).then(operation);
+    ShelfManager._operations.set(this._shelfDir, next);
+    const cleanup = () => {
+      if (ShelfManager._operations.get(this._shelfDir) === next) {
+        ShelfManager._operations.delete(this._shelfDir);
+      }
+    };
+    void next.then(cleanup, cleanup);
+    return next;
+  }
+
+  private _assertIdle(): void {
+    if (ShelfManager._operations.has(this._shelfDir)) {
+      throw new Error("A shelf operation is in progress. Please retry when it finishes.");
+    }
+  }
+
+  private _workspacePath(filePath: string): string {
+    const root = path.resolve(this._gitService.workspaceRoot);
+    const absPath = path.resolve(root, filePath);
+    const relative = path.relative(root, absPath);
+    if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative) ||
+        relative.split(path.sep).some((part) => part.toLowerCase() === ".git")) {
+      throw new Error(`Invalid shelf file path: ${filePath}`);
+    }
+    // Never follow a directory symlink while restoring/deleting local files.
+    for (let dir = path.dirname(absPath); dir !== root; dir = path.dirname(dir)) {
+      if (entryExists(dir) && fs.lstatSync(dir).isSymbolicLink()) {
+        throw new Error(`Shelf path contains a symbolic link: ${filePath}`);
+      }
+    }
+    return absPath;
+  }
+
+  private _matchesUntracked(filePath: string, patch: Extract<ShelfPatchEntry, { kind: "untracked" }>): boolean {
+    const absPath = this._workspacePath(filePath);
+    const stat = fs.lstatSync(absPath);
+    if (stat.isSymbolicLink() !== !!patch.symlink) return false;
+    if (!patch.symlink && !stat.isFile()) return false;
+    if (!patch.symlink && patch.mode !== undefined && (stat.mode & 0o777) !== patch.mode) return false;
+    const content = patch.symlink ? Buffer.from(fs.readlinkSync(absPath)) : fs.readFileSync(absPath);
+    return content.equals(Buffer.from(patch.content, patch.encoding === "base64" ? "base64" : "utf-8"));
+  }
+
   private _writePatchToTempFile(content: string, prefix: string): string {
     const tmpPath = path.join(
       this._shelfDir,
@@ -86,20 +163,36 @@ export class ShelfManager {
     filePath: string,
     patch: Extract<ShelfPatchEntry, { kind: "untracked" }>,
   ): void {
-    const absPath = path.join(this._gitService.workspaceRoot, filePath);
+    const absPath = this._workspacePath(filePath);
     fs.mkdirSync(path.dirname(absPath), { recursive: true });
     const buf =
       patch.encoding === "base64"
         ? Buffer.from(patch.content, "base64")
         : Buffer.from(patch.content, "utf-8");
-    fs.writeFileSync(absPath, buf);
+    if (patch.symlink) {
+      fs.symlinkSync(buf.toString("utf-8"), absPath);
+    } else {
+      // Preflight may have awaited another patch; exclusive creation protects
+      // files created since then, including dangling symbolic links.
+      const fd = fs.openSync(absPath, "wx", patch.mode);
+      try {
+        fs.writeFileSync(fd, buf);
+        if (patch.mode !== undefined) fs.fchmodSync(fd, patch.mode);
+      } catch (error) {
+        fs.unlinkSync(absPath);
+        throw error;
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
   }
 
-  private _removeRestoredUntrackedFile(filePath: string): void {
-    const absPath = path.join(this._gitService.workspaceRoot, filePath);
-    if (fs.existsSync(absPath)) {
-      fs.rmSync(absPath, { force: true, recursive: true });
+  private _removeRestoredUntrackedFile(filePath: string, patch: Extract<ShelfPatchEntry, { kind: "untracked" }>): void {
+    const absPath = this._workspacePath(filePath);
+    if (!this._matchesUntracked(filePath, patch)) {
+      throw new Error(`File changed during shelf operation: ${filePath}`);
     }
+    fs.unlinkSync(absPath);
   }
 
   private async _applyPatchEntry(
@@ -134,7 +227,7 @@ export class ShelfManager {
       }
       try {
         if (patch.kind === "untracked") {
-          this._removeRestoredUntrackedFile(filePath);
+          this._removeRestoredUntrackedFile(filePath, patch);
         } else {
           await this._applyPatchEntry(patch, true);
         }
@@ -150,9 +243,19 @@ export class ShelfManager {
   }
 
   async shelveFiles(filePaths: string[], name: string): Promise<ShelfEntry> {
-    const id = `shelf_${Date.now()}`;
-    const patches: Record<string, ShelfPatchEntry> = {};
+    return this._runExclusive(() => this._shelveFiles([...new Set(filePaths)], name));
+  }
+
+  private async _shelveFiles(filePaths: string[], name: string): Promise<ShelfEntry> {
+    const id = `shelf_${Date.now()}_${crypto.randomBytes(6).toString("hex")}`;
+    const patches: Record<string, ShelfPatchEntry> = Object.create(null);
     const status = await this._gitService.getStatus();
+    const stagedPaths = new Set(status.staged.map((file) => file.path));
+    const replacedDeletion = status.unstaged.find((file) =>
+      file.status === "untracked" && stagedPaths.has(file.path) && filePaths.includes(file.path));
+    if (replacedDeletion) {
+      throw new Error(`Cannot shelve '${replacedDeletion.path}' while it has both a staged deletion and new untracked contents. Resolve the staged deletion first.`);
+    }
     const statusByPath = new Map(
       [...status.staged, ...status.unstaged].map((file) => [file.path, file]),
     );
@@ -162,18 +265,18 @@ export class ShelfManager {
       try {
         const fileStatus = statusByPath.get(filePath);
         if (fileStatus?.status === "untracked") {
-          const absPath = path.join(this._gitService.workspaceRoot, filePath);
-          if (fs.existsSync(absPath)) {
-            const buf = fs.readFileSync(absPath);
-            const binary = isBinaryBuffer(buf);
-            patches[filePath] = {
-              kind: "untracked",
-              encoding: binary ? "base64" : "utf-8",
-              content: binary
-                ? buf.toString("base64")
-                : buf.toString("utf-8"),
-            };
-          }
+          const absPath = this._workspacePath(filePath);
+          const stat = fs.lstatSync(absPath);
+          const symlink = stat.isSymbolicLink();
+          const buf = symlink ? Buffer.from(fs.readlinkSync(absPath)) : fs.readFileSync(absPath);
+          const binary = isBinaryBuffer(buf) || !Buffer.from(buf.toString("utf-8")).equals(buf);
+          patches[filePath] = {
+            kind: "untracked",
+            mode: stat.mode & 0o777,
+            symlink,
+            encoding: binary ? "base64" : "utf-8",
+            content: binary ? buf.toString("base64") : buf.toString("utf-8"),
+          };
         } else {
           const diff = await this._gitService.getShelfPatch(filePath);
           if (diff) {
@@ -200,8 +303,7 @@ export class ShelfManager {
     }
 
     const files: FileChange[] = capturedPaths.map((p) => ({
-      path: p,
-      status: "modified" as const,
+      ...(statusByPath.get(p) ?? { path: p, status: "modified" as const }),
       staged: false,
     }));
 
@@ -227,11 +329,11 @@ export class ShelfManager {
           continue;
         }
         if (patchEntry.kind === "untracked") {
-          const absPath = path.join(this._gitService.workspaceRoot, filePath);
-          if (fs.existsSync(absPath)) {
-            fs.unlinkSync(absPath);
-          }
+          this._removeRestoredUntrackedFile(filePath, patchEntry);
         } else {
+          if (await this._gitService.getShelfPatch(filePath) !== patchEntry.content) {
+            throw new Error(`File changed while capturing shelf: ${filePath}`);
+          }
           await this._gitService.resetFileToHead(filePath);
         }
         revertedPaths.push(filePath);
@@ -241,6 +343,7 @@ export class ShelfManager {
     }
 
     if (revertFailures.length > 0) {
+      const restoreFailures: string[] = [];
       for (const filePath of [...revertedPaths].reverse()) {
         const patch = entry.patches[filePath];
         if (!patch) {
@@ -253,16 +356,15 @@ export class ShelfManager {
             await this._applyPatchEntry(patch, false);
           }
         } catch {
-          /* best-effort restore */
+          restoreFailures.push(filePath);
         }
       }
-      try {
-        fs.unlinkSync(entryPath);
-      } catch {
-        /* ignore */
-      }
+      // A failed reset may already have changed the index or working tree.
+      // Preserve the captured data even when the earlier paths restored cleanly.
       throw new Error(
-        `Failed to shelve changes for: ${revertFailures.join(", ")}`,
+        `Failed to shelve changes for: ${revertFailures.join(", ")}` +
+        (restoreFailures.length ? `. Could not restore: ${restoreFailures.join(", ")}` : "") +
+        `. Shelf '${entry.name}' was retained for recovery.`,
       );
     }
 
@@ -270,6 +372,10 @@ export class ShelfManager {
   }
 
   async unshelve(id: string, deleteAfter: boolean = true): Promise<void> {
+    return this._runExclusive(() => this._unshelve(id, deleteAfter));
+  }
+
+  private async _unshelve(id: string, deleteAfter: boolean): Promise<void> {
     const entry = this.getEntry(id);
     if (!entry) {
       throw new Error(`Shelf entry ${id} not found`);
@@ -279,8 +385,8 @@ export class ShelfManager {
     for (const [filePath, patch] of Object.entries(entry.patches)) {
       try {
         if (patch.kind === "untracked") {
-          const absPath = path.join(this._gitService.workspaceRoot, filePath);
-          if (fs.existsSync(absPath)) {
+          const absPath = this._workspacePath(filePath);
+          if (entryExists(absPath)) {
             throw new Error("target file already exists");
           }
         } else {
@@ -331,7 +437,7 @@ export class ShelfManager {
     }
 
     if (deleteAfter && failures.length === 0) {
-      this.deleteEntry(id);
+      this._deleteEntry(id);
     }
   }
 
@@ -348,7 +454,7 @@ export class ShelfManager {
           path.join(this._shelfDir, file),
           "utf-8",
         );
-        entries.push(JSON.parse(content));
+        entries.push(parseEntry(content, file.slice(0, -5)));
       } catch (e) {
         console.warn(
           `[IntelliJ Git] skipping corrupt shelf entry ${file}:`,
@@ -379,13 +485,18 @@ export class ShelfManager {
       return null;
     }
     try {
-      return JSON.parse(fs.readFileSync(entryPath, "utf-8"));
+      return parseEntry(fs.readFileSync(entryPath, "utf-8"), id);
     } catch {
       return null;
     }
   }
 
   deleteEntry(id: string): void {
+    this._assertIdle();
+    this._deleteEntry(id);
+  }
+
+  private _deleteEntry(id: string): void {
     const entryPath = this._safeEntryPath(id);
     if (entryPath && fs.existsSync(entryPath)) {
       fs.unlinkSync(entryPath);
@@ -393,6 +504,7 @@ export class ShelfManager {
   }
 
   renameEntry(id: string, newName: string): void {
+    this._assertIdle();
     const entry = this.getEntry(id);
     if (!entry) {
       return;

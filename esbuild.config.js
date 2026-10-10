@@ -1,8 +1,29 @@
 const esbuild = require("esbuild");
 const path = require("path");
+const fs = require("fs");
 
 const production = process.argv.includes("--production");
 const watch = process.argv.includes("--watch");
+
+function webviewStyles(view) {
+  const source = path.resolve(`src/webview/${view}/index.css`);
+  const destination = path.resolve(`dist/webview/${view}/index.css`);
+  return {
+    name: `styles-${view}`,
+    setup(build) {
+      build.onLoad({ filter: /index\.tsx$/ }, (args) => ({
+        contents: fs.readFileSync(args.path, "utf-8"),
+        loader: "tsx",
+        watchFiles: [source],
+      }));
+      build.onEnd((result) => {
+        if (result.errors.length) return;
+        fs.mkdirSync(path.dirname(destination), { recursive: true });
+        fs.copyFileSync(source, destination);
+      });
+    },
+  };
+}
 
 /** @type {import('esbuild').BuildOptions} */
 const extensionConfig = {
@@ -19,6 +40,7 @@ const extensionConfig = {
 
 /** @type {import('esbuild').BuildOptions} */
 const gitLogWebviewConfig = {
+  plugins: [webviewStyles("git-log")],
   entryPoints: ["src/webview/git-log/index.tsx"],
   bundle: true,
   outfile: "dist/webview/git-log/index.js",
@@ -36,6 +58,7 @@ const gitLogWebviewConfig = {
 
 /** @type {import('esbuild').BuildOptions} */
 const commitPanelWebviewConfig = {
+  plugins: [webviewStyles("commit-panel")],
   entryPoints: ["src/webview/commit-panel/index.tsx"],
   bundle: true,
   outfile: "dist/webview/commit-panel/index.js",
@@ -52,35 +75,16 @@ const commitPanelWebviewConfig = {
 };
 
 async function main() {
-  // Copy CSS files to dist
-  const fsp = require("fs");
-
-  function copyCSS(src, dest) {
-    const dir = path.dirname(dest);
-    fsp.mkdirSync(dir, { recursive: true });
-    fsp.copyFileSync(src, dest);
-  }
-
   if (watch) {
     const extCtx = await esbuild.context(extensionConfig);
     const webCtx1 = await esbuild.context(gitLogWebviewConfig);
     const webCtx2 = await esbuild.context(commitPanelWebviewConfig);
     await Promise.all([extCtx.watch(), webCtx1.watch(), webCtx2.watch()]);
-    copyCSS("src/webview/git-log/index.css", "dist/webview/git-log/index.css");
-    copyCSS(
-      "src/webview/commit-panel/index.css",
-      "dist/webview/commit-panel/index.css",
-    );
     console.log("[watch] Build started");
   } else {
     await esbuild.build(extensionConfig);
     await esbuild.build(gitLogWebviewConfig);
     await esbuild.build(commitPanelWebviewConfig);
-    copyCSS("src/webview/git-log/index.css", "dist/webview/git-log/index.css");
-    copyCSS(
-      "src/webview/commit-panel/index.css",
-      "dist/webview/commit-panel/index.css",
-    );
     console.log("[build] Build complete");
   }
 }

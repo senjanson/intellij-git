@@ -6,6 +6,8 @@ import { GitService } from "../git/GitService";
 import { resolveFixedGitService } from "../git/GitServiceManager";
 import { GraphBuilder } from "../git/GraphBuilder";
 import { GitFileContentProvider } from "./GitFileContentProvider";
+import { reportSequencerResult } from "./sequencerNotifications";
+import { getFromRevision } from "./getFromRevision";
 import { CompareBranchesPanel } from "./CompareBranchesPanel";
 import { getNonce } from "../utils/nonce";
 import { resolveGitDir } from "../git/GitPaths";
@@ -18,12 +20,23 @@ import {
 type WorkspaceRequestContext = {
   workspaceRoot: string;
   workspaceGeneration: number;
+  viewGeneration: number;
+  /**
+   * Results that target whichever view is current rather than the webview
+   * instance that asked. File history is requested right after the focus
+   * command, which may resolve the view only while the history is loading.
+   */
+  anyView?: boolean;
 };
 
 type ActiveLogContext = WorkspaceRequestContext & {
   logGeneration: number;
   filterKey: string;
+  /** Commits shown in the webview, its offset for the next page. */
   loadedCommitCount: number | null;
+  /** Commits consumed from Git's paging: the hash match is not one of them. */
+  gitSkip: number;
+  hashMatch?: string;
   appendRequestId?: number;
 };
 
@@ -39,8 +52,13 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
   private _gitOpChain: Promise<void> = Promise.resolve();
   private readonly _serviceContext = new AsyncLocalStorage<GitService>();
   private _workspaceGeneration = 0;
+  private _viewGeneration = 0;
+  private _historyGeneration = 0;
+  private readonly _requestContext = new AsyncLocalStorage<WorkspaceRequestContext>();
   private _logGeneration = 0;
   private _branchGeneration = 0;
+  private _branchSyncGeneration = 0;
+  private _stashGeneration = 0;
   private _appendRequestSequence = 0;
   private _activeLogContext?: ActiveLogContext;
   private readonly _serializedMessageTypes = new Set<
@@ -52,6 +70,8 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
     "delete-branch",
     "cherry-pick",
     "cherry-pick-multiple",
+    "drop-commits",
+    "squash-commits",
     "revert-commit",
     "extract-changes-from-commit",
     "reset-to-commit",
@@ -129,8 +149,9 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
   constructor(
     private readonly _extensionUri: vscode.Uri,
     private readonly _gitServiceProxy: GitService,
+    private readonly _resolveCurrentGitService?: () => GitService,
   ) {
-    this._syncWorkspaceRootState();
+    this._syncWorkspaceRootState(false);
   }
 
   private get _gitService(): GitService {
@@ -141,24 +162,48 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
   }
 
   private _getCurrentWorkspaceService(): GitService {
-    return resolveFixedGitService(this._gitServiceProxy);
+    return this._resolveCurrentGitService?.() ?? resolveFixedGitService(this._gitServiceProxy);
   }
 
-  private _syncWorkspaceRootState(): void {
-    const workspaceRoot = this._gitService.workspaceRoot;
+  /**
+   * @param loadRepositoryState false when the caller loads the whole panel
+   * itself (refresh); other callers only load their own data.
+   */
+  private _syncWorkspaceRootState(loadRepositoryState = true): void {
+    const workspaceRoot = this._getCurrentWorkspaceService().workspaceRoot;
+    if (this._gitService.workspaceRoot !== workspaceRoot) return;
     if (workspaceRoot === this._activeWorkspaceRoot) {
       return;
     }
     this._activeWorkspaceRoot = workspaceRoot;
     this._workspaceGeneration += 1;
+    this._historyGeneration += 1;
+    this._deferredMessages = [];
     this._logGeneration += 1;
     this._branchGeneration += 1;
     this._activeLogContext = undefined;
-    this._postMessage({ type: "loading", loading: false });
     this._currentFilter = {};
     this._fileHistoryMode = false;
     this._savedFilters = new Map();
     this._loadSavedFilters();
+    // The sync can run inside an older request (e.g. after a slow fetch). The
+    // generation has advanced regardless, so the webview must learn about it.
+    this._requestContext.exit(() => {
+      this._postMessage({ type: "loading", loading: false });
+      this._postMessage({
+        type: "git-log-repository-changed",
+        workspaceRoot,
+        generation: this._workspaceGeneration,
+      });
+      if (!loadRepositoryState || !this._view) return;
+      // The webview has just cleared refs, stashes and operation state. Load
+      // them after the caller's synchronous setup (history mode) has run.
+      queueMicrotask(() => {
+        this.refresh().catch((error) => {
+          console.warn("[IntelliJ Git] Log refresh after repository switch failed:", error);
+        });
+      });
+    });
   }
 
   private _captureWorkspaceRequest(): WorkspaceRequestContext {
@@ -166,26 +211,39 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
     return {
       workspaceRoot: this._gitService.workspaceRoot,
       workspaceGeneration: this._workspaceGeneration,
+      viewGeneration: this._viewGeneration,
     };
   }
 
   private _isWorkspaceRequestCurrent(
     context: WorkspaceRequestContext,
   ): boolean {
-    return (
-      context.workspaceGeneration === this._workspaceGeneration &&
-      context.workspaceRoot === this._activeWorkspaceRoot &&
-      context.workspaceRoot ===
-        this._getCurrentWorkspaceService().workspaceRoot
-    );
+    try {
+      return (
+        (context.anyView === true || context.viewGeneration === this._viewGeneration) &&
+        context.workspaceGeneration === this._workspaceGeneration &&
+        context.workspaceRoot === this._activeWorkspaceRoot &&
+        context.workspaceRoot === this._getCurrentWorkspaceService().workspaceRoot
+      );
+    } catch {
+      return false;
+    }
   }
 
   private _getLogFilterKey(filter: LogFilter): string {
     const { skip: _skip, maxCount: _maxCount, ...baseFilter } = filter;
+    // Default values must compare equal to absent ones: the panel loads with
+    // {} while the webview pages with { sortOrder: "topo" }.
+    const isDefault = (key: string, value: unknown) =>
+      value === undefined ||
+      value === false ||
+      value === "" ||
+      (Array.isArray(value) && value.length === 0) ||
+      (key === "sortOrder" && value === "topo");
     return JSON.stringify(
       Object.fromEntries(
         Object.entries(baseFilter)
-          .filter(([, value]) => value !== undefined)
+          .filter(([key, value]) => !isDefault(key, value))
           .sort(([left], [right]) => left.localeCompare(right)),
       ),
     );
@@ -225,9 +283,8 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
   }
 
   private _getSavedFiltersPath(): string {
-    this._syncWorkspaceRootState();
     return path.join(
-      resolveGitDir(this._gitService.workspaceRoot),
+      resolveGitDir(this._activeWorkspaceRoot ?? this._gitService.workspaceRoot),
       "intellij-git",
       "saved-filters.json",
     );
@@ -259,11 +316,172 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  /**
+   * IntelliJ GitDeleteBranchOperation: `branch -d`, falling back to `-D` when
+   * the branch is not fully merged, then a notification that can restore it.
+   */
+  private async _deleteBranchLikeIntelliJ(name: string): Promise<void> {
+    const service = this._gitService;
+    let tip: string;
+    let upstream: string | undefined;
+    try {
+      tip = (await service.git(["rev-parse", "--verify", `refs/heads/${name}^{commit}`])).trim();
+      upstream = (await service.gitAllowNonZero([
+        "for-each-ref", "--format=%(upstream:short)", `refs/heads/${name}`,
+      ])).trim() || undefined;
+    } catch (e: any) {
+      vscode.window.showErrorMessage(`Branch ${name} wasn't deleted: ${e.message}`);
+      return;
+    }
+    let unmerged = false;
+    try {
+      try {
+        await service.deleteBranch(name, false);
+      } catch (e: any) {
+        if (!/not fully merged/i.test(e?.message ?? "")) throw e;
+        unmerged = true;
+        await service.deleteBranch(name, true);
+      }
+    } catch (e: any) {
+      vscode.window.showErrorMessage(`Branch ${name} wasn't deleted: ${e.message}`);
+      return;
+    } finally {
+      await this._refreshAfterMutation();
+    }
+
+    const actions = ["Restore"];
+    if (unmerged) actions.push("View Commits");
+    if (upstream && !(await this._isUpstreamProtectedOrShared(service, upstream, name))) {
+      actions.push("Delete Tracked Branch");
+    }
+    // The notification may stay open indefinitely: never hold the Git queue.
+    void vscode.window.showInformationMessage(
+      unmerged
+        ? `Deleted branch ${name}. Unmerged commits were discarded`
+        : `Deleted branch ${name}`,
+      ...actions,
+    ).then((choice) => {
+      if (choice === "View Commits") {
+        this.postToWebview({ type: "select-commit", hash: tip }, service);
+        return;
+      }
+      if (choice !== "Restore" && choice !== "Delete Tracked Branch") return;
+      return this._enqueueGitOp(() => this._serviceContext.run(service, async () => {
+        try {
+          if (choice === "Restore") {
+            await service.git(["branch", name, tip]);
+            if (upstream) await service.setUpstream(name, upstream);
+          } else if (upstream) {
+            const slash = upstream.indexOf("/");
+            await service.git(["push", upstream.slice(0, slash), "--delete", upstream.slice(slash + 1)]);
+            vscode.window.showInformationMessage(`Deleted remote branch ${upstream}`);
+          }
+        } catch (e: any) {
+          vscode.window.showErrorMessage(
+            choice === "Restore" ? `Could not Restore ${name}: ${e.message}` : `Failed to delete remote branch ${upstream}: ${e.message}`,
+          );
+        } finally {
+          await this._refreshAfterMutation();
+        }
+      }));
+    });
+  }
+
+  /** IntelliJ only offers "Delete Tracked Branch" for unprotected, unshared upstreams. */
+  private async _isUpstreamProtectedOrShared(
+    service: GitService,
+    upstream: string,
+    deletedBranch: string,
+  ): Promise<boolean> {
+    const patterns = vscode.workspace
+      .getConfiguration("intellijGit")
+      .get<string[]>("protectedBranches", ["master", "main"]);
+    const remoteBranch = upstream.slice(upstream.indexOf("/") + 1);
+    const isProtected = (Array.isArray(patterns) ? patterns : []).some((pattern) => {
+      try {
+        return new RegExp(`^(?:${pattern})$`).test(remoteBranch);
+      } catch {
+        return false;
+      }
+    });
+    if (isProtected) return true;
+    const output = await service.gitAllowNonZero([
+      "for-each-ref", "--format=%(refname:short)%09%(upstream:short)", "refs/heads",
+    ]);
+    return output.split("\n").some((line) => {
+      const [branch, tracked] = line.split("\t");
+      return branch && branch !== deletedBranch && tracked === upstream;
+    });
+  }
+
+  /**
+   * IntelliJ GitCommitEditingActionBase: history already pushed to a
+   * protected branch must not be rewritten. Returns false after telling the
+   * user why.
+   */
+  private async _ensureCommitEditable(hash: string, failureTitle: string): Promise<boolean> {
+    const patterns = vscode.workspace
+      .getConfiguration("intellijGit")
+      .get<string[]>("protectedBranches", ["master", "main"]);
+    let protectedBranch: string | undefined;
+    try {
+      protectedBranch = await this._gitService.findProtectedRemoteBranchContaining(
+        hash,
+        Array.isArray(patterns) ? patterns : [],
+      );
+    } catch (error: any) {
+      vscode.window.showErrorMessage(failureTitle, { modal: true, detail: error?.message ?? String(error) });
+      return false;
+    }
+    if (!protectedBranch) return true;
+    vscode.window.showErrorMessage(failureTitle, {
+      modal: true,
+      detail: `The commit is already pushed to protected branch '${protectedBranch}'`,
+    });
+    return false;
+  }
+
+  /**
+   * IntelliJ GitMultipleCommitEditingAction (Drop, Squash): the commits must
+   * lie on a merge-free path from HEAD before the protected-branch check of
+   * the oldest one.
+   */
+  private async _ensureCommitsEditable(hashes: string[], oldest: string, failureTitle: string): Promise<boolean> {
+    let description: string | undefined;
+    try {
+      description = await this._gitService.checkHeadLinearHistory(hashes);
+    } catch (error: any) {
+      description = error?.message ?? String(error);
+    }
+    if (description) {
+      vscode.window.showErrorMessage(failureTitle, { modal: true, detail: description });
+      return false;
+    }
+    return this._ensureCommitEditable(oldest, failureTitle);
+  }
+
+  /** IntelliJ GitDropLogAction.askForConfirmation, after the editing checks. */
+  private async _confirmDrop(count: number): Promise<boolean> {
+    const branch = await this._gitService.getCurrentBranch().catch(() => "");
+    const commits = count === 1 ? "1 commit" : `${count} commits`;
+    const detail = branch && branch !== "HEAD"
+      ? `Do you want to drop ${commits} from the ${branch} branch?`
+      : `The repository is in the detached HEAD state. Do you want to drop ${commits}?`;
+    const choice = await vscode.window.showWarningMessage(
+      count === 1 ? "Drop Commit" : "Drop Commits",
+      { modal: true, detail },
+      "OK",
+    );
+    return choice === "OK";
+  }
+
   private async _resolveRemote(preferred?: string): Promise<string> {
     const remotes = await this._gitService.getRemotes();
     if (preferred && remotes.includes(preferred)) {
       return preferred;
     }
+    // IntelliJ GitUtil.getDefaultOrFirstRemote
+    if (remotes.includes("origin")) return "origin";
     return remotes[0] || preferred || "origin";
   }
 
@@ -289,8 +507,12 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
     upstream?: string,
   ): Promise<{ remote: string; remoteBranch: string }> {
     const upstreamRef = this._parseUpstreamRef(upstream);
+    // A fork setup fetches from the upstream remote but pushes elsewhere.
+    const configuredRemote = preferredRemote
+      ? undefined
+      : await this._gitService.getConfiguredPushRemote(localBranch);
     const remote = await this._resolveRemote(
-      preferredRemote || upstreamRef?.remote,
+      preferredRemote || configuredRemote || upstreamRef?.remote,
     );
     return {
       remote,
@@ -307,6 +529,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
     _token: vscode.CancellationToken,
   ): void {
     this._view = webviewView;
+    this._viewGeneration += 1;
     this._webviewReady = false;
 
     webviewView.webview.options = {
@@ -319,9 +542,10 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
     };
 
     webviewView.webview.html = this._getHtml(webviewView.webview);
-    webviewView.webview.onDidReceiveMessage(
+    const subscription = webviewView.webview.onDidReceiveMessage(
       (msg: WebviewToExtensionMessage) => {
-        this._handleMessage(msg).catch((e) => {
+        if (this._view !== webviewView) return;
+        return this._handleMessage(msg).catch((e) => {
           console.error(
             "[IntelliJ Git] GitLogPanel message handler error:",
             (msg as any)?.type,
@@ -333,94 +557,175 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
         });
       },
     );
-  }
-
-  async refresh(): Promise<void> {
-    const service =
-      this._serviceContext.getStore() ?? this._getCurrentWorkspaceService();
-    await this._serviceContext.run(service, async () => {
-      this._syncWorkspaceRootState();
-      const workspaceRequest = this._captureWorkspaceRequest();
-      if (!this._isWorkspaceRequestCurrent(workspaceRequest)) return;
-      await Promise.all([
-        // Skip log reload when showing file/block history — the log message would
-        // overwrite state.commits in the webview and corrupt the history view.
-        this._fileHistoryMode
-          ? Promise.resolve()
-          : this._loadLog(this._currentFilter, false, workspaceRequest),
-        this._loadBranches(workspaceRequest),
-        this._postStashList(workspaceRequest),
-        this._postSubmodules(false, workspaceRequest),
-        this._postWorktrees(false, workspaceRequest),
-        // Status bar ahead/behind: any refresh implies HEAD or remote-tracking
-        // could have shifted (push/pull/merge/rebase/checkout/reset/...). Push
-        // the fast sync alongside `branches-loaded` so the toolbar arrows update
-        // the moment the operation completes, not 30s later on poll.
-        this._postBranchSync(workspaceRequest),
-      ]);
-      if (!this._isWorkspaceRequestCurrent(workspaceRequest)) return;
-      // Also send operation state from the same fixed repository snapshot.
-      const opState = this._gitService.getOperationState();
-      this._postMessage({ type: "operation-state", state: opState });
+    webviewView.onDidDispose(() => {
+      subscription.dispose();
+      if (this._view !== webviewView) return;
+      this._view = undefined;
+      this._viewGeneration += 1;
+      this._webviewReady = false;
+      this._deferredMessages = [];
     });
   }
 
-  public postToWebview(msg: ExtensionToWebviewMessage): void {
-    this._syncWorkspaceRootState();
-    this._postMessage(msg);
-  }
-
-  public async showFileHistory(
-    filePath: string,
-    gitService: GitService = this._getCurrentWorkspaceService(),
-  ): Promise<void> {
-    await this._serviceContext.run(gitService, async () => {
-      this._syncWorkspaceRootState();
+  async refresh(): Promise<void> {
+    const inherited = this._requestContext.getStore();
+    if (inherited && !this._isWorkspaceRequestCurrent(inherited)) return;
+    let service: GitService;
+    try {
+      service = this._serviceContext.getStore() ?? this._getCurrentWorkspaceService();
+    } catch {
+      // Watchers may finish after the final workspace folder is removed.
+      return;
+    }
+    await this._serviceContext.run(service, async () => {
+      this._syncWorkspaceRootState(false);
       const workspaceRequest = this._captureWorkspaceRequest();
-      this._fileHistoryMode = true;
-      const { commits } = await this._gitService.getFileLog(filePath);
       if (!this._isWorkspaceRequestCurrent(workspaceRequest)) return;
-      GraphBuilder.buildGraph(commits);
-      this._postMessage({
-        type: "file-history-mode",
-        filePath,
-        historyFilePath: filePath,
-        commits,
+      await this._requestContext.run(workspaceRequest, async () => {
+        await Promise.all([
+          // Skip log reload when showing file/block history — the log message would
+          // overwrite state.commits in the webview and corrupt the history view.
+          this._fileHistoryMode
+            ? Promise.resolve()
+            : this._loadLog(this._currentFilter, false, workspaceRequest),
+          this._loadBranches(workspaceRequest),
+          this._postStashList(workspaceRequest),
+          this._postSubmodules(false, workspaceRequest),
+          this._postWorktrees(false, workspaceRequest),
+          // Status bar ahead/behind: any refresh implies HEAD or remote-tracking
+          // could have shifted (push/pull/merge/rebase/checkout/reset/...). Push
+          // the fast sync alongside `branches-loaded` so the toolbar arrows update
+          // the moment the operation completes, not 30s later on poll.
+          this._postBranchSync(workspaceRequest),
+        ]);
+        if (!this._isWorkspaceRequestCurrent(workspaceRequest)) return;
+        // Also send operation state from the same fixed repository snapshot.
+        const opState = this._gitService.getOperationState();
+        this._postMessage({ type: "operation-state", state: opState });
       });
     });
   }
 
-  public async selectCommit(hash: string): Promise<void> {
-    this._syncWorkspaceRootState();
-    this._postMessage({ type: "select-commit", hash });
+  public postToWebview(
+    msg: ExtensionToWebviewMessage,
+    service: GitService = this._gitService,
+  ): void {
+    this._serviceContext.run(service, () => {
+      const request = this._captureWorkspaceRequest();
+      if (!this._isWorkspaceRequestCurrent(request)) return;
+      this._requestContext.run(request, () => this._postMessage(msg));
+    });
+  }
+
+  /**
+   * IntelliJ's Push dialog for the current branch ("Push…", "Commit and
+   * Push…", "Push All up to Here…").
+   */
+  public async openPushDialog(
+    service: GitService = this._gitService,
+    upToHash?: string,
+  ): Promise<void> {
+    await this._serviceContext.run(service, async () => {
+      const { branches, current } = await service.getBranches();
+      const branch = branches.find((candidate) => !candidate.remote && candidate.name === current);
+      if (!current || !branch) {
+        vscode.window.showErrorMessage("Cannot push: HEAD is detached");
+        return;
+      }
+      await this._postPushPreview(current, undefined, branch.upstream, upToHash);
+    });
+  }
+
+  private async _postPushPreview(
+    branch: string,
+    preferredRemote?: string,
+    upstream?: string,
+    upToHash?: string,
+  ): Promise<void> {
+    try {
+      const { remote, remoteBranch } = await this._resolvePushTarget(
+        branch,
+        preferredRemote,
+        upstream,
+      );
+      const commits = await this._gitService.getAheadCommits(
+        remote,
+        branch,
+        remoteBranch,
+        upToHash,
+      );
+      this._postMessage({
+        type: "push-preview-loaded",
+        remote,
+        branch,
+        remoteBranch,
+        upstream:
+          upstream ||
+          (remoteBranch !== branch ? `${remote}/${remoteBranch}` : undefined),
+        commits,
+        upToHash,
+      });
+    } catch (e: any) {
+      vscode.window.showErrorMessage(`Push preview failed: ${e.message}`);
+    }
+  }
+
+  public async showFileHistory(
+    filePath: string,
+    gitService: GitService = this._gitService,
+  ): Promise<void> {
+    await this._loadHistory(filePath, undefined, gitService);
+  }
+
+  public async selectCommit(hash: string, service: GitService = this._gitService): Promise<void> {
+    this.postToWebview({ type: "select-commit", hash }, service);
   }
 
   public async handleBlockHistory(
     filePath: string,
     startLine: number,
     endLine: number,
+    service: GitService = this._gitService,
   ): Promise<void> {
-    this._syncWorkspaceRootState();
-    try {
-      const result = await this._gitService.getBlockHistory(
-        filePath,
-        startLine,
-        endLine,
-      );
-      GraphBuilder.buildGraph(result.commits);
-      this._postMessage({
-        type: "file-history-mode",
-        filePath: `${filePath} (L${startLine}-L${endLine})`,
-        historyFilePath: filePath,
-        blockRange: { startLine, endLine },
-        commits: result.commits,
+    await this._loadHistory(filePath, { startLine, endLine }, service);
+  }
+
+  private async _loadHistory(
+    filePath: string,
+    blockRange: { startLine: number; endLine: number } | undefined,
+    service: GitService,
+  ): Promise<void> {
+    await this._serviceContext.run(service, async () => {
+      const request = { ...this._captureWorkspaceRequest(), anyView: true };
+      if (!this._isWorkspaceRequestCurrent(request)) return;
+      const generation = ++this._historyGeneration;
+      this._logGeneration += 1;
+      this._activeLogContext = undefined;
+      this._fileHistoryMode = true;
+      await this._requestContext.run(request, async () => {
+        this._postMessage({ type: "loading", loading: true });
+        try {
+          const { commits } = blockRange
+            ? await service.getBlockHistory(filePath, blockRange.startLine, blockRange.endLine)
+            : await service.getFileLog(filePath);
+          if (generation !== this._historyGeneration || !this._isWorkspaceRequestCurrent(request)) return;
+          GraphBuilder.buildGraph(commits);
+          this._postMessage({
+            type: "file-history-mode",
+            filePath: blockRange ? `${filePath} (L${blockRange.startLine}-L${blockRange.endLine})` : filePath,
+            historyFilePath: filePath,
+            blockRange,
+            commits,
+          });
+        } catch (error: any) {
+          if (generation !== this._historyGeneration || !this._isWorkspaceRequestCurrent(request)) return;
+          this._fileHistoryMode = false;
+          this._postMessage({ type: "error", message: `History failed: ${error.message}` });
+        } finally {
+          if (generation === this._historyGeneration) this._postMessage({ type: "loading", loading: false });
+        }
       });
-    } catch (e: any) {
-      this._postMessage({
-        type: "error",
-        message: `Block history failed: ${e.message}`,
-      });
-    }
+    });
   }
 
   private async _handleMessage(msg: WebviewToExtensionMessage): Promise<void> {
@@ -430,15 +735,27 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
     const fixedService = this._getCurrentWorkspaceService();
     await this._serviceContext.run(fixedService, async () => {
       this._syncWorkspaceRootState();
-      if (this._shouldSerializeMessage(msg.type)) {
-        await this._enqueueGitOp(() =>
-          this._serviceContext.run(fixedService, () =>
-            this._handleMessageInner(msg),
-          ),
-        );
+      const request = this._captureWorkspaceRequest();
+      if (
+        (msg.workspaceRoot !== undefined && msg.workspaceRoot !== request.workspaceRoot) ||
+        (msg.repositoryGeneration !== undefined && msg.repositoryGeneration !== request.workspaceGeneration)
+      ) {
+        if (this._shouldSerializeMessage(msg.type)) {
+          throw new Error("Repository changed. Refresh the Git Log and try again.");
+        }
         return;
       }
-      await this._handleMessageInner(msg);
+      await this._requestContext.run(request, async () => {
+        if (this._shouldSerializeMessage(msg.type)) {
+          await this._enqueueGitOp(() =>
+            this._serviceContext.run(fixedService, () =>
+              this._requestContext.run(request, () => this._handleMessageInner(msg)),
+            ),
+          );
+        } else {
+          await this._handleMessageInner(msg);
+        }
+      });
     });
   }
 
@@ -448,16 +765,19 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
     switch (msg.type) {
       case "webview-ready":
         this._webviewReady = true;
+        this._postMessage({ type: "git-log-repository-changed", workspaceRoot: this._gitService.workspaceRoot, generation: this._workspaceGeneration });
         await this.refresh();
         this._flushDeferredMessages();
         break;
 
       case "refresh":
+        this._historyGeneration += 1;
         this._fileHistoryMode = false;
         await this.refresh();
         break;
 
       case "fetch-log":
+        this._historyGeneration += 1;
         this._fileHistoryMode = false;
         this._currentFilter = { ...msg.filter };
         await this._loadLog(this._currentFilter);
@@ -479,28 +799,21 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
         break;
 
       case "fetch-commit-detail": {
-        const files = await this._gitService.getCommitFiles(msg.hash);
-        const { commits } = await this._gitService.getCommitDetail(msg.hash);
-        if (commits.length > 0) {
-          this._postMessage({
-            type: "commit-detail-loaded",
-            commit: commits[0],
-            files,
-          });
-        }
-        break;
-      }
-
-      case "fetch-commit-files-for-extract": {
         try {
           const files = await this._gitService.getCommitFiles(msg.hash);
-          this._postMessage({
-            type: "commit-files-for-extract-loaded",
-            hash: msg.hash,
-            files: files.map((f) => f.path),
-          });
-        } catch (e: any) {
-          vscode.window.showErrorMessage(`Failed to load commit files: ${e.message}`);
+          const { commits } = await this._gitService.getCommitDetail(msg.hash);
+          if (commits.length > 0) {
+            this._postMessage({
+              type: "commit-detail-loaded",
+              commit: commits[0],
+              files,
+              requestId: msg.requestId,
+            });
+          } else {
+            throw new Error("Commit not found");
+          }
+        } catch (error: any) {
+          this._postMessage({ type: "commit-detail-error", hash: msg.hash, requestId: msg.requestId, message: error.message });
         }
         break;
       }
@@ -525,11 +838,13 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
           leftRef,
           workspaceRoot,
         );
-        const rightUri = GitFileContentProvider.createUri(
-          rightPath,
-          rightRef,
-          workspaceRoot,
-        );
+        const rightUri = rightRef === "__working__"
+          ? vscode.Uri.file(path.join(workspaceRoot, rightPath))
+          : GitFileContentProvider.createUri(
+              rightPath,
+              rightRef,
+              workspaceRoot,
+            );
         const title =
           msg.title ||
           `${msg.filePath} (${leftRef === "__empty__" ? "Initial" : leftRef.substring(0, 8)} ↔ ${rightRef.substring(0, 8)})`;
@@ -652,48 +967,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
         break;
 
       case "delete-branch":
-        try {
-          // Force-delete is already confirmed in the webview via
-          // showDangerConfirmDialog; only the non-force path keeps the native
-          // prompt.
-          if (!msg.force) {
-            const confirm = await vscode.window.showWarningMessage(
-              `Delete branch '${msg.name}'?`,
-              { modal: true },
-              "Delete",
-            );
-            if (confirm !== "Delete") break;
-          }
-          await this._gitService.deleteBranch(msg.name, msg.force);
-          vscode.window.showInformationMessage(`Deleted branch '${msg.name}'`);
-          await this.refresh();
-        } catch (e: any) {
-          // Branch not fully merged — offer force delete
-          if (e.message && e.message.includes("not fully merged")) {
-            const choice = await vscode.window.showWarningMessage(
-              `Branch '${msg.name}' is not fully merged. Force delete?`,
-              { modal: true },
-              "Force Delete",
-            );
-            if (choice === "Force Delete") {
-              try {
-                await this._gitService.deleteBranch(msg.name, true);
-                vscode.window.showInformationMessage(
-                  `Force deleted branch '${msg.name}'`,
-                );
-                await this.refresh();
-              } catch (e2: any) {
-                vscode.window.showErrorMessage(
-                  `Delete branch failed: ${e2.message}`,
-                );
-              }
-            }
-          } else {
-            vscode.window.showErrorMessage(
-              `Delete branch failed: ${e.message}`,
-            );
-          }
-        }
+        await this._deleteBranchLikeIntelliJ(msg.name);
         break;
 
       case "cherry-pick":
@@ -708,6 +982,101 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
           await this._refreshAfterMutation();
         }
         break;
+
+      case "drop-commits": {
+        const oldest = msg.hashes[0];
+        if (!oldest || !(await this._ensureCommitsEditable(msg.hashes, oldest, "Could not Drop Commits"))) break;
+        if (!(await this._confirmDrop(msg.hashes.length))) break;
+        try {
+          const { onto, entries } = await this._gitService.getInteractiveRebaseEntries(oldest, { autosquash: false });
+          const dropped = new Set(msg.hashes);
+          if (msg.hashes.some((hash) => !entries.some((entry) => entry.hash === hash))) {
+            throw new Error("Selected commits must be non-merge commits of the current branch");
+          }
+          await this._gitService.executeInteractiveRebase(
+            onto,
+            entries.map((entry) => ({ hash: entry.hash, action: dropped.has(entry.hash) ? "drop" : "pick" })),
+          );
+          vscode.window.showInformationMessage(`Dropped ${msg.hashes.length} commits`);
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Could not Drop Commits: ${e.message}`);
+        } finally {
+          await this._refreshAfterMutation();
+        }
+        break;
+      }
+
+      case "squash-commits": {
+        const oldest = msg.hashes[0];
+        if (!oldest || msg.hashes.length < 2) break;
+        if (!(await this._ensureCommitsEditable(msg.hashes, oldest, "Could not Squash Commits"))) break;
+        try {
+          const { onto, entries } = await this._gitService.getInteractiveRebaseEntries(oldest, { autosquash: false });
+          const selected = msg.hashes.map((hash) => entries.find((entry) => entry.hash === hash));
+          if (selected.some((entry) => !entry)) {
+            throw new Error("Selected commits must be non-merge commits of the current branch");
+          }
+          if (msg.message === undefined) {
+            this._postMessage({
+              type: "squash-commits-dialog",
+              hashes: msg.hashes,
+              message: selected.map((entry) => entry!.message).join("\n\n"),
+            });
+            break;
+          }
+          // Keep the oldest selected commit in place and fold the others into it.
+          const squashed = new Set(msg.hashes.slice(1));
+          const todo: Array<{ action: string; hash: string; message?: string }> = [];
+          for (const entry of entries) {
+            if (squashed.has(entry.hash)) continue;
+            if (entry.hash === oldest) {
+              todo.push({ action: "pick", hash: entry.hash, message: msg.message });
+              for (const hash of msg.hashes.slice(1)) todo.push({ action: "squash", hash });
+            } else {
+              todo.push({ action: "pick", hash: entry.hash });
+            }
+          }
+          await this._gitService.executeInteractiveRebase(onto, todo);
+          vscode.window.showInformationMessage(`Squashed ${msg.hashes.length} commits`);
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Could not Squash Commits: ${e.message}`);
+        } finally {
+          if (msg.message !== undefined) await this._refreshAfterMutation();
+        }
+        break;
+      }
+
+      case "browse-repo-at-revision": {
+        try {
+          const files = await this._gitService.listFilesAtRevision(msg.hash);
+          const picked = await vscode.window.showQuickPick(files, {
+            title: `Repository at ${msg.hash.substring(0, 8)}`,
+            placeHolder: "Select a file to open",
+            matchOnDescription: true,
+          });
+          if (!picked) break;
+          const uri = GitFileContentProvider.createUri(picked, msg.hash, this._gitService.workspaceRoot);
+          await vscode.window.showTextDocument(uri, { preview: true });
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Show repository at revision failed: ${e.message}`);
+        }
+        break;
+      }
+
+      case "compare-with-local": {
+        try {
+          const files = await this._gitService.compareWithWorkingTree(msg.hash);
+          this._postMessage({
+            type: "compare-commits-loaded",
+            hash1: msg.hash,
+            hash2: "__working__",
+            files,
+          });
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Compare with local failed: ${e.message}`);
+        }
+        break;
+      }
 
       case "cherry-pick-multiple": {
         let picked = 0;
@@ -743,19 +1112,8 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
         break;
 
       case "extract-changes-from-commit": {
-        try {
-          await this._gitService.extractChangesFromCommit(
-            msg.hash,
-            msg.filePaths,
-          );
-          vscode.window.showInformationMessage(
-            `Extracted ${msg.filePaths.length} file(s) from commit ${msg.hash.substring(0, 8)}`,
-          );
+        if (await getFromRevision(this._gitService, msg.hash, msg.filePaths)) {
           await this.refresh();
-        } catch (e: any) {
-          vscode.window.showErrorMessage(
-            `Extract changes failed: ${e.message}`,
-          );
         }
         break;
       }
@@ -970,20 +1328,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
         const targetHash = msg.hash.trim();
         if (targetHash) {
           this._postMessage({ type: "select-commit", hash: targetHash });
-          try {
-            const files = await this._gitService.getCommitFiles(targetHash);
-            const { commits } =
-              await this._gitService.getCommitDetail(targetHash);
-            if (commits.length > 0) {
-              this._postMessage({
-                type: "commit-detail-loaded",
-                commit: commits[0],
-                files,
-              });
-            }
-          } catch (e: any) {
-            vscode.window.showErrorMessage(`Commit not found: ${targetHash}`);
-          }
+
         }
         break;
       }
@@ -1102,8 +1447,9 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       case "new-branch-from-branch":
       case "new-branch-from-commit": {
         const from = msg.from;
+        const fromLabel = /^[0-9a-f]{40,64}$/i.test(from) ? from.substring(0, 8) : from;
         const branchName = await vscode.window.showInputBox({
-          title: `New Branch from '${from}'`,
+          title: `New Branch from '${fromLabel}'`,
           prompt: "Enter new branch name",
           placeHolder: "branch-name",
           validateInput: (v) =>
@@ -1200,12 +1546,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       // ── Stash operations ──
 
       case "fetch-stash-list": {
-        try {
-          const entries = await this._gitService.stashList();
-          this._postMessage({ type: "stash-list-loaded", entries });
-        } catch {
-          this._postMessage({ type: "stash-list-loaded", entries: [] });
-        }
+        await this._postStashList();
         break;
       }
 
@@ -1239,7 +1580,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
 
       case "stash-pop": {
         try {
-          await this._gitService.stashPop(msg.index);
+          await this._gitService.stashPop(msg.index, msg.hash);
           vscode.window.showInformationMessage("Stash popped");
         } catch (e: any) {
           vscode.window.showErrorMessage(`Stash pop failed: ${e.message}`);
@@ -1251,7 +1592,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
 
       case "stash-apply": {
         try {
-          await this._gitService.stashApply(msg.index);
+          await this._gitService.stashApply(msg.index, msg.hash);
           vscode.window.showInformationMessage("Stash applied");
         } catch (e: any) {
           vscode.window.showErrorMessage(`Stash apply failed: ${e.message}`);
@@ -1269,7 +1610,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
         );
         if (confirmSD !== "Drop") break;
         try {
-          await this._gitService.stashDrop(msg.index);
+          await this._gitService.stashDrop(msg.index, msg.hash);
           vscode.window.showInformationMessage("Stash dropped");
           await this.refresh();
         } catch (e: any) {
@@ -1300,6 +1641,8 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
 
       case "uncommit": {
         try {
+          const head = (await this._gitService.git(["rev-parse", "HEAD"])).trim();
+          if (!(await this._ensureCommitEditable(head, "Cannot Undo Commit"))) break;
           await this._gitService.uncommit();
           vscode.window.showInformationMessage(
             "Last commit undone, changes preserved",
@@ -1312,28 +1655,38 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       }
 
       case "reword-commit": {
-        const currentMsg = await this._gitService.getCommitDetail(msg.hash);
-        const currentSubject =
-          currentMsg.commits.length > 0 ? currentMsg.commits[0].subject : "";
-        const newMessage = await vscode.window.showInputBox({
-          title: "Reword Commit Message",
-          prompt: `Enter new message for ${msg.hash.substring(0, 8)}`,
-          value: currentSubject,
-        });
-        if (newMessage !== undefined && newMessage !== currentSubject) {
+        if (!(await this._ensureCommitEditable(msg.hash, "Could not Edit Commit Message"))) break;
+        if (msg.message === undefined) {
           try {
-            await this._gitService.rewordCommit(msg.hash, newMessage);
-            vscode.window.showInformationMessage("Commit message updated");
-            await this.refresh();
+            const { commits } = await this._gitService.getCommitDetail(msg.hash);
+            const commit = commits[0];
+            if (!commit) throw new Error("Commit not found");
+            this._postMessage({
+              type: "reword-dialog",
+              hash: commit.hash,
+              message: [commit.subject, commit.body.trimEnd()].filter((part) => part.trim()).join("\n\n"),
+              author: commit.authorName,
+            });
           } catch (e: any) {
-            vscode.window.showErrorMessage(`Reword failed: ${e.message}`);
+            vscode.window.showErrorMessage("Could not Edit Commit Message", { modal: true, detail: e.message });
           }
+          break;
+        }
+        try {
+          await this._gitService.rewordCommit(msg.hash, msg.message);
+          vscode.window.showInformationMessage("Commit Message Changed");
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Could not Edit Commit Message: ${e.message}`);
+        } finally {
+          await this._refreshAfterMutation();
         }
         break;
       }
 
       case "drop-commit": {
         // Confirmation handled in webview via showDangerConfirmDialog.
+        if (!(await this._ensureCommitsEditable([msg.hash], msg.hash, "Could not Drop Commits"))) break;
+        if (!(await this._confirmDrop(1))) break;
         try {
           await this._gitService.dropCommit(msg.hash);
           vscode.window.showInformationMessage("Commit dropped");
@@ -1345,6 +1698,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       }
 
       case "fixup-commit": {
+        if (!(await this._ensureCommitEditable(msg.hash, "Cannot Create Fixup Commit"))) break;
         try {
           await this._gitService.fixupCommit(msg.hash);
           vscode.window.showInformationMessage(
@@ -1358,6 +1712,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       }
 
       case "squash-commit": {
+        if (!(await this._ensureCommitEditable(msg.hash, "Cannot Create Squash Commit"))) break;
         try {
           await this._gitService.createSquashCommit(msg.hash);
           vscode.window.showInformationMessage(
@@ -1375,11 +1730,9 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       case "cherry-pick-continue": {
         try {
           await this._gitService.cherryPickContinue();
-          vscode.window.showInformationMessage("Cherry-pick continued");
+          await reportSequencerResult(this._gitService, "Cherry-pick");
         } catch (e: any) {
-          vscode.window.showErrorMessage(
-            `Cherry-pick continue failed: ${e.message}`,
-          );
+          await reportSequencerResult(this._gitService, "Cherry-pick", e);
         } finally {
           await this._refreshAfterMutation();
         }
@@ -1402,11 +1755,9 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       case "rebase-continue": {
         try {
           await this._gitService.rebaseContinue();
-          vscode.window.showInformationMessage("Rebase continued");
+          await reportSequencerResult(this._gitService, "Rebase");
         } catch (e: any) {
-          vscode.window.showErrorMessage(
-            `Rebase continue failed: ${e.message}`,
-          );
+          await reportSequencerResult(this._gitService, "Rebase", e);
         } finally {
           await this._refreshAfterMutation();
         }
@@ -1571,7 +1922,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
           );
           const { remote, remoteBranch } = await this._resolvePushTarget(
             currentBranch,
-            currentBranchInfo?.upstream?.split("/")[0],
+            undefined,
             currentBranchInfo?.upstream,
           );
           const setUpstream = !currentBranchInfo?.upstream;
@@ -1783,17 +2134,9 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       // ── Push up to commit ──
 
       case "push-up-to-commit": {
-        // Webview already confirmed (danger severity). No native warning.
-        const remote = await this._resolveRemote(msg.remote);
-        try {
-          await this._gitService.pushUpToCommit(msg.hash, remote);
-          vscode.window.showInformationMessage(
-            `Pushed up to ${msg.hash.substring(0, 8)} on '${remote}'`,
-          );
-          await this.refresh();
-        } catch (e: any) {
-          vscode.window.showErrorMessage(`Push failed: ${e.message}`);
-        }
+        // IntelliJ "Push All up to Here…" opens the Push dialog for the
+        // commits up to the selected one; it never force-pushes by itself.
+        await this.openPushDialog(this._gitService, msg.hash);
         break;
       }
 
@@ -1928,26 +2271,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       // ── Block history ──
 
       case "show-block-history": {
-        try {
-          const { commits } = await this._gitService.getBlockHistory(
-            msg.filePath,
-            msg.startLine,
-            msg.endLine,
-          );
-          GraphBuilder.buildGraph(commits);
-          this._postMessage({
-            type: "file-history-mode",
-            filePath: `${msg.filePath} (L${msg.startLine}-L${msg.endLine})`,
-            historyFilePath: msg.filePath,
-            blockRange: {
-              startLine: msg.startLine,
-              endLine: msg.endLine,
-            },
-            commits,
-          });
-        } catch (e: any) {
-          vscode.window.showErrorMessage(`Block history failed: ${e.message}`);
-        }
+        await this.handleBlockHistory(msg.filePath, msg.startLine, msg.endLine);
         break;
       }
 
@@ -1991,44 +2315,46 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       // ── Interactive Rebase ──
 
       case "fetch-interactive-rebase": {
+        if (!(await this._ensureCommitEditable(msg.hash, "Cannot Start Rebase"))) break;
         try {
-          const entries = await this._gitService.getRebaseEntries(msg.onto);
+          const { onto, entries } = await this._gitService.getInteractiveRebaseEntries(msg.hash);
           this._postMessage({
             type: "interactive-rebase-loaded",
             entries: entries.map((e) => ({
-              action: "pick" as const,
+              action: e.action,
               hash: e.hash,
               shortHash: e.hash.substring(0, 8),
               subject: e.subject,
+              message: e.message,
+              ...(e.overrideMessage ? { overrideMessage: true } : {}),
             })),
-            onto: msg.onto,
+            onto,
+            fromHash: msg.hash,
           });
         } catch (e: any) {
-          vscode.window.showErrorMessage(
-            `Load rebase entries failed: ${e.message}`,
-          );
+          vscode.window.showErrorMessage("Cannot Start Rebase", { modal: true, detail: e.message });
         }
         break;
       }
 
       case "execute-interactive-rebase": {
         try {
-          await this._gitService.executeInteractiveRebase(
-            msg.onto,
-            msg.entries,
-            msg.autosquash,
-          );
+          await this._gitService.executeInteractiveRebase(msg.onto, msg.entries);
           this._postMessage({ type: "interactive-rebase-done", success: true });
-          vscode.window.showInformationMessage("Interactive rebase completed");
+          vscode.window.showInformationMessage("Rebase successful");
         } catch (e: any) {
           this._postMessage({
             type: "interactive-rebase-done",
             success: false,
             error: e.message,
           });
-          vscode.window.showErrorMessage(
-            `Interactive rebase failed: ${e.message}`,
-          );
+          if (await this._gitService.isRebaseInProgress()) {
+            vscode.window.showWarningMessage(
+              `Rebase stopped: ${e.message}`,
+            );
+          } else {
+            vscode.window.showErrorMessage(`Rebase failed: ${e.message}`);
+          }
         } finally {
           await this._refreshAfterMutation();
         }
@@ -2038,31 +2364,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
       // ── Push preview / dialog ──
 
       case "fetch-push-preview": {
-        try {
-          const { remote, remoteBranch } = await this._resolvePushTarget(
-            msg.branch,
-            msg.remote,
-            msg.upstream,
-          );
-          const commits = await this._gitService.getAheadCommits(
-            remote,
-            msg.branch,
-            remoteBranch,
-          );
-          this._postMessage({
-            type: "push-preview-loaded",
-            remote,
-            branch: msg.branch,
-            upstream:
-              msg.upstream ||
-              (remoteBranch !== msg.branch
-                ? `${remote}/${remoteBranch}`
-                : undefined),
-            commits,
-          });
-        } catch (e: any) {
-          vscode.window.showErrorMessage(`Push preview failed: ${e.message}`);
-        }
+        await this._postPushPreview(msg.branch, msg.remote, msg.upstream, msg.upToHash);
         break;
       }
 
@@ -2077,11 +2379,14 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
             remote,
             msg.branch,
             msg.force,
-            msg.setUpstream,
+            msg.setUpstream && !msg.upToHash,
             remoteBranch,
+            msg.upToHash,
           );
           vscode.window.showInformationMessage(
-            `Pushed '${msg.branch}' to '${remote}/${remoteBranch}'`,
+            msg.upToHash
+              ? `Pushed ${msg.upToHash.substring(0, 8)} to '${remote}/${remoteBranch}'`
+              : `Pushed '${msg.branch}' to '${remote}/${remoteBranch}'`,
           );
           await this.refresh();
         } catch (e: any) {
@@ -2462,22 +2767,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
         if (!hash?.trim()) break;
         const targetHash = hash.trim();
         this._postMessage({ type: "select-commit", hash: targetHash });
-        try {
-          const files = await this._gitService.getCommitFiles(targetHash);
-          const { commits } =
-            await this._gitService.getCommitDetail(targetHash);
-          if (commits.length > 0) {
-            this._postMessage({
-              type: "commit-detail-loaded",
-              commit: commits[0],
-              files,
-            });
-          }
-        } catch (e: any) {
-          vscode.window.showErrorMessage(
-            `Commit not found: ${e?.message ?? e}`,
-          );
-        }
+
         break;
       }
 
@@ -2488,6 +2778,8 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
           ignoreFocusOut: true,
         });
         if (!name?.trim()) break;
+        const request = this._requestContext.getStore();
+        if (request && !this._isWorkspaceRequestCurrent(request)) break;
         this._savedFilters.set(name.trim(), msg.filter);
         this._persistSavedFilters();
         this._postMessage({
@@ -2618,6 +2910,7 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
         logGeneration: ++this._logGeneration,
         filterKey,
         loadedCommitCount: null,
+        gitSkip: 0,
       };
       this._activeLogContext = logContext;
     }
@@ -2634,16 +2927,25 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
     const getLog = service.getLog.bind(service);
     this._postMessage({ type: "loading", loading: true });
     try {
-      const { commits, hasMore } = await getLog(filter);
+      const result = await getLog(append ? { ...filter, skip: logContext.gitSkip } : filter);
       if (!isCurrent()) return;
+      const { hasMore } = result;
+      // The hash match shown on the first page may come up again in Git's
+      // text matches later on.
+      const commits = append && logContext.hashMatch
+        ? result.commits.filter((commit) => commit.hash !== logContext.hashMatch)
+        : result.commits;
       GraphBuilder.buildGraph(commits);
       this._postMessage({ type: "git-log-loaded", commits, hasMore, append });
       if (append) {
         logContext.loadedCommitCount =
           (logContext.loadedCommitCount ?? 0) + commits.length;
+        logContext.gitSkip += result.commits.length;
         logContext.appendRequestId = undefined;
       } else {
         logContext.loadedCommitCount = commits.length;
+        logContext.hashMatch = result.hashMatch;
+        logContext.gitSkip = commits.length - (result.hashMatch ? 1 : 0);
       }
     } catch (e: any) {
       if (!isCurrent()) return;
@@ -2692,12 +2994,13 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
     workspaceRequest = this._captureWorkspaceRequest(),
   ): Promise<void> {
     if (!this._isWorkspaceRequestCurrent(workspaceRequest)) return;
+    const generation = ++this._branchSyncGeneration;
     const service = this._gitService;
     const getCurrentBranchSync = service.getCurrentBranchSync.bind(service);
     try {
       const { branch, ahead, behind, upstream } =
         await getCurrentBranchSync();
-      if (!this._isWorkspaceRequestCurrent(workspaceRequest)) return;
+      if (generation !== this._branchSyncGeneration || !this._isWorkspaceRequestCurrent(workspaceRequest)) return;
       this._postMessage({
         type: "branch-sync-loaded",
         branch,
@@ -2711,16 +3014,23 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
   }
 
   private _postMessage(msg: ExtensionToWebviewMessage): void {
+    const request = this._requestContext.getStore();
+    if (request && !this._isWorkspaceRequestCurrent(request)) return;
     const taskService = this._serviceContext.getStore();
-    if (
-      taskService &&
-      taskService.workspaceRoot !==
-        this._getCurrentWorkspaceService().workspaceRoot
-    ) {
-      return;
+    if (taskService) {
+      try {
+        if (taskService.workspaceRoot !== this._getCurrentWorkspaceService().workspaceRoot) return;
+      } catch { return; }
     }
     if (this._view && this._webviewReady) {
       void this._view.webview.postMessage(msg);
+      return;
+    }
+    if (msg.type === "push-preview-loaded") {
+      // Push… / Commit and Push… focus the panel and load the preview at
+      // once: keep only the latest dialog request until the view is ready.
+      this._deferredMessages = this._deferredMessages.filter((deferred) => deferred.type !== msg.type);
+      this._deferredMessages.push(msg);
       return;
     }
     if (
@@ -2736,14 +3046,15 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
     workspaceRequest = this._captureWorkspaceRequest(),
   ): Promise<void> {
     if (!this._isWorkspaceRequestCurrent(workspaceRequest)) return;
+    const generation = ++this._stashGeneration;
     const service = this._gitService;
     const stashList = service.stashList.bind(service);
     try {
       const entries = await stashList();
-      if (!this._isWorkspaceRequestCurrent(workspaceRequest)) return;
+      if (generation !== this._stashGeneration || !this._isWorkspaceRequestCurrent(workspaceRequest)) return;
       this._postMessage({ type: "stash-list-loaded", entries });
     } catch {
-      if (!this._isWorkspaceRequestCurrent(workspaceRequest)) return;
+      if (generation !== this._stashGeneration || !this._isWorkspaceRequestCurrent(workspaceRequest)) return;
       this._postMessage({ type: "stash-list-loaded", entries: [] });
     }
   }

@@ -5,6 +5,8 @@ const showErrorMessage = vi.fn();
 const showInformationMessage = vi.fn();
 const showWarningMessage = vi.fn();
 const withProgress = vi.fn(async (_options, task) => task());
+const showTextDocument = vi.fn();
+const textDocuments: any[] = [];
 
 vi.mock("vscode", () => ({
   window: {
@@ -12,9 +14,14 @@ vi.mock("vscode", () => ({
     showInformationMessage,
     showWarningMessage,
     withProgress,
+    showTextDocument,
   },
   commands: {
     executeCommand,
+  },
+  workspace: {
+    getConfiguration: () => ({ get: (_key: string, fallback: unknown) => fallback }),
+    textDocuments,
   },
   ProgressLocation: {
     Notification: 15,
@@ -59,6 +66,8 @@ function createGitService() {
     stashPop: vi.fn().mockResolvedValue(undefined),
     updateTrackingBranch: vi.fn().mockResolvedValue(undefined),
     getRemotes: vi.fn().mockResolvedValue(["origin"]),
+    getConfiguredPushRemote: vi.fn().mockResolvedValue(undefined),
+    getAheadCommits: vi.fn().mockResolvedValue([]),
     pushBranch: vi.fn().mockResolvedValue(undefined),
     resetBranchToRemote: vi.fn().mockResolvedValue(undefined),
   } as any;
@@ -91,9 +100,11 @@ function commit(hash: string, subject = hash) {
 
 function createWebviewView() {
   const postMessage = vi.fn();
-  let onMessage: ((msg: any) => void) | undefined;
+  let onMessage: ((msg: any) => void | Promise<void>) | undefined;
+  let onDispose: (() => void) | undefined;
   return {
     view: {
+      onDidDispose: (handler: () => void) => { onDispose = handler; return { dispose() {} }; },
       webview: {
         options: {},
         html: "",
@@ -106,13 +117,12 @@ function createWebviewView() {
       },
     } as any,
     postMessage,
+    dispose: () => onDispose?.(),
     async dispatch(msg: any) {
       if (!onMessage) {
         throw new Error("Webview handler not registered");
       }
-      onMessage(msg);
-      await Promise.resolve();
-      await Promise.resolve();
+      await onMessage(msg);
     },
   };
 }
@@ -531,5 +541,388 @@ describe("GitLogPanelProvider", () => {
       "release/1.x",
       "feature/local",
     );
+  });
+});
+
+async function providerFixture() {
+  const { GitLogPanelProvider } = await import("../providers/GitLogPanelProvider");
+  const serviceA = createGitService();
+  const serviceB = createGitService();
+  serviceA.workspaceRoot = "/repo-a";
+  serviceB.workspaceRoot = "/repo-b";
+  let active = serviceA;
+  const webview = createWebviewView();
+  const provider = new GitLogPanelProvider({ fsPath: "/extension" } as any, serviceA, () => active);
+  provider.resolveWebviewView(webview.view, {} as any, {} as any);
+  await webview.dispatch({ type: "webview-ready" });
+  webview.postMessage.mockClear();
+  return { provider, serviceA, serviceB, webview, switchTo: (service: any) => { active = service; } };
+}
+
+describe("Git Log asynchronous boundaries", () => {
+  it("rejects an action from the previously displayed repository before executing Git", async () => {
+    const { provider, serviceA, serviceB, webview, switchTo } = await providerFixture();
+    switchTo(serviceB);
+    await (provider as any)._handleMessage({ type: "cherry-pick", hash: "a", workspaceRoot: "/repo-a", repositoryGeneration: 1 }).catch(() => {});
+    expect(serviceA.cherryPick).not.toHaveBeenCalled();
+    expect(serviceB.cherryPick).not.toHaveBeenCalled();
+    expect(webview.postMessage).toHaveBeenCalledWith({ type: "git-log-repository-changed", workspaceRoot: "/repo-b", generation: 2 });
+  });
+
+  it("a mutation finishing in A does not switch the displayed B repository back to A", async () => {
+    const { provider, serviceA, serviceB, webview, switchTo } = await providerFixture();
+    const pending = deferredPromise();
+    serviceA.cherryPick.mockReturnValueOnce(pending.promise);
+    const mutation = webview.dispatch({ type: "cherry-pick", hash: "a" });
+    await Promise.resolve();
+    switchTo(serviceB);
+    await provider.refresh();
+    const generation = (provider as any)._workspaceGeneration;
+    webview.postMessage.mockClear();
+    pending.resolve();
+    await mutation;
+    expect((provider as any)._activeWorkspaceRoot).toBe("/repo-b");
+    expect((provider as any)._workspaceGeneration).toBe(generation);
+    expect(webview.postMessage).not.toHaveBeenCalled();
+  });
+
+  it("drops a late A response after A → B → A", async () => {
+    const { provider, serviceA, serviceB, webview, switchTo } = await providerFixture();
+    const pending = deferredPromise<any>();
+    serviceA.getRemoteUrls.mockReturnValueOnce(pending.promise);
+    const load = webview.dispatch({ type: "fetch-remotes" });
+    switchTo(serviceB);
+    await provider.refresh();
+    switchTo(serviceA);
+    await provider.refresh();
+    webview.postMessage.mockClear();
+    pending.resolve([{ name: "stale" }]);
+    await load;
+    expect(webview.postMessage).not.toHaveBeenCalled();
+  });
+
+  it("a replaced/disposed webview cannot receive old responses or dispatch operations", async () => {
+    const { provider, serviceA, webview } = await providerFixture();
+    const pending = deferredPromise<any>();
+    serviceA.getRemoteUrls.mockReturnValueOnce(pending.promise);
+    const load = webview.dispatch({ type: "fetch-remotes" });
+    const replacement = createWebviewView();
+    provider.resolveWebviewView(replacement.view, {} as any, {} as any);
+    await replacement.dispatch({ type: "webview-ready" });
+    replacement.postMessage.mockClear();
+    pending.resolve([{ name: "stale" }]);
+    await load;
+    await webview.dispatch({ type: "cherry-pick", hash: "stale" });
+    webview.dispose();
+    expect(replacement.postMessage).not.toHaveBeenCalled();
+    expect(serviceA.cherryPick).not.toHaveBeenCalled();
+    expect((provider as any)._view).toBe(replacement.view);
+    replacement.dispose();
+    await replacement.dispatch({ type: "cherry-pick", hash: "disposed" });
+    expect(serviceA.cherryPick).not.toHaveBeenCalled();
+  });
+
+  it("entering file history cancels the older normal log snapshot", async () => {
+    const { provider, serviceA, webview } = await providerFixture();
+    const pending = deferredPromise<any>();
+    serviceA.getLog.mockReturnValueOnce(pending.promise);
+    serviceA.getFileLog = vi.fn().mockResolvedValue({ commits: [commit("history")] });
+    const log = webview.dispatch({ type: "fetch-log", filter: {} });
+    await provider.showFileHistory("file.ts");
+    pending.resolve({ commits: [commit("stale-log")], hasMore: false });
+    await log;
+    expect(webview.postMessage.mock.calls.map(([m]) => m).filter((m) => m.type === "git-log-loaded")).toEqual([]);
+    expect(webview.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: "file-history-mode", filePath: "file.ts" }));
+  });
+
+  it("leaving block history rejects its late snapshot and restores normal refreshes", async () => {
+    const { provider, serviceA, webview } = await providerFixture();
+    const pending = deferredPromise<any>();
+    serviceA.getBlockHistory = vi.fn().mockReturnValue(pending.promise);
+    const history = provider.handleBlockHistory("file.ts", 1, 3);
+    expect((provider as any)._fileHistoryMode).toBe(true);
+    await webview.dispatch({ type: "fetch-log", filter: {} });
+    pending.resolve({ commits: [commit("stale-history")] });
+    await history;
+    expect((provider as any)._fileHistoryMode).toBe(false);
+    expect(webview.postMessage.mock.calls.map(([m]) => m).filter((m) => m.type === "file-history-mode")).toEqual([]);
+  });
+
+  it("failed history restores refresh liveness and reports the failure", async () => {
+    const { provider, serviceA, webview } = await providerFixture();
+    serviceA.getFileLog = vi.fn().mockRejectedValue(new Error("missing path"));
+    await provider.showFileHistory("missing.ts");
+    expect((provider as any)._fileHistoryMode).toBe(false);
+    expect(webview.postMessage).toHaveBeenCalledWith({ type: "error", message: "History failed: missing path" });
+    serviceA.getLog.mockClear();
+    await provider.refresh();
+    expect(serviceA.getLog).toHaveBeenCalled();
+  });
+
+  it("correlates detail failure and delegates hash navigation to one webview request", async () => {
+    const { serviceA, webview } = await providerFixture();
+    serviceA.getCommitFiles = vi.fn().mockRejectedValue(new Error("bad object"));
+    await webview.dispatch({ type: "fetch-commit-detail", hash: "abcdef", requestId: 8 });
+    expect(webview.postMessage).toHaveBeenCalledWith({ type: "commit-detail-error", hash: "abcdef", requestId: 8, message: "bad object" });
+    serviceA.getCommitFiles.mockClear();
+    await webview.dispatch({ type: "go-to-hash", hash: "abcdef" });
+    expect(webview.postMessage).toHaveBeenCalledWith({ type: "select-commit", hash: "abcdef" });
+    expect(serviceA.getCommitFiles).not.toHaveBeenCalled();
+  });
+
+  it("keeps the displayed stash hash through the queue", async () => {
+    const { serviceA, webview } = await providerFixture();
+    await webview.dispatch({ type: "stash-pop", index: 0, hash: "shown-stash" });
+    expect(serviceA.stashPop).toHaveBeenCalledWith(0, "shown-stash");
+  });
+  it("old external history/navigation requests do not consume the next repository handshake", async () => {
+    const { provider, serviceA, serviceB, webview, switchTo } = await providerFixture();
+    serviceA.getFileLog = vi.fn();
+    switchTo(serviceB);
+    await provider.showFileHistory("stale.ts", serviceA);
+    await provider.selectCommit("stale-hash", serviceA);
+    expect(serviceA.getFileLog).not.toHaveBeenCalled();
+    expect((provider as any)._activeWorkspaceRoot).toBe("/repo-a");
+    expect(webview.postMessage).not.toHaveBeenCalled();
+    await provider.refresh();
+    expect(webview.postMessage).toHaveBeenCalledWith({ type: "git-log-repository-changed", workspaceRoot: "/repo-b", generation: 2 });
+  });
+
+  it("a watcher refresh after the final workspace closes resolves without unhandled rejection", async () => {
+    const { GitLogPanelProvider } = await import("../providers/GitLogPanelProvider");
+    const service = createGitService();
+    let removed = false;
+    const provider = new GitLogPanelProvider({ fsPath: "/extension" } as any, service, () => {
+      if (removed) throw new Error("No workspace folder");
+      return service;
+    });
+    removed = true;
+    await expect(provider.refresh()).resolves.toBeUndefined();
+    expect(service.getLog).not.toHaveBeenCalled();
+  });
+
+  it("file history requested before the view resolves is shown once it is ready", async () => {
+    // The focus command can return before VS Code resolves the webview view.
+    const { GitLogPanelProvider } = await import("../providers/GitLogPanelProvider");
+    const service = createGitService();
+    const pending = deferredPromise<any>();
+    service.getFileLog = vi.fn().mockReturnValue(pending.promise);
+    const provider = new GitLogPanelProvider({ fsPath: "/extension" } as any, service, () => service);
+    const history = provider.showFileHistory("file.ts", service);
+    const webview = createWebviewView();
+    provider.resolveWebviewView(webview.view, {} as any, {} as any);
+    pending.resolve({ commits: [commit("h1")] });
+    await history;
+    await webview.dispatch({ type: "webview-ready" });
+    expect(webview.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: "file-history-mode", filePath: "file.ts" }));
+    expect(service.getLog).not.toHaveBeenCalled();
+  });
+
+  it("history from another repository also reloads that repository's refs", async () => {
+    const { provider, serviceB, webview, switchTo } = await providerFixture();
+    serviceB.getFileLog = vi.fn().mockResolvedValue({ commits: [commit("h")] });
+    switchTo(serviceB);
+    await provider.showFileHistory("file.ts", serviceB);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(webview.postMessage).toHaveBeenCalledWith({ type: "git-log-repository-changed", workspaceRoot: "/repo-b", generation: 2 });
+    expect(serviceB.getBranches).toHaveBeenCalled();
+    expect(serviceB.stashList).toHaveBeenCalled();
+    expect(serviceB.getLog).not.toHaveBeenCalled();
+    expect(webview.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: "file-history-mode", filePath: "file.ts" }));
+  });
+
+  it("a repository switch detected inside an older request still reaches the webview", async () => {
+    const { provider, serviceA, serviceB, webview, switchTo } = await providerFixture();
+    const pending = deferredPromise();
+    serviceA.fetch = vi.fn().mockReturnValue(pending.promise);
+    const fetch = webview.dispatch({ type: "quick-fetch", workspaceRoot: "/repo-a", repositoryGeneration: 1 });
+    await Promise.resolve();
+    switchTo(serviceB);
+    await provider.refresh();
+    webview.postMessage.mockClear();
+    switchTo(serviceA);
+    pending.resolve();
+    await fetch;
+    expect((provider as any)._workspaceGeneration).toBe(3);
+    expect(webview.postMessage).toHaveBeenCalledWith({ type: "git-log-repository-changed", workspaceRoot: "/repo-a", generation: 3 });
+  });
+
+});
+
+describe("Git Log review regressions", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  async function readyProvider(gitService = createGitService()) {
+    const { GitLogPanelProvider } = await import("../providers/GitLogPanelProvider");
+    const webview = createWebviewView();
+    const provider = new GitLogPanelProvider({ fsPath: "/extension" } as any, gitService);
+    provider.resolveWebviewView(webview.view, {} as any, {} as any);
+    await webview.dispatch({ type: "webview-ready" });
+    webview.postMessage.mockClear();
+    return { provider, gitService, webview };
+  }
+
+  function posted(webview: ReturnType<typeof createWebviewView>, type: string) {
+    return webview.postMessage.mock.calls.map(([message]) => message).filter((message) => message.type === type);
+  }
+
+  it("keeps a Push dialog requested before the webview is ready", async () => {
+    const { GitLogPanelProvider } = await import("../providers/GitLogPanelProvider");
+    const gitService = createGitService();
+    gitService.getBranches.mockResolvedValue({
+      branches: [{ name: "main", remote: false, upstream: "origin/main" }],
+      tags: [],
+      current: "main",
+    });
+    const webview = createWebviewView();
+    const provider = new GitLogPanelProvider({ fsPath: "/extension" } as any, gitService);
+    provider.resolveWebviewView(webview.view, {} as any, {} as any);
+
+    await provider.openPushDialog(gitService);
+    expect(posted(webview, "push-preview-loaded")).toHaveLength(0);
+
+    await webview.dispatch({ type: "webview-ready" });
+    expect(posted(webview, "push-preview-loaded")).toEqual([
+      expect.objectContaining({ remote: "origin", branch: "main" }),
+    ]);
+  });
+
+  it("previews the push to branch.<name>.pushRemote of a fork setup", async () => {
+    const { provider, gitService, webview } = await readyProvider();
+    gitService.getRemotes.mockResolvedValue(["origin", "upstream"]);
+    gitService.getConfiguredPushRemote.mockResolvedValue("origin");
+    gitService.getBranches.mockResolvedValue({
+      branches: [{ name: "main", remote: false, upstream: "upstream/main" }],
+      tags: [],
+      current: "main",
+    });
+
+    await provider.openPushDialog(gitService);
+
+    expect(gitService.getAheadCommits).toHaveBeenCalledWith("origin", "main", "main", undefined);
+    expect(posted(webview, "push-preview-loaded")[0]).toMatchObject({
+      remote: "origin", branch: "main", remoteBranch: "main", upstream: "upstream/main",
+    });
+  });
+
+  it("refuses to drop commits across a merge instead of linearizing it", async () => {
+    const gitService = createGitService();
+    gitService.checkHeadLinearHistory = vi.fn().mockResolvedValue("Commit abc has 2 parents");
+    gitService.findProtectedRemoteBranchContaining = vi.fn().mockResolvedValue(undefined);
+    gitService.getInteractiveRebaseEntries = vi.fn();
+    gitService.executeInteractiveRebase = vi.fn();
+    const { provider } = await readyProvider(gitService);
+
+    await (provider as any)._handleMessage({ type: "drop-commits", hashes: ["old1", "new2"] });
+    await (provider as any)._handleMessage({ type: "squash-commits", hashes: ["old1", "new2"] });
+    await (provider as any)._handleMessage({ type: "drop-commit", hash: "old1" });
+
+    expect(gitService.checkHeadLinearHistory).toHaveBeenCalledWith(["old1", "new2"]);
+    expect(gitService.checkHeadLinearHistory).toHaveBeenCalledWith(["old1"]);
+    expect(gitService.executeInteractiveRebase).not.toHaveBeenCalled();
+    expect(showErrorMessage).toHaveBeenCalledWith("Could not Drop Commits", {
+      modal: true,
+      detail: "Commit abc has 2 parents",
+    });
+    expect(showErrorMessage).toHaveBeenCalledWith("Could not Squash Commits", {
+      modal: true,
+      detail: "Commit abc has 2 parents",
+    });
+    // IntelliJ asks for confirmation only once the commits can be dropped.
+    expect(showWarningMessage).not.toHaveBeenCalled();
+  });
+
+  it("confirms a drop after the checks and drops only on OK", async () => {
+    const gitService = createGitService();
+    gitService.checkHeadLinearHistory = vi.fn().mockResolvedValue(undefined);
+    gitService.findProtectedRemoteBranchContaining = vi.fn().mockResolvedValue(undefined);
+    gitService.getCurrentBranch = vi.fn().mockResolvedValue("work");
+    gitService.dropCommit = vi.fn().mockResolvedValue(undefined);
+    const { provider } = await readyProvider(gitService);
+
+    showWarningMessage.mockResolvedValueOnce(undefined);
+    await (provider as any)._handleMessage({ type: "drop-commit", hash: "abc" });
+    expect(showWarningMessage).toHaveBeenCalledWith(
+      "Drop Commit",
+      { modal: true, detail: "Do you want to drop 1 commit from the work branch?" },
+      "OK",
+    );
+    expect(gitService.dropCommit).not.toHaveBeenCalled();
+
+    showWarningMessage.mockResolvedValueOnce("OK");
+    await (provider as any)._handleMessage({ type: "drop-commit", hash: "abc" });
+    expect(gitService.dropCommit).toHaveBeenCalledWith("abc");
+  });
+
+  it("asks before Get from Revision overwrites a locally modified file", async () => {
+    const gitService = createGitService();
+    gitService.getLocallyModifiedPaths = vi.fn().mockResolvedValue(["f.txt"]);
+    gitService.extractChangesFromCommit = vi.fn().mockResolvedValue(undefined);
+    const { provider } = await readyProvider(gitService);
+
+    showWarningMessage.mockResolvedValueOnce(undefined);
+    await (provider as any)._handleMessage({ type: "extract-changes-from-commit", hash: "abc", filePaths: ["f.txt"] });
+    expect(showWarningMessage).toHaveBeenCalledWith(
+      "Get Revision",
+      { modal: true, detail: "File f.txt has been locally modified." },
+      "Overwrite Modified File",
+    );
+    expect(gitService.extractChangesFromCommit).not.toHaveBeenCalled();
+
+    showWarningMessage.mockResolvedValueOnce("Overwrite Modified File");
+    await (provider as any)._handleMessage({ type: "extract-changes-from-commit", hash: "abc", filePaths: ["f.txt"] });
+    expect(gitService.extractChangesFromCommit).toHaveBeenCalledWith("abc", ["f.txt"]);
+  });
+
+  it("reloads an unsaved editor once Get from Revision overwrote its file", async () => {
+    const gitService = createGitService();
+    gitService.getLocallyModifiedPaths = vi.fn().mockResolvedValue([]);
+    gitService.extractChangesFromCommit = vi.fn().mockResolvedValue(undefined);
+    const document = { isDirty: true, isClosed: false, uri: { scheme: "file", fsPath: "/repo/src/a.ts" } };
+    textDocuments.push(document);
+    try {
+      const { provider } = await readyProvider(gitService);
+      showWarningMessage.mockResolvedValueOnce("Overwrite Modified File");
+
+      await (provider as any)._handleMessage({ type: "extract-changes-from-commit", hash: "abc", filePaths: ["src/a.ts"] });
+
+      expect(showWarningMessage).toHaveBeenCalledWith(
+        "Get Revision",
+        { modal: true, detail: "File src/a.ts has been locally modified." },
+        "Overwrite Modified File",
+      );
+      expect(showTextDocument).toHaveBeenCalledWith(document, { preview: false });
+      expect(executeCommand).toHaveBeenCalledWith("workbench.action.files.revert");
+    } finally {
+      textDocuments.length = 0;
+    }
+  });
+
+  it("pages a hash search by Git's cursor, not by the displayed count", async () => {
+    const { provider, gitService, webview } = await readyProvider();
+    gitService.getLog.mockResolvedValueOnce({
+      commits: [commit("text-1"), commit("hash-match"), commit("text-2")],
+      hasMore: true,
+      hashMatch: "hash-match",
+    });
+    await (provider as any)._handleMessage({ type: "fetch-log", filter: { text: "abcd123" } });
+
+    gitService.getLog.mockResolvedValueOnce({
+      commits: [commit("text-3"), commit("hash-match")],
+      hasMore: false,
+    });
+    await (provider as any)._handleMessage({
+      type: "fetch-more-log",
+      filter: { text: "abcd123" },
+      offset: 3,
+    });
+
+    expect(gitService.getLog).toHaveBeenLastCalledWith(
+      expect.objectContaining({ text: "abcd123", skip: 2 }),
+    );
+    const appended = posted(webview, "git-log-loaded").find((message) => message.append);
+    expect(appended.commits.map((c: any) => c.hash)).toEqual(["text-3"]);
   });
 });

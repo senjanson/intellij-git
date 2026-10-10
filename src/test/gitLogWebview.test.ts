@@ -38,7 +38,7 @@ describe("Git Log webview regressions", () => {
     expect(menu).toContain('type: "copy-to-clipboard"');
     expect(menu).toContain("selectCommit(hash)");
     expect(menu).toContain("openCommitFirstDiff(hash)");
-    expect(menu).toContain("openCommitFirstDiffWithLocal(hash)");
+    expect(menu).toContain('type: "compare-with-local"');
 
     for (const mainLogOnlyAction of [
       "Cherry-Pick",
@@ -65,6 +65,8 @@ describe("Git Log webview regressions", () => {
       "fetch-branches-containing",
       "open-diff",
       "diff-with-local",
+      "compare-with-local",
+      "extract-changes-from-commit",
     ]) {
       expect(compareProviderSource).toContain(`case "${messageType}"`);
     }

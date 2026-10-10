@@ -2608,3 +2608,228 @@ body.vscode-high-contrast-light {
   --ig-sel-fg: var(--vscode-list-activeSelectionForeground, #ffffff);
   --ig-hover: var(--vscode-list-hoverBackground, transparent);
 }
+
+/* ── IntelliJ FileStatus colors (staging tree) ───────────────── */
+/* Classic IntelliJ values: MODIFIED, ADDED, DELETED, UNKNOWN (untracked),
+   IGNORED, MERGED_WITH_CONFLICTS. Renamed/copied entries are MODIFIED. */
+:root,
+body.vscode-dark {
+  --ig-status-modified: #6897bb;
+  --ig-status-added: #629755;
+  --ig-status-deleted: #6c6c6c;
+  --ig-status-unknown: #d1675a;
+  --ig-status-ignored: #848504;
+  --ig-status-conflict: #d5756c;
+}
+
+body.vscode-light {
+  --ig-status-modified: #0032a0;
+  --ig-status-added: #0a7700;
+  --ig-status-deleted: #6c6c6c;
+  --ig-status-unknown: #993300;
+  --ig-status-ignored: #727238;
+  --ig-status-conflict: #ff0000;
+}
+
+.status-modified .file-basename,
+.status-renamed .file-basename,
+.status-copied .file-basename,
+.status-modified .file-status-icon,
+.status-renamed .file-status-icon,
+.status-copied .file-status-icon {
+  color: var(--ig-status-modified);
+}
+
+.status-added .file-basename,
+.status-added .file-status-icon {
+  color: var(--ig-status-added);
+}
+
+.status-untracked .file-basename,
+.status-untracked .file-status-icon {
+  color: var(--ig-status-unknown);
+}
+
+.status-deleted .file-basename,
+.status-deleted .file-status-icon,
+.file-status-deleted .file-basename {
+  color: var(--ig-status-deleted);
+  text-decoration: none;
+}
+
+.status-conflicted .file-basename,
+.status-conflicted .file-status-icon {
+  color: var(--ig-status-conflict);
+}
+
+.ignored-file-item,
+.ignored-file-item .file-basename {
+  color: var(--ig-status-ignored);
+}
+
+.file-item.selected .file-basename {
+  color: var(--ig-sel-fg);
+}
+
+/* ── Hover stage / unstage / merge icons (HoverChangesTree) ─── */
+.stage-op-btn {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  margin-left: auto;
+  padding: 0;
+  background: transparent;
+  color: var(--ig-fg-muted);
+  border: none;
+  border-radius: 3px;
+  cursor: pointer;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.stage-op-btn:hover {
+  background: var(--ig-hover);
+  color: var(--ig-fg);
+}
+
+.stage-op-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.file-item:hover .stage-op-btn,
+.file-item:focus-within .stage-op-btn,
+.file-item.selected .stage-op-btn,
+.stage-root-header:hover .stage-op-btn,
+.stage-root-header:focus-within .stage-op-btn,
+.dir-group-header:hover .stage-op-btn,
+.dir-group-header:focus-within .stage-op-btn {
+  display: inline-flex;
+}
+
+.file-actions {
+  display: inline-flex;
+  margin-left: auto;
+}
+
+/* ── Conflicts dialog ────────────────────────────────────────── */
+.conflicts-dialog {
+  width: min(520px, calc(100vw - 24px));
+  min-width: 0;
+}
+
+.conflicts-body {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+}
+
+.conflicts-list {
+  flex: 1;
+  min-width: 0;
+  max-height: 50vh;
+  overflow-y: auto;
+  border: 1px solid var(--ig-border-soft);
+  border-radius: 4px;
+  background: var(--ig-bg);
+  outline: none;
+}
+
+.conflicts-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  height: 22px;
+  padding: 0 8px;
+  line-height: 22px;
+  cursor: pointer;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.conflicts-row:hover {
+  background: var(--ig-hover);
+}
+
+.conflicts-row.selected {
+  background: var(--ig-sel-bg);
+  color: var(--ig-sel-fg);
+}
+
+.conflicts-name {
+  color: var(--ig-status-conflict);
+}
+
+.conflicts-row.selected .conflicts-name,
+.conflicts-row.selected .conflicts-dir {
+  color: inherit;
+}
+
+.conflicts-dir {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--ig-fg-dim);
+  font-size: 11px;
+}
+
+.conflicts-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+@media (max-width: 420px) {
+  .conflicts-body {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .conflicts-actions {
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+}
+
+/* ── Amend checkbox and commit options (IntelliJ commit panel) ─ */
+.commit-amend-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: 10px;
+  color: var(--ig-fg);
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.commit-amend-toggle input {
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  accent-color: var(--ig-accent);
+}
+
+.commit-option-author-row {
+  padding-left: 14px;
+}
+
+.commit-option-author-row input {
+  width: min(260px, calc(100vw - 40px));
+  max-width: 100%;
+  height: 24px;
+  padding: 0 6px;
+  color: var(--ig-fg);
+  background: var(--ig-bg);
+  border: 1px solid var(--ig-border);
+  border-radius: 3px;
+  font-family: var(--ig-font-ui);
+  font-size: 11.5px;
+  outline: none;
+}
+
+.commit-option-author-row input:focus {
+  border-color: var(--ig-accent);
+}

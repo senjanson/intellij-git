@@ -55,7 +55,8 @@ export class GitServiceManager {
     }
     const activeUri = vscode.window.activeTextEditor?.document.uri;
     if (activeUri) {
-      return vscode.workspace.getWorkspaceFolder(activeUri)?.uri.fsPath;
+      const activeRoot = vscode.workspace.getWorkspaceFolder(activeUri)?.uri.fsPath;
+      if (activeRoot) return activeRoot;
     }
     return this.getAllWorkspaceRoots()[0];
   }
@@ -81,6 +82,13 @@ export class GitServiceManager {
       this._services.set(workspaceRoot, service);
     }
     return service;
+  }
+
+  /** UI refreshes must follow the current workspace, outside a pinned command. */
+  getActiveGitService(): GitService {
+    const root = this.resolveWorkspaceRoot();
+    if (!root) throw new Error("No workspace folder is available for IntelliJ Git.");
+    return this.getGitServiceByRoot(root);
   }
 }
 

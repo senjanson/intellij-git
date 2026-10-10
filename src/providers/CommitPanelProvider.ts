@@ -2,12 +2,22 @@ import * as vscode from "vscode";
 import * as path from "path";
 import * as fs from "fs";
 import { AsyncLocalStorage } from "async_hooks";
-import { GitService } from "../git/GitService";
+import { GitService, literalPathspecs } from "../git/GitService";
 import { ShelfManager } from "../git/ShelfManager";
 import { ChangelistManager } from "../git/ChangelistManager";
 import { GitFileContentProvider } from "./GitFileContentProvider";
+import { reportSequencerResult } from "./sequencerNotifications";
 import { getNonce } from "../utils/nonce";
 import { WebviewToExtensionMessage, ExtensionToWebviewMessage } from "../types";
+
+/**
+ * Result file of a merge editor tab. Its input type (TabInputTextMerge) is
+ * still a proposed API, but the object carries base/input1/input2/result.
+ */
+function mergeResultOf(tab: vscode.Tab | undefined): vscode.Uri | undefined {
+  const input = tab?.input as { input1?: unknown; result?: unknown } | undefined;
+  return input?.input1 && input.result instanceof vscode.Uri ? input.result : undefined;
+}
 
 export class CommitPanelProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = "intellijGit.commitPanel";
@@ -15,12 +25,19 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
   private _shelfManager?: ShelfManager;
   private _changelistManager?: ChangelistManager;
   private _managerWorkspaceRoot?: string;
-  private readonly _gitServiceContext = new AsyncLocalStorage<GitService>();
+  private readonly _gitServiceContext = new AsyncLocalStorage<{
+    service: GitService;
+    view?: vscode.WebviewView;
+    generation: number;
+  }>();
+  private _displayedRoot?: string;
+  private _repositoryGeneration = 0;
   private readonly _fallbackGitService: GitService;
   private readonly _resolveGitService: () => GitService;
   // Serializes git-mutating operations so parallel messages never race on
   // `.git/index.lock`. Each enqueued task runs strictly after the previous.
   private _gitOpChain: Promise<void> = Promise.resolve();
+  private _openPushDialog?: (service: GitService) => Promise<void>;
 
   constructor(
     private readonly _extensionUri: vscode.Uri,
@@ -31,8 +48,13 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
     this._resolveGitService = resolveGitService ?? (() => gitService);
   }
 
+  /** IntelliJ's "Commit and Push…" commits, then shows the Push dialog. */
+  setPushDialogOpener(opener: (service: GitService) => Promise<void>): void {
+    this._openPushDialog = opener;
+  }
+
   private get _gitService(): GitService {
-    return this._gitServiceContext.getStore() ?? this._fallbackGitService;
+    return this._gitServiceContext.getStore()?.service ?? this._fallbackGitService;
   }
 
   private async _runWithResolvedGitService<T>(
@@ -42,7 +64,36 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       return task();
     }
     const gitService = this._resolveGitService();
-    return this._gitServiceContext.run(gitService, task);
+    if (this._displayedRoot !== gitService.workspaceRoot) {
+      this._displayedRoot = gitService.workspaceRoot;
+      this._repositoryGeneration++;
+      this._postMessage({
+        type: "commit-repository-changed",
+        workspaceRoot: gitService.workspaceRoot,
+        generation: this._repositoryGeneration,
+      });
+    }
+    return this._gitServiceContext.run(
+      {
+        service: gitService,
+        view: this._view,
+        generation: this._repositoryGeneration,
+      },
+      task,
+    );
+  }
+
+  private _isCurrentContext(): boolean {
+    const context = this._gitServiceContext.getStore();
+    if (!context) return true;
+    // The generation identifies the repository the webview displays. Comparing
+    // with the resolved repository instead would drop completion messages when
+    // the preferred root changes without a panel switch, leaving the webview
+    // busy with no repository reset to unlock it.
+    return (
+      context.view === this._view &&
+      context.generation === this._repositoryGeneration
+    );
   }
 
   private _enqueueGitOp<T>(task: () => Promise<T>): Promise<T> {
@@ -85,6 +136,10 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
     _token: vscode.CancellationToken,
   ): void {
     this._view = webviewView;
+    this._repositoryGeneration++;
+    // A re-created webview must receive the repository identity again, even
+    // when it resolves to the same workspace folder.
+    this._displayedRoot = undefined;
 
     webviewView.webview.options = {
       enableScripts: true,
@@ -96,9 +151,10 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
     };
 
     webviewView.webview.html = this._getHtml(webviewView.webview);
-    webviewView.webview.onDidReceiveMessage(
+    const subscription = webviewView.webview.onDidReceiveMessage(
       (msg: WebviewToExtensionMessage) => {
-        this._handleMessage(msg).catch((e) => {
+        if (this._view !== webviewView) return;
+        return this._handleMessage(msg).catch((e) => {
           console.error(
             "[IntelliJ Git] CommitPanel message handler error:",
             (msg as any)?.type,
@@ -110,6 +166,12 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         });
       },
     );
+    webviewView.onDidDispose(() => {
+      subscription.dispose();
+      if (this._view !== webviewView) return;
+      this._view = undefined;
+      this._disposeMergeWatchers();
+    });
   }
 
   async refresh(): Promise<void> {
@@ -120,9 +182,29 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
   }
 
   private async _handleMessage(msg: WebviewToExtensionMessage): Promise<void> {
-    await this._runWithResolvedGitService(() =>
-      this._handleMessageForService(msg),
-    );
+    await this._runWithResolvedGitService(async () => {
+      if (
+        (msg.workspaceRoot !== undefined &&
+          msg.workspaceRoot !== this._gitService.workspaceRoot) ||
+        (msg.repositoryGeneration !== undefined &&
+          msg.repositoryGeneration !== this._repositoryGeneration)
+      ) {
+        if (
+          !msg.type.startsWith("fetch-") &&
+          // Read-only; also re-requested automatically after status snapshots.
+          msg.type !== "get-file-diff" &&
+          msg.type !== "webview-ready" &&
+          msg.type !== "webview-focus" &&
+          msg.type !== "refresh"
+        ) {
+          throw new Error(
+            "The active repository changed. Please retry the action in the current repository.",
+          );
+        }
+        return;
+      }
+      await this._handleMessageForService(msg);
+    });
   }
 
   private async _handleMessageForService(
@@ -132,7 +214,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
     switch (msg.type) {
       case "webview-ready":
       case "fetch-status":
-        await this._loadStatus();
+        await this._enqueueGitOp(() => this._loadStatus());
         break;
 
       case "refresh":
@@ -150,41 +232,41 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       }
 
       case "stage-file":
-        await this._enqueueGitOp(async () => {
-          try {
-            await this._gitService.stageFile(msg.path);
-          } finally {
-            await this._refreshState();
-          }
-        });
-        break;
-
       case "unstage-file":
-        await this._enqueueGitOp(async () => {
-          try {
-            await this._gitService.unstageFile(msg.path);
-          } finally {
-            await this._refreshState();
-          }
-        });
-        break;
-
       case "stage-files":
-        await this._enqueueGitOp(async () => {
-          try {
-            await this._gitService.stageFiles(msg.paths);
-          } finally {
-            await this._refreshState();
-          }
-        });
-        break;
-
       case "unstage-files":
         await this._enqueueGitOp(async () => {
+          let error: string | undefined;
           try {
-            await this._gitService.unstageFiles(msg.paths);
+            switch (msg.type) {
+              case "stage-file":
+                await this._gitService.stageFile(msg.path);
+                break;
+              case "unstage-file":
+                await this._gitService.unstageFile(msg.path);
+                break;
+              case "stage-files":
+                await this._gitService.stageFiles(msg.paths);
+                break;
+              case "unstage-files":
+                await this._gitService.unstageFiles(msg.paths);
+                break;
+            }
+          } catch (e: any) {
+            error = e?.message ?? String(e);
+            throw e;
           } finally {
-            await this._refreshState();
+            try {
+              await this._refreshState();
+            } finally {
+              if (msg.requestId !== undefined) {
+                this._postMessage({
+                  type: "staging-operation-finished",
+                  requestId: msg.requestId,
+                  error,
+                });
+              }
+            }
           }
         });
         break;
@@ -203,21 +285,6 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         });
         break;
 
-      case "revert-file": {
-        const confirm = await vscode.window.showWarningMessage(
-          `Revert changes to ${msg.path}? This cannot be undone.`,
-          { modal: true },
-          "Revert",
-        );
-        if (confirm === "Revert") {
-          await this._enqueueGitOp(async () => {
-            await this._gitService.revertFile(msg.path);
-            await this._refreshState();
-          });
-        }
-        break;
-      }
-
       case "commit":
         if (!msg.message.trim()) {
           vscode.window.showErrorMessage("Commit message cannot be empty");
@@ -225,7 +292,10 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         }
         await this._enqueueGitOp(async () => {
           try {
-            const hash = await this._gitService.commit(msg.message, msg.amend);
+            const hash = await this._gitService.commit(msg.message, msg.amend, false, {
+              author: msg.author,
+              signOff: msg.signOff,
+            });
             this._postMessage({ type: "commit-success", hash });
             await this._refreshState();
             vscode.window.showInformationMessage(`Committed: ${hash}`);
@@ -247,6 +317,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
               msg.message,
               msg.amend,
               true,
+              { author: msg.author, signOff: msg.signOff },
             );
             this._postMessage({ type: "commit-success", hash });
             await this._refreshState();
@@ -271,6 +342,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
               msg.message,
               msg.amend,
               msg.noVerify,
+              { author: msg.author, signOff: msg.signOff },
             );
             this._postMessage({ type: "commit-success", hash });
             await this._refreshState();
@@ -285,80 +357,60 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         break;
 
       case "commit-and-push":
+      case "commit-and-push-no-verify": {
         if (!msg.message.trim()) {
           vscode.window.showErrorMessage("Commit message cannot be empty");
           return;
         }
-        await this._enqueueGitOp(async () => {
-          let hash: string;
+        const noVerify = msg.type === "commit-and-push-no-verify";
+        const hash = await this._enqueueGitOp(async (): Promise<string | undefined> => {
+          let committed: string;
           try {
-            hash = await this._gitService.commit(msg.message, msg.amend);
+            committed = await this._gitService.commit(msg.message, msg.amend, noVerify, {
+              author: msg.author,
+              signOff: msg.signOff,
+            });
           } catch (e: any) {
             this._postMessage({ type: "commit-error", error: e.message });
             vscode.window.showErrorMessage(`Commit failed: ${e.message}`);
-            return;
+            return undefined;
           }
 
-          this._postMessage({ type: "commit-success", hash });
+          this._postMessage({ type: "commit-success", hash: committed });
           try {
             await this._refreshState();
           } catch (e: any) {
             this._postMessage({
               type: "error",
-              message: `Commit ${hash} succeeded, but refreshing status failed: ${e?.message ?? e}`,
+              message: `Commit ${committed} succeeded, but refreshing status failed: ${e?.message ?? e}`,
             });
           }
-          try {
-            await this._gitService.push();
-            vscode.window.showInformationMessage(`Committed and pushed: ${hash}`);
-          } catch (e: any) {
-            const error = `Commit ${hash} succeeded, but push failed: ${e.message}`;
-            this._postMessage({ type: "error", message: error });
-            vscode.window.showErrorMessage(error);
-          }
+          return committed;
         });
-        break;
-
-      case "commit-and-push-no-verify":
-        if (!msg.message.trim()) {
-          vscode.window.showErrorMessage("Commit message cannot be empty");
-          return;
+        if (!hash) break;
+        if (this._openPushDialog) {
+          try {
+            await this._openPushDialog(this._gitService);
+          } catch (e: any) {
+            vscode.window.showErrorMessage(`Commit ${hash} succeeded, but the Push dialog failed: ${e?.message ?? e}`);
+          }
+          break;
         }
-        await this._enqueueGitOp(async () => {
-          let hash: string;
-          try {
-            hash = await this._gitService.commit(
-              msg.message,
-              msg.amend,
-              true,
-            );
-          } catch (e: any) {
-            this._postMessage({ type: "commit-error", error: e.message });
-            vscode.window.showErrorMessage(`Commit failed: ${e.message}`);
-            return;
-          }
-
-          this._postMessage({ type: "commit-success", hash });
-          try {
-            await this._refreshState();
-          } catch (e: any) {
-            this._postMessage({
-              type: "error",
-              message: `Commit ${hash} succeeded, but refreshing status failed: ${e?.message ?? e}`,
-            });
-          }
-          try {
-            await this._gitService.push();
-            vscode.window.showInformationMessage(
-              `Committed and pushed (no-verify): ${hash}`,
-            );
-          } catch (e: any) {
-            const error = `Commit ${hash} succeeded, but push failed: ${e.message}`;
-            this._postMessage({ type: "error", message: error });
-            vscode.window.showErrorMessage(error);
-          }
-        });
+        // Push only updates the remote and remote-tracking refs. Running it
+        // outside the queue keeps status, diff and stash reads from waiting on
+        // the network or on a credential prompt.
+        try {
+          await this._gitService.push();
+          vscode.window.showInformationMessage(
+            noVerify ? `Committed and pushed (no-verify): ${hash}` : `Committed and pushed: ${hash}`,
+          );
+        } catch (e: any) {
+          const error = `Commit ${hash} succeeded, but push failed: ${e.message}`;
+          this._postMessage({ type: "error", message: error });
+          vscode.window.showErrorMessage(error);
+        }
         break;
+      }
 
       case "open-diff": {
         const workspaceRoot = this._gitService.workspaceRoot;
@@ -391,9 +443,11 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       }
 
       case "fetch-shelves":
-        this._postMessage({
-          type: "shelves-loaded",
-          shelves: this._getShelfManager().getEntries(),
+        await this._enqueueGitOp(async () => {
+          this._postMessage({
+            type: "shelves-loaded",
+            shelves: this._getShelfManager().getEntries(),
+          });
         });
         break;
 
@@ -401,12 +455,13 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         await this._enqueueGitOp(async () => {
           try {
             await this._getShelfManager().shelveFiles(msg.filePaths, msg.name);
-            await this._refreshState(true);
             vscode.window.showInformationMessage(
               `Shelved ${msg.filePaths.length} file(s)`,
             );
           } catch (e: any) {
             vscode.window.showErrorMessage(`Shelve failed: ${e.message}`);
+          } finally {
+            await this._refreshState(true);
           }
         });
         break;
@@ -415,10 +470,11 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         await this._enqueueGitOp(async () => {
           try {
             await this._getShelfManager().unshelve(msg.id, true);
-            await this._refreshState(true);
             vscode.window.showInformationMessage("Unshelved successfully");
           } catch (e: any) {
             vscode.window.showErrorMessage(`Unshelve failed: ${e.message}`);
+          } finally {
+            await this._refreshState(true);
           }
         });
         break;
@@ -427,30 +483,35 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         await this._enqueueGitOp(async () => {
           try {
             await this._getShelfManager().unshelve(msg.id, false);
-            await this._refreshState(true);
             vscode.window.showInformationMessage("Shelf applied (kept)");
           } catch (e: any) {
             vscode.window.showErrorMessage(`Apply shelf failed: ${e.message}`);
+          } finally {
+            await this._refreshState(true);
           }
         });
         break;
 
       case "delete-shelf":
-        try {
-          this._getShelfManager().deleteEntry(msg.id);
-          await this._refreshState(true);
-        } catch (e: any) {
-          vscode.window.showErrorMessage(`Delete shelf failed: ${e.message}`);
-        }
+        await this._enqueueGitOp(async () => {
+          try {
+            this._getShelfManager().deleteEntry(msg.id);
+            await this._refreshState(true);
+          } catch (e: any) {
+            vscode.window.showErrorMessage(`Delete shelf failed: ${e.message}`);
+          }
+        });
         break;
 
       case "rename-shelf":
-        try {
-          this._getShelfManager().renameEntry(msg.id, msg.name);
-          await this._refreshState(true);
-        } catch (e: any) {
-          vscode.window.showErrorMessage(`Rename shelf failed: ${e.message}`);
-        }
+        await this._enqueueGitOp(async () => {
+          try {
+            this._getShelfManager().renameEntry(msg.id, msg.name);
+            await this._refreshState(true);
+          } catch (e: any) {
+            vscode.window.showErrorMessage(`Rename shelf failed: ${e.message}`);
+          }
+        });
         break;
 
       case "ignore-file":
@@ -470,12 +531,14 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       // ── Stash operations ──
 
       case "fetch-stash-list": {
-        try {
-          const entries = await this._gitService.stashList();
-          this._postMessage({ type: "stash-list-loaded", entries });
-        } catch {
-          this._postMessage({ type: "stash-list-loaded", entries: [] });
-        }
+        await this._enqueueGitOp(async () => {
+          try {
+            const entries = await this._gitService.stashList();
+            this._postMessage({ type: "stash-list-loaded", entries });
+          } catch (e: any) {
+            this._postMessage({ type: "error", message: `Unable to refresh stashes: ${e?.message ?? e}` });
+          }
+        });
         break;
       }
 
@@ -492,37 +555,26 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         break;
 
       case "stash-pop":
-        await this._enqueueGitOp(async () => {
-          try {
-            await this._gitService.stashPop(msg.index);
-            vscode.window.showInformationMessage("Stash popped");
-            await this._refreshState(false, true);
-          } catch (e: any) {
-            vscode.window.showErrorMessage(`Stash pop failed: ${e.message}`);
-          }
-        });
-        break;
-
       case "stash-apply":
-        await this._enqueueGitOp(async () => {
-          try {
-            await this._gitService.stashApply(msg.index);
-            vscode.window.showInformationMessage("Stash applied");
-            await this._refreshState(false, true);
-          } catch (e: any) {
-            vscode.window.showErrorMessage(`Stash apply failed: ${e.message}`);
-          }
-        });
-        break;
-
       case "stash-drop":
         await this._enqueueGitOp(async () => {
           try {
-            await this._gitService.stashDrop(msg.index);
-            vscode.window.showInformationMessage("Stash dropped");
-            await this._refreshState(false, true);
+            if (msg.type === "stash-pop") {
+              await this._gitService.stashPop(msg.index, msg.hash);
+            } else if (msg.type === "stash-apply") {
+              await this._gitService.stashApply(msg.index, msg.hash);
+            } else {
+              await this._gitService.stashDrop(msg.index, msg.hash);
+            }
+            vscode.window.showInformationMessage(
+              msg.type === "stash-pop" ? "Stash popped" :
+                msg.type === "stash-apply" ? "Stash applied" : "Stash dropped",
+            );
           } catch (e: any) {
-            vscode.window.showErrorMessage(`Stash drop failed: ${e.message}`);
+            vscode.window.showErrorMessage(`Stash operation failed: ${e?.message ?? e}`);
+          } finally {
+            // A conflicted apply/pop still changes the working tree.
+            await this._refreshState(false, true);
           }
         });
         break;
@@ -550,7 +602,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       // ── Operation state ──
 
       case "fetch-operation-state": {
-        await this._postOperationState();
+        await this._enqueueGitOp(() => this._postOperationState());
         break;
       }
 
@@ -563,9 +615,10 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
             vscode.window.showInformationMessage(
               `Accepted theirs for '${msg.path}'`,
             );
-            await this._refreshState();
           } catch (e: any) {
             vscode.window.showErrorMessage(`Accept theirs failed: ${e.message}`);
+          } finally {
+            await this._refreshState();
           }
         });
         break;
@@ -577,9 +630,10 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
             vscode.window.showInformationMessage(
               `Accepted yours for '${msg.path}'`,
             );
-            await this._refreshState();
           } catch (e: any) {
             vscode.window.showErrorMessage(`Accept yours failed: ${e.message}`);
+          } finally {
+            await this._refreshState();
           }
         });
         break;
@@ -588,102 +642,170 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
 
       case "cherry-pick-continue":
         await this._enqueueGitOp(async () => {
+          let error: string | undefined;
           try {
             await this._gitService.cherryPickContinue();
-            vscode.window.showInformationMessage("Cherry-pick continued");
-            await this._refreshState();
+            await reportSequencerResult(this._gitService, "Cherry-pick");
           } catch (e: any) {
-            vscode.window.showErrorMessage(
-              `Cherry-pick continue failed: ${e.message}`,
-            );
+            error = e?.message ?? String(e);
+            await reportSequencerResult(this._gitService, "Cherry-pick", e);
+          } finally {
+            try {
+              await this._refreshState();
+            } finally {
+              if (msg.requestId !== undefined) {
+                this._postMessage({ type: "commit-operation-finished", requestId: msg.requestId, error });
+              }
+            }
           }
         });
         break;
 
       case "cherry-pick-abort":
         await this._enqueueGitOp(async () => {
+          let error: string | undefined;
           try {
             await this._gitService.cherryPickAbort();
             vscode.window.showInformationMessage("Cherry-pick aborted");
-            await this._refreshState();
           } catch (e: any) {
+            error = e?.message ?? String(e);
             vscode.window.showErrorMessage(
               `Cherry-pick abort failed: ${e.message}`,
             );
+          } finally {
+            try {
+              await this._refreshState();
+            } finally {
+              if (msg.requestId !== undefined) {
+                this._postMessage({ type: "commit-operation-finished", requestId: msg.requestId, error });
+              }
+            }
           }
         });
         break;
 
       case "rebase-continue":
         await this._enqueueGitOp(async () => {
+          let error: string | undefined;
           try {
             await this._gitService.rebaseContinue();
-            vscode.window.showInformationMessage("Rebase continued");
-            await this._refreshState();
+            await reportSequencerResult(this._gitService, "Rebase");
           } catch (e: any) {
-            vscode.window.showErrorMessage(
-              `Rebase continue failed: ${e.message}`,
-            );
+            error = e?.message ?? String(e);
+            await reportSequencerResult(this._gitService, "Rebase", e);
+          } finally {
+            try {
+              await this._refreshState();
+            } finally {
+              if (msg.requestId !== undefined) {
+                this._postMessage({ type: "commit-operation-finished", requestId: msg.requestId, error });
+              }
+            }
           }
         });
         break;
 
       case "rebase-abort":
         await this._enqueueGitOp(async () => {
+          let error: string | undefined;
           try {
             await this._gitService.rebaseAbort();
             vscode.window.showInformationMessage("Rebase aborted");
-            await this._refreshState();
           } catch (e: any) {
+            error = e?.message ?? String(e);
             vscode.window.showErrorMessage(`Rebase abort failed: ${e.message}`);
+          } finally {
+            try {
+              await this._refreshState();
+            } finally {
+              if (msg.requestId !== undefined) {
+                this._postMessage({ type: "commit-operation-finished", requestId: msg.requestId, error });
+              }
+            }
           }
         });
         break;
 
       case "rebase-skip":
         await this._enqueueGitOp(async () => {
+          let error: string | undefined;
           try {
             await this._gitService.rebaseSkip();
             vscode.window.showInformationMessage("Rebase step skipped");
-            await this._refreshState();
           } catch (e: any) {
+            error = e?.message ?? String(e);
             vscode.window.showErrorMessage(`Rebase skip failed: ${e.message}`);
+          } finally {
+            try {
+              await this._refreshState();
+            } finally {
+              if (msg.requestId !== undefined) {
+                this._postMessage({ type: "commit-operation-finished", requestId: msg.requestId, error });
+              }
+            }
           }
         });
         break;
 
       case "complete-merge":
         await this._enqueueGitOp(async () => {
+          let error: string | undefined;
           try {
             await this._gitService.completeMerge();
             vscode.window.showInformationMessage("Merge commit created");
-            await this._refreshState();
           } catch (e: any) {
+            error = e?.message ?? String(e);
             vscode.window.showErrorMessage(`Complete merge failed: ${e.message}`);
+          } finally {
+            try {
+              await this._refreshState();
+            } finally {
+              if (msg.requestId !== undefined) {
+                this._postMessage({ type: "commit-operation-finished", requestId: msg.requestId, error });
+              }
+            }
           }
         });
         break;
 
       case "merge-abort":
         await this._enqueueGitOp(async () => {
+          let error: string | undefined;
           try {
             await this._gitService.mergeAbort();
             vscode.window.showInformationMessage("Merge aborted");
-            await this._refreshState();
           } catch (e: any) {
+            error = e?.message ?? String(e);
             vscode.window.showErrorMessage(`Merge abort failed: ${e.message}`);
+          } finally {
+            try {
+              await this._refreshState();
+            } finally {
+              if (msg.requestId !== undefined) {
+                this._postMessage({ type: "commit-operation-finished", requestId: msg.requestId, error });
+              }
+            }
           }
         });
         break;
 
       case "revert-abort":
         await this._enqueueGitOp(async () => {
+          let error: string | undefined;
           try {
             await this._gitService.revertAbort();
             vscode.window.showInformationMessage("Revert aborted");
-            await this._refreshState();
           } catch (e: any) {
+            error = e?.message ?? String(e);
             vscode.window.showErrorMessage(`Revert abort failed: ${e.message}`);
+          } finally {
+            try {
+              await this._refreshState();
+            } finally {
+              if (msg.requestId !== undefined) {
+                this._postMessage({ type: "commit-operation-finished", requestId: msg.requestId, error });
+              }
+            }
           }
         });
         break;
@@ -723,63 +845,49 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         break;
       }
 
-      // ── Open exclude file ──
+      // ── Partial staging and diff preview ──
 
-      case "get-file-diff": {
-        try {
-          const diff = await this._gitService.getWorkingDiff(
-            msg.path,
-            msg.staged,
-          );
-          this._postMessage({
-            type: "file-diff-loaded",
-            filePath: msg.path,
-            diff,
-            staged: msg.staged,
-          });
-        } catch (e: any) {
-          this._postMessage({
-            type: "file-diff-loaded",
-            filePath: msg.path,
-            diff: "",
-            staged: msg.staged,
-          });
-        }
+      case "get-file-diff":
+        await this._enqueueGitOp(() =>
+          this._loadFileDiff(msg.path, msg.staged, msg.requestId),
+        );
         break;
-      }
 
       case "stage-hunk":
-        await this._enqueueGitOp(async () => {
-          try {
-            await this._gitService.stageHunk(msg.patch);
-            await this._refreshState();
-            const diff = await this._gitService.getWorkingDiff(msg.path, false);
-            this._postMessage({
-              type: "file-diff-loaded",
-              filePath: msg.path,
-              diff,
-              staged: false,
-            });
-          } catch (e: any) {
-            vscode.window.showErrorMessage(`Stage hunk failed: ${e.message}`);
-          }
-        });
-        break;
-
       case "unstage-hunk":
+      case "stage-lines":
+      case "unstage-lines":
         await this._enqueueGitOp(async () => {
+          const filePath = "path" in msg ? msg.path : msg.filePath;
+          const staged =
+            msg.type === "unstage-hunk" || msg.type === "unstage-lines";
+          let error: string | undefined;
           try {
-            await this._gitService.unstageHunk(msg.patch);
-            await this._refreshState();
-            const diff = await this._gitService.getWorkingDiff(msg.path, true);
-            this._postMessage({
-              type: "file-diff-loaded",
-              filePath: msg.path,
-              diff,
-              staged: true,
-            });
+            if (msg.type === "stage-hunk") {
+              await this._gitService.stageHunk(msg.patch);
+            } else if (msg.type === "unstage-hunk") {
+              await this._gitService.unstageHunk(msg.patch);
+            } else {
+              await this._gitService.stageLines(
+                msg.filePath, msg.lineRefs, staged, msg.expectedDiff,
+              );
+            }
           } catch (e: any) {
-            vscode.window.showErrorMessage(`Unstage hunk failed: ${e.message}`);
+            error = e?.message ?? String(e);
+            vscode.window.showErrorMessage(`Partial staging failed: ${error}`);
+          } finally {
+            try {
+              await this._refreshState();
+              await this._loadFileDiff(filePath, staged, msg.requestId, error);
+            } finally {
+              if (msg.requestId !== undefined) {
+                this._postMessage({
+                  type: "staging-operation-finished",
+                  requestId: msg.requestId,
+                  error,
+                });
+              }
+            }
           }
         });
         break;
@@ -805,69 +913,25 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         );
         break;
 
-      // ── Line-level staging ──
-
-      case "stage-lines":
-        await this._enqueueGitOp(async () => {
-          try {
-            await this._gitService.stageLines(
-              msg.filePath,
-              msg.lineRefs,
-              false,
-            );
-            await this._refreshState();
-            const diff = await this._gitService.getWorkingDiff(
-              msg.filePath,
-              false,
-            );
-            this._postMessage({
-              type: "file-diff-loaded",
-              filePath: msg.filePath,
-              diff,
-              staged: false,
-            });
-          } catch (e: any) {
-            vscode.window.showErrorMessage(`Stage lines failed: ${e.message}`);
-          }
-        });
-        break;
-
-      case "unstage-lines":
-        await this._enqueueGitOp(async () => {
-          try {
-            await this._gitService.stageLines(
-              msg.filePath,
-              msg.lineRefs,
-              true,
-            );
-            await this._refreshState();
-            const diff = await this._gitService.getWorkingDiff(
-              msg.filePath,
-              true,
-            );
-            this._postMessage({
-              type: "file-diff-loaded",
-              filePath: msg.filePath,
-              diff,
-              staged: true,
-            });
-          } catch (e: any) {
-            vscode.window.showErrorMessage(`Unstage lines failed: ${e.message}`);
-          }
-        });
-        break;
-
       case "fetch-recent-commits": {
         try {
-          const { commits } = await this._gitService.getLog({
-            maxCount: 20,
-          });
+          // HEAD first (its message prefills an amend), then the targets
+          // offered for amending a specific commit.
+          const { commits: [head] } = await this._gitService.getLog({ maxCount: 1, branch: "HEAD" });
+          const patterns = vscode.workspace
+            ?.getConfiguration("intellijGit")
+            .get<string[]>("protectedBranches", ["master", "main"]);
+          const targets = head
+            ? await this._gitService.getAmendSpecificTargets(Array.isArray(patterns) ? patterns : ["master", "main"])
+            : [];
+          const commits = head ? [head, ...targets] : [];
           this._postMessage({
             type: "recent-commits-loaded",
             commits: commits.map((c) => ({
               hash: c.hash,
               subject: c.subject,
               date: c.authorDate,
+              message: [c.subject, c.body.trimEnd()].filter((part) => part.trim()).join("\n\n"),
             })),
           });
         } catch {
@@ -994,13 +1058,90 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       }
 
       case "fetch-ignored-files": {
-        const files = await this._gitService.getIgnoredFiles();
-        this._postMessage({ type: "ignored-files-loaded", files });
+        try {
+          const files = await this._gitService.getIgnoredFiles();
+          this._postMessage({
+            type: "ignored-files-loaded", files, requestId: msg.requestId,
+          });
+        } catch (e: any) {
+          this._postMessage({
+            type: "ignored-files-loaded",
+            files: [],
+            requestId: msg.requestId,
+            error: e?.message ?? String(e),
+          });
+        }
         break;
       }
 
-      case "rollback-changes-dialog":
-        await this._showRollbackDialog(msg.paths);
+      case "rollback-unstaged": {
+        // IntelliJ GitRevertOperation: only unstaged changes of tracked files
+        // are discarded; the index (staged part) is kept.
+        const unstaged = new Set(
+          (await this._gitService.getStatus({ untracked: false })).unstaged
+            .filter((file) => file.status !== "conflicted" && file.status !== "untracked")
+            .map((file) => file.path),
+        );
+        const paths = msg.paths.filter((filePath) => unstaged.has(filePath));
+        if (paths.length === 0) {
+          vscode.window.showInformationMessage("Nothing to rollback.");
+          break;
+        }
+        const confirm = await vscode.window.showWarningMessage(
+          paths.length === 1
+            ? `Rollback unstaged changes in ${paths[0]}?`
+            : `Rollback unstaged changes in ${paths.length} files?`,
+          { modal: true, detail: "Staged changes are kept." },
+          "Rollback",
+        );
+        if (confirm !== "Rollback") break;
+        await this._enqueueGitOp(async () => {
+          try {
+            await this._gitService.revertUnstagedFiles(paths);
+          } catch (e: any) {
+            vscode.window.showErrorMessage(`Failed to Rollback Files: ${e?.message ?? e}`);
+          } finally {
+            await this._refreshState();
+          }
+        });
+        break;
+      }
+
+      case "merge-conflict":
+        await this._openMergeEditor(msg.path);
+        break;
+
+      case "stage-without-content":
+        await this._enqueueGitOp(async () => {
+          try {
+            await this._gitService.stageWithoutContent(msg.paths);
+          } catch (e: any) {
+            vscode.window.showErrorMessage(`Failed to Stage Files: ${e?.message ?? e}`);
+          } finally {
+            await this._refreshState();
+          }
+        });
+        break;
+
+      case "stash-files":
+        await this._enqueueGitOp(async () => {
+          try {
+            await this._gitService.stashPush(undefined, msg.paths);
+            vscode.window.showInformationMessage("Changes stashed");
+          } catch (e: any) {
+            vscode.window.showErrorMessage(`Failed to stash: ${e?.message ?? e}`);
+          } finally {
+            await this._refreshState(false, true);
+          }
+        });
+        break;
+
+      case "show-file-history":
+        await vscode.commands.executeCommand(
+          "intellijGit.showFileHistory",
+          msg.filePath,
+          this._gitService.workspaceRoot,
+        );
         break;
 
       case "open-file-in-editor": {
@@ -1016,31 +1157,35 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         break;
       }
 
-      case "delete-file": {
+      case "delete-files": {
+        const paths = [...new Set(msg.paths)];
+        if (paths.length === 0) break;
         const confirm = await vscode.window.showWarningMessage(
-          `Delete ${msg.path}? This cannot be undone.`,
+          paths.length === 1 ? `Delete ${paths[0]}?` : `Delete ${paths.length} files?`,
           { modal: true },
           "Delete",
         );
         if (confirm !== "Delete") break;
         await this._enqueueGitOp(async () => {
-          const absPath = path.join(this._gitService.workspaceRoot, msg.path);
           try {
-            // If the file is tracked, git rm (removes from index + disk).
-            // Otherwise just delete from disk.
-            const tracked = (
-              await this._gitService
-                .gitAllowNonZero(["ls-files", "--", msg.path])
-                .catch(() => "")
-            ).trim();
-            if (tracked) {
-              await this._gitService.git(["rm", "-f", "--", msg.path]);
-            } else if (fs.existsSync(absPath)) {
-              fs.rmSync(absPath, { recursive: true, force: true });
+            for (const filePath of paths) {
+              const absPath = path.join(this._gitService.workspaceRoot, filePath);
+              // Tracked files: git rm (index + disk); otherwise just the disk.
+              const tracked = (
+                await this._gitService
+                  .gitAllowNonZero(["ls-files", "--", ...literalPathspecs([filePath])])
+                  .catch(() => "")
+              ).trim();
+              if (tracked) {
+                await this._gitService.git(["rm", "-f", "--", ...literalPathspecs([filePath])]);
+              } else if (fs.existsSync(absPath)) {
+                fs.rmSync(absPath, { recursive: true, force: true });
+              }
             }
-            await this._refreshState();
           } catch (e: any) {
             vscode.window.showErrorMessage(`Delete failed: ${e?.message ?? e}`);
+          } finally {
+            await this._refreshState();
           }
         });
         break;
@@ -1061,7 +1206,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
               "-m",
               message.trim(),
               "--",
-              msg.path,
+              ...literalPathspecs([msg.path]),
             ]);
             this._postMessage({ type: "commit-success", preserveDraft: true });
             vscode.window.showInformationMessage(`Committed ${msg.path}`);
@@ -1069,26 +1214,6 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
           } catch (e: any) {
             vscode.window.showErrorMessage(
               `Commit file failed: ${e?.message ?? e}`,
-            );
-          }
-        });
-        break;
-      }
-
-      case "rollback-file-dialog": {
-        const confirm = await vscode.window.showWarningMessage(
-          `Rollback ${msg.path}? This cannot be undone.`,
-          { modal: true },
-          "Rollback",
-        );
-        if (confirm !== "Rollback") break;
-        await this._enqueueGitOp(async () => {
-          try {
-            await this._gitService.revertFile(msg.path);
-            await this._refreshState();
-          } catch (e: any) {
-            vscode.window.showErrorMessage(
-              `Rollback failed: ${e?.message ?? e}`,
             );
           }
         });
@@ -1138,12 +1263,13 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         await this._enqueueGitOp(async () => {
           try {
             await this._getShelfManager().shelveFiles(msg.filePaths, name);
-            await this._refreshState(true);
             vscode.window.showInformationMessage(
               `Shelved ${msg.filePaths.length} file(s)`,
             );
           } catch (e: any) {
             vscode.window.showErrorMessage(`Shelve failed: ${e?.message ?? e}`);
+          } finally {
+            await this._refreshState(true);
           }
         });
         break;
@@ -1226,14 +1352,16 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
           ignoreFocusOut: true,
         });
         if (!name?.trim() || name.trim() === entry.name) break;
-        try {
-          this._getShelfManager().renameEntry(msg.id, name.trim());
-          await this._refreshState(true);
-        } catch (e: any) {
-          vscode.window.showErrorMessage(
-            `Rename shelf failed: ${e?.message ?? e}`,
-          );
-        }
+        await this._enqueueGitOp(async () => {
+          try {
+            this._getShelfManager().renameEntry(msg.id, name.trim());
+            await this._refreshState(true);
+          } catch (e: any) {
+            vscode.window.showErrorMessage(
+              `Rename shelf failed: ${e?.message ?? e}`,
+            );
+          }
+        });
         break;
       }
 
@@ -1244,14 +1372,16 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
           "Delete",
         );
         if (confirm !== "Delete") break;
-        try {
-          this._getShelfManager().deleteEntry(msg.id);
-          await this._refreshState(true);
-        } catch (e: any) {
-          vscode.window.showErrorMessage(
-            `Delete shelf failed: ${e?.message ?? e}`,
-          );
-        }
+        await this._enqueueGitOp(async () => {
+          try {
+            this._getShelfManager().deleteEntry(msg.id);
+            await this._refreshState(true);
+          } catch (e: any) {
+            vscode.window.showErrorMessage(
+              `Delete shelf failed: ${e?.message ?? e}`,
+            );
+          }
+        });
         break;
       }
 
@@ -1287,7 +1417,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
               "-m",
               msg.message,
               "--",
-              msg.path,
+              ...literalPathspecs([msg.path]),
             ]);
             this._postMessage({ type: "commit-success", preserveDraft: true });
             vscode.window.showInformationMessage(`Committed ${msg.path}`);
@@ -1307,172 +1437,184 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private async _showRollbackDialog(paths?: readonly string[]): Promise<void> {
-    const { staged, unstaged } = await this._gitService.getStatus();
-    // Deduplicate by path (a file can appear in both staged+unstaged), prefer
-    // the staged status for display since it's the "more advanced" state.
-    const byPath = new Map<
-      string,
-      { path: string; status: string; staged: boolean }
-    >();
-    for (const f of unstaged) {
-      byPath.set(f.path, { path: f.path, status: f.status, staged: false });
-    }
-    for (const f of staged) {
-      byPath.set(f.path, { path: f.path, status: f.status, staged: true });
-    }
-    const requestedPaths = paths === undefined ? null : new Set(paths);
-    const allFiles = Array.from(byPath.values()).filter(
-      (file) => requestedPaths === null || requestedPaths.has(file.path),
-    );
-    if (allFiles.length === 0) {
-      vscode.window.showInformationMessage(
-        requestedPaths === null
-          ? "Nothing to rollback."
-          : "The selected changes are no longer available to rollback.",
-      );
-      return;
-    }
+  private readonly _mergeWatchers = new Map<string, vscode.Disposable>();
+  /** Merge editors opened by "Merge…", keyed by the result file path. */
+  private readonly _mergeSessions = new Map<string, { service: GitService; filePath: string; conflict: string; result: vscode.Uri }>();
+  private _mergeTabsListener?: vscode.Disposable;
 
-    const statusLabel = (s: string): string => {
-      switch (s) {
-        case "modified":
-          return "M";
-        case "added":
-          return "A";
-        case "deleted":
-          return "D";
-        case "renamed":
-          return "R";
-        case "copied":
-          return "C";
-        case "untracked":
-          return "?";
-        case "conflicted":
-          return "!";
-        default:
-          return s.charAt(0).toUpperCase();
-      }
+  /**
+   * IntelliJ "Merge…": a 3-way merge of yours / base / theirs in VS Code's
+   * merge editor. Like IntelliJ's Apply (and VS Code Git's Complete Merge),
+   * only an explicit "Apply" marks the file resolved: the merge editor saves
+   * unhandled conflicts as the base text, so a plain save proves nothing.
+   */
+  private async _openMergeEditor(filePath: string): Promise<void> {
+    const service = this._gitService;
+    const context = this._gitServiceContext.getStore() ?? {
+      service,
+      view: this._view,
+      generation: this._repositoryGeneration,
     };
-
-    type FilePick = vscode.QuickPickItem & { filePath: string; status: string };
-    const items: FilePick[] = allFiles.map((f) => {
-      const slash = f.path.lastIndexOf("/");
-      const name = slash >= 0 ? f.path.substring(slash + 1) : f.path;
-      const dir = slash >= 0 ? f.path.substring(0, slash) : "";
-      return {
-        label: `$(git-commit) ${statusLabel(f.status)}  ${name}`,
-        description: dir,
-        filePath: f.path,
-        status: f.status,
-        picked: true,
-      };
-    });
-
-    const title =
-      allFiles.length === 1
-        ? "Rollback Changes — 1 file"
-        : `Rollback Changes — ${allFiles.length} files`;
-
-    const picked = await vscode.window.showQuickPick(items, {
-      title,
-      placeHolder: "Select files to rollback (Space to toggle, Enter to confirm)",
-      canPickMany: true,
-      ignoreFocusOut: true,
-      matchOnDescription: true,
-    });
-
-    if (!picked || picked.length === 0) return;
-
-    // If any "added" (newly staged) file is selected, ask whether to also
-    // delete local copies — matches IntelliJ's "Delete local copies of added
-    // files" checkbox.
-    const hasAdded = picked.some((p) => p.status === "added");
-    let deleteAddedLocal = false;
-    if (hasAdded) {
-      const choice = await vscode.window.showQuickPick(
-        [
-          {
-            label: "Keep local copies",
-            description:
-              "Unstage added files but leave them on disk as untracked",
-            value: false,
-          },
-          {
-            label: "Delete local copies",
-            description:
-              "Unstage and delete newly added files from disk (destructive)",
-            value: true,
-          },
-        ],
-        {
-          title: "Added files found",
-          placeHolder: "What should happen to newly added files?",
-          ignoreFocusOut: true,
-        },
-      );
-      if (!choice) return;
-      deleteAddedLocal = choice.value;
+    const root = service.workspaceRoot;
+    const output = vscode.Uri.file(path.join(root, filePath));
+    const stage = (n: 1 | 2 | 3) =>
+      GitFileContentProvider.createUri(filePath, `__stage${n}__`, root);
+    let conflict: string;
+    let markerSize: number;
+    try {
+      // Applying belongs to this conflict only: an aborted or restarted
+      // operation leaves different (or no) unmerged entries for the file.
+      conflict = await service.getUnmergedEntries(filePath);
+      markerSize = await service.getConflictMarkerSize(filePath);
+    } catch {
+      conflict = "";
+      markerSize = 7;
     }
-
-    const confirm = await vscode.window.showWarningMessage(
-      `Rollback ${picked.length} file(s)? This cannot be undone.`,
-      { modal: true },
-      "Rollback",
-    );
-    if (confirm !== "Rollback") return;
-
-    const failures: Array<{ path: string; error: string }> = [];
-    let succeeded = 0;
-    await this._enqueueGitOp(async () => {
-      for (const p of picked) {
-        try {
-          if (p.status === "added" && !deleteAddedLocal) {
-            // Only unstage, leave on disk as untracked.
-            await this._gitService.unstageFile(p.filePath);
-          } else {
-            await this._gitService.revertFile(p.filePath);
-          }
-          succeeded += 1;
-        } catch (e: any) {
-          failures.push({
-            path: p.filePath,
-            error: e?.message ?? String(e),
-          });
-        }
+    let mergeEditorOpened = true;
+    try {
+      await vscode.commands.executeCommand("_open.mergeEditor", {
+        base: stage(1),
+        input1: { uri: stage(2), title: "Yours", description: filePath },
+        input2: { uri: stage(3), title: "Theirs", description: filePath },
+        output,
+      });
+    } catch {
+      mergeEditorOpened = false;
+    }
+    if (mergeEditorOpened) {
+      if (conflict) {
+        this._mergeSessions.set(output.fsPath, { service, filePath, conflict, result: output });
+        this._syncMergeSessions();
       }
-      await this._refreshState();
-    });
-
-    if (failures.length === 0) {
-      vscode.window.showInformationMessage(`Rolled back ${succeeded} file(s)`);
       return;
     }
+    // Hosts without the merge editor: edit the conflict markers directly;
+    // saving them away marks the file resolved.
+    await vscode.commands.executeCommand("vscode.open", output);
 
-    const failedPaths = failures.map((failure) => failure.path).join(", ");
-    const firstError = failures[0].error;
-    if (succeeded === 0) {
-      vscode.window.showErrorMessage(
-        `Rollback failed for all ${picked.length} file(s): ${failedPaths}. ${firstError}`,
+    const key = `${root}\0${filePath}`;
+    this._mergeWatchers.get(key)?.dispose();
+    this._mergeWatchers.delete(key);
+    if (!conflict) return;
+    const markers = new RegExp(`^(?:<{${markerSize}}|>{${markerSize}})(?: |\r?$)`, "m");
+    const dispose = () => {
+      watcher.dispose();
+      if (this._mergeWatchers.get(key) === watcher) this._mergeWatchers.delete(key);
+    };
+    const watcher = vscode.workspace.onDidSaveTextDocument(async (document) => {
+      if (document.uri.fsPath !== output.fsPath) return;
+      if (markers.test(document.getText())) return;
+      dispose();
+      await this._gitServiceContext.run(context, () =>
+        this._enqueueGitOp(async () => {
+          try {
+            // Checked right before staging, after any queued operation ran.
+            if ((await service.getUnmergedEntries(filePath)) === conflict) {
+              await service.stageFiles([filePath]);
+            }
+          } catch (e: any) {
+            vscode.window.showErrorMessage(`Failed to mark ${filePath} as resolved: ${e?.message ?? e}`);
+          } finally {
+            await this._refreshState();
+          }
+        }),
       );
-      return;
-    }
+    });
+    this._mergeWatchers.set(key, watcher);
+  }
 
-    vscode.window.showWarningMessage(
-      `Rolled back ${succeeded} of ${picked.length} file(s). Failed: ${failedPaths}. ${firstError}`,
+  private _disposeMergeWatchers(): void {
+    for (const watcher of this._mergeWatchers.values()) watcher.dispose();
+    this._mergeWatchers.clear();
+  }
+
+  /**
+   * "Apply" in the merge editor title (IntelliJ's merge dialog Apply): the
+   * merge editor completes the merge, asking first about unhandled
+   * conflicts, then the file is staged if it is still the same conflict.
+   */
+  async applyMergeResult(resource?: unknown): Promise<void> {
+    // The editor title passes the result file; the palette uses the active tab.
+    const resultUri = resource instanceof vscode.Uri
+      ? resource
+      : mergeResultOf(vscode.window.tabGroups.activeTabGroup.activeTab);
+    if (!resultUri) return;
+    const session = this._mergeSessions.get(resultUri.fsPath);
+    if (!session) return;
+    const result = await vscode.commands.executeCommand<{ successful?: boolean } | undefined>("mergeEditor.acceptMerge");
+    if (!result?.successful) return;
+    this._mergeSessions.delete(resultUri.fsPath);
+    this._syncMergeSessions();
+    const { service, filePath, conflict } = session;
+    // Refresh the view only while it still shows this repository.
+    const context = {
+      service,
+      view: this._displayedRoot === service.workspaceRoot ? this._view : undefined,
+      generation: this._repositoryGeneration,
+    };
+    await this._gitServiceContext.run(context, () =>
+      this._enqueueGitOp(async () => {
+        try {
+          if ((await service.getUnmergedEntries(filePath)) === conflict) {
+            await service.stageFiles([filePath]);
+          }
+        } catch (e: any) {
+          vscode.window.showErrorMessage(`Failed to mark ${filePath} as resolved: ${e?.message ?? e}`);
+        } finally {
+          await this._refreshState();
+        }
+      }),
     );
+  }
+
+  /** Updates the Apply button; a closed merge editor ends its session. */
+  private _syncMergeSessions(): void {
+    if (this._mergeSessions.size > 0 && !this._mergeTabsListener) {
+      this._mergeTabsListener = vscode.window.tabGroups.onDidChangeTabs((event) => {
+        const closed = event.closed.flatMap((tab) => mergeResultOf(tab) ?? []);
+        if (closed.length === 0) return;
+        for (const result of closed) this._mergeSessions.delete(result.fsPath);
+        this._syncMergeSessions();
+      });
+    } else if (this._mergeSessions.size === 0) {
+      this._mergeTabsListener?.dispose();
+      this._mergeTabsListener = undefined;
+    }
+    // The merge editor's `mergeEditorResultUri` context key holds the URI string.
+    void vscode.commands.executeCommand(
+      "setContext",
+      "intellijGit.mergeResults",
+      [...this._mergeSessions.values()].flatMap((session) => [session.result.toString(), session.result.fsPath]),
+    );
+  }
+
+  private async _loadFileDiff(
+    filePath: string,
+    staged: boolean,
+    requestId?: number,
+    error?: string,
+  ): Promise<void> {
+    let diff = "";
+    try {
+      diff = await this._gitService.getWorkingDiff(filePath, staged);
+    } catch (e: any) {
+      error = error ?? e?.message ?? String(e);
+    }
+    this._postMessage({
+      type: "file-diff-loaded", filePath, staged, requestId, diff, error,
+    });
   }
 
   private async _loadStatus(): Promise<void> {
     try {
       const { staged, unstaged } = await this._gitService.getStatus();
+      if (!this._isCurrentContext()) return;
       this._postMessage({ type: "staged-files-updated", staged, unstaged });
-      this._updateBadge(staged.length + unstaged.length);
       // Sync changelists with current files
       const allFiles = [
-        ...staged.map((f) => f.path),
-        ...unstaged.map((f) => f.path),
+        ...new Set([...staged.map((f) => f.path), ...unstaged.map((f) => f.path)]),
       ];
+      this._updateBadge(allFiles.length);
       this._getChangelistManager().pruneFiles(allFiles);
       this._getChangelistManager().assignUntracked(allFiles);
       this._postMessage({
@@ -1480,7 +1622,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         changelists: this._getChangelistManager().getAll(),
       });
     } catch (e: any) {
-      this._postMessage({ type: "error", message: e.message });
+      this._postMessage({ type: "commit-status-error", message: e.message });
     }
   }
 
@@ -1497,6 +1639,16 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
   }
 
   private _postMessage(msg: ExtensionToWebviewMessage): void {
+    if (!this._isCurrentContext()) {
+      // The panel switched repositories while this commit ran. The shared
+      // message box may still hold the committed draft, so report the result
+      // tagged with its generation and let the webview clear only that draft.
+      const context = this._gitServiceContext.getStore();
+      if (msg.type === "commit-success" && !msg.preserveDraft && context && context.view === this._view) {
+        this._view?.webview.postMessage({ ...msg, generation: context.generation });
+      }
+      return;
+    }
     this._view?.webview.postMessage(msg);
   }
 
@@ -1510,16 +1662,28 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
     includeStashes: boolean = false,
   ): Promise<void> {
     await this._loadStatus();
-    await this._postOperationState();
+    try {
+      await this._postOperationState();
+    } catch (e: any) {
+      this._postMessage({ type: "error", message: `Unable to refresh operation state: ${e?.message ?? e}` });
+    }
     if (includeShelves) {
-      this._postMessage({
-        type: "shelves-loaded",
-        shelves: this._getShelfManager().getEntries(),
-      });
+      try {
+        this._postMessage({
+          type: "shelves-loaded",
+          shelves: this._getShelfManager().getEntries(),
+        });
+      } catch (e: any) {
+        this._postMessage({ type: "error", message: `Unable to refresh shelves: ${e?.message ?? e}` });
+      }
     }
     if (includeStashes) {
-      const entries = await this._gitService.stashList();
-      this._postMessage({ type: "stash-list-loaded", entries });
+      try {
+        const entries = await this._gitService.stashList();
+        this._postMessage({ type: "stash-list-loaded", entries });
+      } catch (e: any) {
+        this._postMessage({ type: "error", message: `Unable to refresh stashes: ${e?.message ?? e}` });
+      }
     }
   }
 

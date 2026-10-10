@@ -156,7 +156,7 @@ describe("ShelfManager", () => {
     expect(gitService.resetFileToHead).not.toHaveBeenCalled();
   });
 
-  it("shelveFiles 回滚工作区失败时会删除刚写入的 shelf 条目", async () => {
+  it("shelveFiles 回滚工作区失败时保留 shelf 作为恢复副本", async () => {
     gitService.getStatus.mockResolvedValue({
       staged: [],
       unstaged: [
@@ -173,10 +173,114 @@ describe("ShelfManager", () => {
     await expect(manager.shelveFiles(["a.ts", "b.ts"], "Rollback")).rejects.toThrow(
       "Failed to shelve changes for: b.ts",
     );
-    expect(manager.getEntries()).toHaveLength(0);
+    expect(manager.getEntries()).toHaveLength(1);
     expect(gitService.git).toHaveBeenCalledWith(
       expect.arrayContaining(["apply", expect.stringContaining(".patch")]),
     );
+  });
+
+  it("补偿恢复也失败时保留全部 patch 并报告恢复入口", async () => {
+    gitService.resetFileToHead.mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("reset failed"));
+    gitService.git.mockRejectedValue(new Error("restore failed"));
+    await expect(manager.shelveFiles(["a.ts", "b.ts"], "Recovery")).rejects.toThrow("Could not restore: a.ts");
+    expect(Object.keys(manager.getEntries()[0].patches)).toEqual(["a.ts", "b.ts"]);
+  });
+
+  it("未跟踪的非 UTF-8 文件即使无 NUL 也无损往返，保留执行权限", async () => {
+    const bytes = Buffer.from([0xff, 0xfe, 0x61]);
+    const target = path.join(workspaceRoot, "executable");
+    fs.writeFileSync(target, bytes, { mode: 0o751 });
+    gitService.getStatus.mockResolvedValue({ staged: [], unstaged: [{ path: "executable", status: "untracked", staged: false }] });
+    const entry = await manager.shelveFiles(["executable", "executable"], "bytes");
+    await manager.unshelve(entry.id);
+    expect(fs.readFileSync(target)).toEqual(bytes);
+    expect(fs.statSync(target).mode & 0o777).toBe(0o751);
+  });
+
+  it("未跟踪符号链接恢复为链接，不捕获或删除链接目标", async () => {
+    const target = path.join(workspaceRoot, "link");
+    fs.symlinkSync("missing-target", target);
+    gitService.getStatus.mockResolvedValue({ staged: [], unstaged: [{ path: "link", status: "untracked", staged: false }] });
+    const entry = await manager.shelveFiles(["link"], "link");
+    await manager.unshelve(entry.id);
+    expect(fs.lstatSync(target).isSymbolicLink()).toBe(true);
+    expect(fs.readlinkSync(target)).toBe("missing-target");
+  });
+
+  it("预检 await 期间出现同名文件时不会覆盖", async () => {
+    const target = path.join(workspaceRoot, "new.txt");
+    fs.writeFileSync(target, "shelved");
+    gitService.getStatus.mockResolvedValue({ staged: [], unstaged: [{ path: "new.txt", status: "untracked", staged: false }] });
+    const entry = await manager.shelveFiles(["new.txt", "tracked.ts"], "race");
+    gitService.git.mockImplementation(async (args: string[]) => {
+      if (args.includes("--check")) fs.writeFileSync(target, "new user data");
+      return "";
+    });
+    await expect(manager.unshelve(entry.id)).rejects.toThrow("Failed to apply");
+    expect(fs.readFileSync(target, "utf8")).toBe("new user data");
+    expect(manager.getEntry(entry.id)).not.toBeNull();
+  });
+
+  it("后续 patch 失败时，回滚不删除用户刚改过的恢复文件", async () => {
+    const target = path.join(workspaceRoot, "new.txt");
+    fs.writeFileSync(target, "shelved");
+    gitService.getStatus.mockResolvedValue({ staged: [], unstaged: [{ path: "new.txt", status: "untracked", staged: false }] });
+    const entry = await manager.shelveFiles(["new.txt", "tracked.ts"], "race");
+    gitService.git.mockImplementation(async (args: string[]) => {
+      if (!args.includes("--check")) {
+        fs.writeFileSync(target, "edited after restore");
+        throw new Error("apply failed");
+      }
+      return "";
+    });
+    await expect(manager.unshelve(entry.id)).rejects.toThrow("Failed to rollback");
+    expect(fs.readFileSync(target, "utf8")).toBe("edited after restore");
+    expect(manager.getEntry(entry.id)).not.toBeNull();
+  });
+
+  it("跨 manager 共享队列，进行中不可删除恢复副本且同毫秒 id 不碰撞", async () => {
+    const first = await manager.shelveFiles(["a.ts"], "First");
+    const secondManager = new ShelfManager(gitService, workspaceRoot);
+    let release!: () => void;
+    const barrier = new Promise<void>((resolve) => { release = resolve; });
+    gitService.git.mockImplementationOnce(async () => { await barrier; return ""; });
+    const pending = manager.unshelve(first.id, false);
+    expect(() => secondManager.deleteEntry(first.id)).toThrow("in progress");
+    const queued = secondManager.shelveFiles(["b.ts"], "Second");
+    release();
+    await pending;
+    const second = await queued;
+    expect(second.id).not.toBe(first.id);
+    expect(manager.getEntries()).toHaveLength(2);
+  });
+
+  it("有效 JSON 但错误结构的条目被隔离，不影响列表", () => {
+    const shelfDir = path.join(workspaceRoot, ".git", "intellij-git", "shelf");
+    fs.writeFileSync(path.join(shelfDir, "bad.json"), "null");
+    expect(manager.getEntries()).toEqual([]);
+    expect(manager.getEntry("bad")).toBeNull();
+  });
+
+  it("同路径暂存删除和新文件不被当成单一未跟踪文件 shelve", async () => {
+    const target = path.join(workspaceRoot, "replaced.txt");
+    fs.writeFileSync(target, "new data");
+    gitService.getStatus.mockResolvedValue({
+      staged: [{ path: "replaced.txt", status: "deleted", staged: true }],
+      unstaged: [{ path: "replaced.txt", status: "untracked", staged: false }],
+    });
+    await expect(manager.shelveFiles(["replaced.txt"], "both")).rejects.toThrow("staged deletion");
+    expect(fs.readFileSync(target, "utf8")).toBe("new data");
+    expect(manager.getEntries()).toHaveLength(0);
+  });
+
+  it("捕获期间执行位改变时保留当前文件和恢复副本", async () => {
+    const target = path.join(workspaceRoot, "script");
+    fs.writeFileSync(target, "run", { mode: 0o644 });
+    gitService.getStatus.mockResolvedValue({ staged: [], unstaged: [{ path: "script", status: "untracked", staged: false }] });
+    gitService.getShelfPatch.mockImplementation(async () => { fs.chmodSync(target, 0o755); return "patch"; });
+    await expect(manager.shelveFiles(["script", "tracked"], "mode")).rejects.toThrow("retained for recovery");
+    expect(fs.statSync(target).mode & 0o777).toBe(0o755);
+    expect(fs.readFileSync(target, "utf8")).toBe("run");
   });
 
   // ── unshelve ─────────────────────────────────────────────

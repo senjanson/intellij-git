@@ -36,8 +36,31 @@ export interface ConsoleLogEntry {
 
 const MAX_CONSOLE_ENTRIES = 200;
 
+// For commands whose error text is matched: a localized Git (e.g. zh_CN)
+// would otherwise translate "fatal: path ... does not exist".
+const UNTRANSLATED_MESSAGES = { LC_ALL: "C" };
+
+/**
+ * Paths come from selected files, not user-authored pathspecs: a literal
+ * filename such as [draft].txt must never match other files. Per-path magic is
+ * used instead of GIT_LITERAL_PATHSPECS because that variable is inherited by
+ * hooks and by Git's own subprocesses (git stash -u cleans with ":/").
+ */
+export function literalPathspecs(paths: string[]): string[] {
+  return paths.map((filePath) => `:(literal)${filePath}`);
+}
+
+export interface CommitOptions {
+  /** "Name <email>", as IntelliJ's Author field. */
+  author?: string;
+  signOff?: boolean;
+}
+
+export type InteractiveRebaseAction = "pick" | "reword" | "edit" | "squash" | "fixup" | "drop";
+
 export class GitService {
   private _consoleLog: ConsoleLogEntry[] = [];
+  private static readonly _stashQueues = new Map<string, Promise<void>>();
 
   constructor(private readonly _workspaceRoot: string) {}
 
@@ -79,7 +102,10 @@ export class GitService {
       const { stdout } = await execFileAsync("git", args, {
         cwd: cwd || this._workspaceRoot,
         maxBuffer: MAX_BUFFER,
-        env: { ...process.env, GIT_TERMINAL_PROMPT: "0", ...extraEnv },
+        // The extension host has no terminal: a sequencer step that wants an
+        // editor (squash, rebase/cherry-pick --continue) would otherwise fail
+        // with "Terminal is dumb, but EDITOR unset". ":" accepts Git's message.
+        env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_EDITOR: ":", ...extraEnv },
       });
       this._logToConsole(args, stdout, false);
       return stdout;
@@ -89,6 +115,13 @@ export class GitService {
         .join("\n")
         .trim();
       this._logToConsole(args, output || error?.message || "Unknown error", true);
+      // Git reports merge conflicts and hook output on stdout; execFile's
+      // message only carries stderr, which left callers without the reason.
+      const reason = [error?.stderr, error?.stdout]
+        .filter((part): part is string => typeof part === "string" && !!part.trim())
+        .map((part) => part.trim())
+        .join("\n");
+      if (reason && error instanceof Error) error.message = reason;
       throw error;
     }
   }
@@ -110,9 +143,14 @@ export class GitService {
 
   // ── Log ──
 
+  /**
+   * `hashMatch` is the commit added to the first text-filtered page because
+   * its hash matches; it is not part of Git's paging, so later pages must
+   * skip one commit less.
+   */
   async getLog(
     filter: LogFilter = {},
-  ): Promise<{ commits: CommitInfo[]; hasMore: boolean }> {
+  ): Promise<{ commits: CommitInfo[]; hasMore: boolean; hashMatch?: string }> {
     const maxCount = filter.maxCount || 1000;
     // %b (body) placed LAST because it can contain any character including our separators
     // %G? = signature status (G=good, B=bad, U=unknown, N=no sig, E=expired)
@@ -156,7 +194,7 @@ export class GitService {
       args.push(`--before=${filter.dateTo}`);
     }
     if (filter.paths && filter.paths.length > 0) {
-      args.push("--", ...filter.paths);
+      args.push("--", ...literalPathspecs(filter.paths));
     } else {
       // Always add -- to disambiguate revisions from file paths.
       // This is needed when branch/directory names overlap (e.g. a dir named "claude"
@@ -180,7 +218,46 @@ export class GitService {
       commits.pop();
     }
 
+    // IntelliJ's "Text or hash" filter also matches a commit by its hash.
+    if (filter.text && !filter.skip) {
+      const byHash = await this._findCommitByHashText(filter, format);
+      if (byHash && !commits.some((commit) => commit.hash === byHash.hash)) {
+        const index = commits.findIndex(
+          (commit) => commit.commitTimestamp < byHash.commitTimestamp,
+        );
+        commits.splice(index < 0 ? commits.length : index, 0, byHash);
+        return { commits, hasMore, hashMatch: byHash.hash };
+      }
+    }
+
     return { commits, hasMore };
+  }
+
+  private async _findCommitByHashText(
+    filter: LogFilter,
+    format: string,
+  ): Promise<CommitInfo | undefined> {
+    const text = filter.text?.trim() ?? "";
+    if (!/^[0-9a-f]{4,40}$/i.test(text)) return undefined;
+    const resolved = (
+      await this.gitAllowNonZero(["rev-parse", "--verify", "--quiet", `${text}^{commit}`])
+    ).trim();
+    if (!resolved.toLowerCase().startsWith(text.toLowerCase())) return undefined;
+    if (filter.branch) {
+      try {
+        await this.git(["merge-base", "--is-ancestor", resolved, filter.branch]);
+      } catch {
+        return undefined;
+      }
+    }
+    // --no-walk shows only this commit while still applying the other filters.
+    const args = ["log", "--no-walk", `--format=${format}`, resolved];
+    if (filter.author) args.push(`--author=${filter.author}`);
+    if (filter.dateFrom) args.push(`--after=${filter.dateFrom}`);
+    if (filter.dateTo) args.push(`--before=${filter.dateTo}`);
+    args.push("--", ...literalPathspecs(filter.paths ?? []));
+    const record = (await this.git(args)).split(RECORD_SEP).find((r) => r.trim());
+    return record ? this._parseLogRecord(record) ?? undefined : undefined;
   }
 
   private _parseLogRecord(record: string): CommitInfo | null {
@@ -302,36 +379,30 @@ export class GitService {
       "--no-commit-id",
       "-r",
       "--name-status",
+      "-z",
       "-M",
+      "--diff-merges=first-parent",
       hash,
+      "--",
     ]);
     return this._parseNameStatus(output, false);
   }
 
   async getCommitDiff(hash: string, filePath?: string): Promise<string> {
-    const args = ["diff", `${hash}~1`, hash];
-    if (filePath) {
-      args.push("--", filePath);
-    }
-    try {
-      return await this.git(args);
-    } catch {
-      // First commit has no parent
-      return await this.git([
-        "diff",
-        "--empty-tree",
-        hash,
-        ...(filePath ? ["--", filePath] : []),
-      ]);
-    }
+    return this.git([
+      "diff-tree", "--root", "--no-commit-id", "-r", "-p", "-M",
+      "--diff-merges=first-parent", hash, "--", ...literalPathspecs(filePath ? [filePath] : []),
+    ]);
   }
 
   async getFileAtRevision(hash: string, filePath: string): Promise<string> {
-    return this.git(["show", `${hash}:${filePath}`]);
+    return this.git(["show", `${hash}:${filePath}`], undefined, UNTRANSLATED_MESSAGES);
   }
 
-  async getFileFromIndex(filePath: string): Promise<string> {
-    return this.git(["show", `:${filePath}`]);
+  /** Stage 0 is the normal index entry; 1–3 are base / ours / theirs of a conflict. */
+  async getFileFromIndex(filePath: string, stage: 0 | 1 | 2 | 3 = 0): Promise<string> {
+    const spec = stage ? `:${stage}:${filePath}` : `:${filePath}`;
+    return this.git(["show", spec], undefined, UNTRANSLATED_MESSAGES);
   }
 
   async getCompareFiles(
@@ -341,9 +412,11 @@ export class GitService {
     const output = await this.git([
       "diff",
       "--name-status",
+      "-z",
       "-M",
       branch1,
       branch2,
+      "--",
     ]);
     return this._parseNameStatus(output, false);
   }
@@ -525,12 +598,22 @@ export class GitService {
     return output.split("\n").filter(Boolean);
   }
 
+  /** Git's `branch.<name>.pushRemote`, else `remote.pushDefault`. */
+  async getConfiguredPushRemote(branch: string): Promise<string | undefined> {
+    for (const key of [`branch.${branch}.pushRemote`, "remote.pushDefault"]) {
+      const value = (await this.gitAllowNonZero(["config", "--get", key])).trim();
+      if (value) return value;
+    }
+    return undefined;
+  }
+
   async pushBranch(
     remote: string,
     branch: string,
     force?: boolean,
     setUpstream?: boolean,
     remoteBranch?: string,
+    sourceRevision?: string,
   ): Promise<string> {
     const args = ["push"];
     if (setUpstream) {
@@ -539,8 +622,9 @@ export class GitService {
     if (force) {
       args.push("--force-with-lease");
     }
-    const target =
-      remoteBranch && remoteBranch !== branch
+    const target = sourceRevision
+      ? `${sourceRevision}:refs/heads/${remoteBranch || branch}`
+      : remoteBranch && remoteBranch !== branch
         ? `${branch}:${remoteBranch}`
         : branch;
     args.push(remote, target);
@@ -559,7 +643,102 @@ export class GitService {
       .map((line) => line.replace(/^\*?\s+/, "").trim())
       .filter(
         (line) => !line.includes("HEAD detached") && !line.includes(" -> "),
-      );
+      )
+      // IntelliJ names remote branches "origin/main", not "remotes/origin/main".
+      .map((line) => line.replace(/^remotes\//, ""));
+  }
+
+  /**
+   * IntelliJ refuses to edit history already pushed to a protected branch
+   * (findProtectedRemoteBranch). Patterns are matched against the remote
+   * branch name without the remote, e.g. "main" for "origin/main".
+   */
+  async findProtectedRemoteBranchContaining(
+    hash: string,
+    patterns: string[],
+  ): Promise<string | undefined> {
+    if (patterns.length === 0) return undefined;
+    const output = await this.git([
+      "branch", "-r", "--contains", hash, "--format=%(refname:short)",
+    ]);
+    const [protectedRef] = await this._filterProtectedRemoteRefs(output.split("\n"), patterns);
+    return protectedRef;
+  }
+
+  /** Remote-tracking refs (short names) whose branch matches a protected pattern. */
+  private async _filterProtectedRemoteRefs(refs: string[], patterns: string[]): Promise<string[]> {
+    const regexes = patterns.flatMap((pattern) => {
+      try {
+        return [new RegExp(`^(?:${pattern})$`)];
+      } catch {
+        return [];
+      }
+    });
+    if (regexes.length === 0) return [];
+    const remotes = (await this.getRemotes()).sort((a, b) => b.length - a.length);
+    return refs.map((line) => line.trim()).filter((ref) => {
+      const remote = remotes.find((name) => ref.startsWith(`${name}/`));
+      if (!remote) return false;
+      const branch = ref.slice(remote.length + 1);
+      return branch !== "HEAD" && regexes.some((regex) => regex.test(branch));
+    });
+  }
+
+  /**
+   * IntelliJ GitAmendCommitService targets for "Amend specific commit": the
+   * recent commits below HEAD up to the first merge commit, without those
+   * already pushed to a protected branch.
+   */
+  async getAmendSpecificTargets(protectedPatterns: string[], limit = 20): Promise<CommitInfo[]> {
+    const merge = (await this.gitAllowNonZero(["rev-list", "--min-parents=2", "--max-count=1", "HEAD"])).trim();
+    const remoteRefs = (await this.git(["for-each-ref", "--format=%(refname:short)", "refs/remotes"])).split("\n");
+    const excluded = [...(merge ? [merge] : []), ...(await this._filterProtectedRemoteRefs(remoteRefs, protectedPatterns))];
+    const format = `${RECORD_SEP}%H${FIELD_SEP}%h${FIELD_SEP}%s${FIELD_SEP}%an${FIELD_SEP}%ae${FIELD_SEP}%aI${FIELD_SEP}%at${FIELD_SEP}%cI${FIELD_SEP}%ct${FIELD_SEP}%P${FIELD_SEP}%D${FIELD_SEP}%G?${FIELD_SEP}%GK${FIELD_SEP}%b`;
+    const output = await this.git([
+      "log", `--format=${format}`, `--max-count=${limit}`, "HEAD", ...(excluded.length ? ["--not", ...excluded] : []), "--",
+    ]);
+    const head = (await this.git(["rev-parse", "HEAD"])).trim();
+    return output
+      .split(RECORD_SEP)
+      .filter((record) => record.trim())
+      .flatMap((record) => this._parseLogRecord(record) ?? [])
+      .filter((commit) => commit.hash !== head);
+  }
+
+  /**
+   * IntelliJ GitCommitEditingActionBase.checkHeadLinearHistory: the selected
+   * commits must lie on a merge-free path from HEAD, otherwise rewriting them
+   * would silently linearize the merges in between. Returns the refusal
+   * reason, or undefined when the commits can be edited.
+   */
+  async checkHeadLinearHistory(hashes: string[]): Promise<string | undefined> {
+    const remaining = new Set<string>();
+    for (const hash of hashes) {
+      if (!/^[a-f0-9]{4,40}$/i.test(hash)) throw new Error(`Invalid commit hash: ${hash}`);
+      remaining.add((await this.git(["rev-parse", "--verify", `${hash}^{commit}`])).trim());
+    }
+    let depth = 0;
+    for (const hash of remaining) {
+      try {
+        await this.git(["merge-base", "--is-ancestor", hash, "HEAD"]);
+      } catch {
+        return `Commit ${hash} is not in the current branch`;
+      }
+      const count = parseInt((await this.git(["rev-list", "--count", `${hash}..HEAD`])).trim(), 10);
+      depth = Math.max(depth, (Number.isFinite(count) ? count : 0) + 1);
+    }
+    if (remaining.size === 0) return undefined;
+    const output = await this.git([
+      "rev-list", "--first-parent", "--parents", `--max-count=${depth}`, "HEAD",
+    ]);
+    for (const line of output.split("\n").map((l) => l.trim()).filter(Boolean)) {
+      const [hash, ...parents] = line.split(" ");
+      // A root or merge commit ends the linear path, selected or not.
+      if (parents.length !== 1) return `Commit ${hash} has ${parents.length} parents`;
+      remaining.delete(hash);
+      if (remaining.size === 0) return undefined;
+    }
+    return `Commit ${[...remaining][0]} is not in the current branch`;
   }
 
   async getCherryPickedCommits(
@@ -586,17 +765,25 @@ export class GitService {
   }
 
   async ignoreFile(filePath: string): Promise<void> {
+    this._resolveWorktreePath(filePath);
+    if (/[\r\n]/.test(filePath)) {
+      throw new Error("Git ignore rules cannot represent filenames containing line breaks");
+    }
     const gitignorePath = path.join(this._workspaceRoot, ".gitignore");
     let content = "";
     try {
       content = fs.readFileSync(gitignorePath, "utf-8");
-    } catch {
-      // File doesn't exist yet
+    } catch (error: any) {
+      if (error?.code !== "ENOENT") throw error;
     }
     if (!content.endsWith("\n") && content.length > 0) {
       content += "\n";
     }
-    content += filePath + "\n";
+    // Anchor to this repository and escape pattern syntax: "ignore file"
+    // must not silently ignore similarly named files in other directories.
+    const relative = path.relative(this._workspaceRoot, path.resolve(this._workspaceRoot, filePath))
+      .split(path.sep).join("/");
+    content += "/" + relative.replace(/([\\*?\[\]#! ])/g, "\\$1") + "\n";
     fs.writeFileSync(gitignorePath, content, "utf-8");
   }
 
@@ -612,7 +799,7 @@ export class GitService {
       "--follow",
       `--max-count=${maxCount + 1}`,
       "--",
-      filePath,
+      ...literalPathspecs([filePath]),
     ];
 
     const output = await this.git(args);
@@ -636,8 +823,17 @@ export class GitService {
 
   // ── Status & Stage ──
 
-  async getStatus(): Promise<{ staged: FileChange[]; unstaged: FileChange[] }> {
-    const output = await this.git(["status", "--porcelain=v2", "-z"]);
+  /**
+   * @param options.untracked false skips the untracked-file scan for callers
+   * that only need tracked changes (e.g. staged rename sources).
+   */
+  async getStatus(
+    options: { untracked?: boolean } = {},
+  ): Promise<{ staged: FileChange[]; unstaged: FileChange[] }> {
+    const untrackedMode = options.untracked === false ? "no" : await this._untrackedFilesMode();
+    const output = await this.git([
+      "status", "--porcelain=v2", `--untracked-files=${untrackedMode}`, "-z",
+    ]);
     const staged: FileChange[] = [];
     const unstaged: FileChange[] = [];
 
@@ -668,22 +864,21 @@ export class GitService {
           });
         }
       } else if (entry.startsWith("2 ")) {
-        // Rename: 2 XY sub mH mI mW hH hI X<score> path\torigPath
+        // With -z, both paths are NUL-separated; tabs belong to the filename.
         const parts = entry.split(" ");
         const xy = parts[1];
-        const rest = parts.slice(9).join(" ");
-        const [newPath] = rest.split("\t");
+        const newPath = parts.slice(9).join(" ");
         i++;
         const origPath = entries[i];
 
         const indexStatus = xy[0];
         const workTreeStatus = xy[1];
 
-        if (indexStatus === "R") {
+        if (indexStatus !== ".") {
           staged.push({
             path: newPath,
             oldPath: origPath,
-            status: "renamed",
+            status: this._mapStatusChar(indexStatus),
             staged: true,
           });
         }
@@ -733,13 +928,15 @@ export class GitService {
 
   private _parseNameStatus(output: string, staged: boolean): FileChange[] {
     const files: FileChange[] = [];
-    for (const line of output.split("\n").filter(Boolean)) {
-      const match = line.match(/^([ADMRC])\d*\t(.+?)(?:\t(.+))?$/);
-      if (!match) {
-        continue;
-      }
-      const [, statusChar, path1, path2] = match;
+    const fields = output.split("\0");
+    for (let i = 0; i < fields.length && fields[i];) {
+      const statusChar = fields[i++][0];
+      const path1 = fields[i++];
       const isRenameLike = statusChar === "R" || statusChar === "C";
+      const path2 = isRenameLike ? fields[i++] : undefined;
+      if (!path1 || (isRenameLike && !path2)) {
+        throw new Error("Incomplete Git name-status response");
+      }
       files.push({
         path: isRenameLike ? path2 || path1 : path1,
         oldPath: isRenameLike ? path1 : undefined,
@@ -751,67 +948,97 @@ export class GitService {
   }
 
   async stageFile(filePath: string): Promise<void> {
-    await this.git(["add", "--", filePath]);
+    await this.git(["add", "--", ...literalPathspecs([filePath])]);
   }
 
   async unstageFile(filePath: string): Promise<void> {
-    await this.git(["reset", "HEAD", "--", filePath]);
+    await this.unstageFiles([filePath]);
   }
 
   async stageFiles(filePaths: string[]): Promise<void> {
     if (filePaths.length === 0) return;
-    await this.git(["add", "--", ...filePaths]);
+    await this.git(["add", "--", ...literalPathspecs(filePaths)]);
   }
 
   async unstageFiles(filePaths: string[]): Promise<void> {
     if (filePaths.length === 0) return;
-    await this.git(["reset", "HEAD", "--", ...filePaths]);
+    const paths = literalPathspecs(await this._pathsWithRenameSources(filePaths));
+    if (await this._hasHead()) {
+      await this.git(["reset", "HEAD", "--", ...paths]);
+    } else {
+      await this.git(["rm", "--cached", "-r", "-f", "--ignore-unmatch", "--", ...paths]);
+    }
   }
 
   async stageAll(): Promise<void> {
     await this.git(["add", "-A"]);
   }
 
+  /** IntelliJ "Stage Without Content": record untracked files as intent-to-add. */
+  async stageWithoutContent(filePaths: string[]): Promise<void> {
+    if (filePaths.length === 0) return;
+    await this.git(["add", "--intent-to-add", "--", ...literalPathspecs(filePaths)]);
+  }
+
   async unstageAll(): Promise<void> {
-    await this.git(["reset", "HEAD"]);
+    if (await this._hasHead()) {
+      await this.git(["reset", "HEAD"]);
+    } else {
+      await this.git(["rm", "--cached", "-r", "-f", "--ignore-unmatch", "--", "."]);
+    }
+  }
+
+  /**
+   * IntelliJ staging-area Rollback (GitRevertOperation): restores the working
+   * tree from the index, so staged changes of the same files are kept.
+   */
+  async revertUnstagedFiles(filePaths: string[]): Promise<void> {
+    if (filePaths.length === 0) return;
+    for (const filePath of filePaths) this._resolveWorktreePath(filePath);
+    await this.git(["checkout", "--", ...literalPathspecs(filePaths)]);
   }
 
   async revertFile(filePath: string): Promise<void> {
-    const untracked = (
-      await this.gitAllowNonZero([
-        "ls-files",
-        "--others",
-        "--exclude-standard",
-        "--",
-        filePath,
-      ])
-    )
-      .split("\n")
-      .map((line) => line.trim())
-      .filter(Boolean);
-
-    if (untracked.includes(filePath)) {
-      const absPath = path.join(this._workspaceRoot, filePath);
-      if (fs.existsSync(absPath)) {
-        fs.rmSync(absPath, { recursive: true, force: true });
-      }
-      return;
-    }
-
+    // A staged deletion can coexist with an untracked file at the same path.
+    // Decide from HEAD, not ls-files --others, so rollback restores that file.
     await this.resetFileToHead(filePath);
   }
 
   async resetFileToHead(filePath: string): Promise<void> {
-    const existsInHead = await this._fileExistsInHead(filePath);
-    await this.gitAllowNonZero(["reset", "HEAD", "--", filePath]);
-    if (existsInHead) {
-      await this.gitAllowNonZero(["checkout", "--", filePath]);
-      return;
+    this._resolveWorktreePath(filePath);
+    const paths = await this._pathsWithRenameSources([filePath]);
+    for (const originalPath of paths) {
+      if (originalPath !== filePath && this._worktreeEntryExists(this._resolveWorktreePath(originalPath))) {
+        throw new Error(`Cannot restore renamed file because '${originalPath}' already exists`);
+      }
     }
-
-    const absPath = path.join(this._workspaceRoot, filePath);
-    if (fs.existsSync(absPath)) {
-      fs.rmSync(absPath, { recursive: true, force: true });
+    const hasHead = await this._hasHead();
+    const headPaths = hasHead
+      ? (await this.git(["ls-tree", "-z", "--name-only", "HEAD", "--", ...literalPathspecs(paths)]))
+          .split("\0").filter(Boolean)
+      : [];
+    if (hasHead) {
+      await this.git(["reset", "HEAD", "--", ...literalPathspecs(paths)]);
+    } else {
+      await this.git(["rm", "--cached", "-r", "-f", "--ignore-unmatch", "--", ...literalPathspecs(paths)]);
+    }
+    // A failed read/reset must stop here. Treating any Git error as "not in
+    // HEAD" used to delete working files even when the index was locked.
+    if (headPaths.length) {
+      for (const headPath of headPaths) {
+        const absolute = this._resolveWorktreePath(headPath);
+        if (headPath !== filePath && this._worktreeEntryExists(absolute)) {
+          throw new Error(`Cannot restore renamed file because '${headPath}' already exists`);
+        }
+      }
+      await this.git(["checkout", "--", ...literalPathspecs(headPaths)]);
+    }
+    for (const selectedPath of paths) {
+      if (headPaths.includes(selectedPath)) continue;
+      const absPath = this._resolveWorktreePath(selectedPath);
+      if (this._worktreeEntryExists(absPath)) {
+        fs.rmSync(absPath, { recursive: true, force: true });
+      }
     }
   }
 
@@ -821,6 +1048,7 @@ export class GitService {
     message: string,
     amend: boolean = false,
     noVerify: boolean = false,
+    options: CommitOptions = {},
   ): Promise<string> {
     const args = ["commit", "-m", message];
     if (amend) {
@@ -829,10 +1057,19 @@ export class GitService {
     if (noVerify) {
       args.push("--no-verify");
     }
+    args.push(...this._commitOptionArgs(options));
     const output = await this.git(args);
     // Extract hash from output like "[branch abc1234] message"
     const match = output.match(/\[.+?\s+([a-f0-9]+)\]/);
     return match ? match[1] : "";
+  }
+
+  private _commitOptionArgs(options: CommitOptions): string[] {
+    const args: string[] = [];
+    const author = options.author?.trim();
+    if (author) args.push(`--author=${author}`);
+    if (options.signOff) args.push("--signoff");
+    return args;
   }
 
   // ── Push / Pull / Fetch ──
@@ -856,11 +1093,20 @@ export class GitService {
   }
 
   async pull(strategy?: "merge" | "rebase"): Promise<string> {
-    const args = ["pull"];
-    if (strategy === "rebase") {
-      args.push("--rebase");
+    // Without a reconcile setting a bare `git pull` refuses to reconcile
+    // diverged branches, so name the strategy. An unspecified strategy still
+    // honours what the user configured: branch.<name>.rebase (which wins
+    // over pull.rebase), pull.rebase or pull.ff.
+    if (strategy === "rebase") return this.git(["pull", "--rebase"]);
+    if (strategy === undefined) {
+      const branch = await this.getCurrentBranch().catch(() => "");
+      const keys = [...(branch && branch !== "HEAD" ? [`branch.${branch}.rebase`] : []), "pull.rebase", "pull.ff"];
+      for (const key of keys) {
+        const configured = (await this.gitAllowNonZero(["config", "--get", key])).trim();
+        if (configured) return this.git(["pull"]);
+      }
     }
-    return this.git(args);
+    return this.git(["pull", "--no-rebase"]);
   }
 
   async pullWithOptions(
@@ -875,6 +1121,9 @@ export class GitService {
         break;
       case "ff-only":
         args.push("--ff-only");
+        break;
+      default:
+        args.push("--no-rebase");
         break;
     }
     if (remote) args.push(remote);
@@ -962,7 +1211,7 @@ export class GitService {
       ? filePath
       : path.join(this._workspaceRoot, filePath);
     const relPath = path.relative(this._workspaceRoot, absPath);
-    const output = await this.git(["blame", "--porcelain", "--", relPath]);
+    const output = await this.git(["blame", "--line-porcelain", "--", relPath]);
     return this._parseBlameOutput(output);
   }
 
@@ -975,7 +1224,7 @@ export class GitService {
     let lineNum = 0;
 
     for (const line of output.split("\n")) {
-      const hashMatch = line.match(/^([a-f0-9]{40})\s+\d+\s+(\d+)/);
+      const hashMatch = line.match(/^([a-f0-9]{40,64})\s+\d+\s+(\d+)/);
       if (hashMatch) {
         currentHash = hashMatch[1];
         lineNum = parseInt(hashMatch[2], 10);
@@ -986,8 +1235,7 @@ export class GitService {
       } else if (line.startsWith("summary ")) {
         summary = line.substring(8);
       } else if (line.startsWith("\t")) {
-        const isUncommitted =
-          currentHash === "0000000000000000000000000000000000000000";
+        const isUncommitted = /^0+$/.test(currentHash);
         blames.push({
           hash: currentHash,
           shortHash: currentHash.substring(0, 8),
@@ -1006,11 +1254,16 @@ export class GitService {
   // ── Diff ──
 
   async getWorkingDiff(filePath: string, staged: boolean): Promise<string> {
-    const args = ["diff"];
+    // Hunk/line staging rebuilds patches from this text and applies them with
+    // -p1, so user diff settings (noprefix, mnemonicPrefix, external diff,
+    // forced color) must not change its shape.
+    const args = [
+      "diff", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/",
+    ];
     if (staged) {
       args.push("--cached");
     }
-    args.push("--", filePath);
+    args.push("--", ...literalPathspecs([filePath]));
     return this.git(args);
   }
 
@@ -1041,7 +1294,8 @@ export class GitService {
   }
 
   async getShelfPatch(filePath: string): Promise<string> {
-    return this.gitAllowNonZero(["diff", "HEAD", "--", filePath]);
+    const paths = await this._pathsWithRenameSources([filePath]);
+    return this.git(["diff", "--binary", "HEAD", "--", ...literalPathspecs(paths)]);
   }
 
   // ── Cherry-pick / Revert / Reset ──
@@ -1054,14 +1308,46 @@ export class GitService {
     await this.git(["revert", "--no-edit", hash]);
   }
 
+  /**
+   * VcsBundle "Get from Revision" (GetVersionAction): write the files as they
+   * are at `hash` into the working tree only. The index is left alone, and a
+   * file the revision does not have is deleted locally.
+   */
   async extractChangesFromCommit(
     hash: string,
     filePaths: string[],
   ): Promise<void> {
-    // Cherry-pick specific files from a commit using checkout
     for (const filePath of filePaths) {
-      await this.git(["checkout", hash, "--", filePath]);
+      let existsInRevision = true;
+      try {
+        await this.git(["cat-file", "-e", `${hash}:${filePath}`]);
+      } catch {
+        existsInRevision = false;
+      }
+      if (existsInRevision) {
+        await this.git(["restore", `--source=${hash}`, "--worktree", "--", ...literalPathspecs([filePath])]);
+      } else {
+        await fs.promises.rm(path.join(this._workspaceRoot, filePath), { force: true });
+      }
     }
+  }
+
+  /** The given repo-relative paths that differ from HEAD or are untracked. */
+  async getLocallyModifiedPaths(filePaths: string[]): Promise<string[]> {
+    if (filePaths.length === 0) return [];
+    const output = await this.git([
+      "status", "--porcelain=v1", "-z", "--untracked-files=all", "--", ...literalPathspecs(filePaths),
+    ]);
+    const changed = new Set<string>();
+    const tokens = output.split("\0");
+    for (let i = 0; i < tokens.length; i++) {
+      const entry = tokens[i];
+      if (entry.length < 4) continue;
+      changed.add(entry.slice(3));
+      // Renames and copies are followed by their source path.
+      if (/[RC]/.test(entry.slice(0, 2))) changed.add(tokens[++i] ?? "");
+    }
+    return filePaths.filter((filePath) => changed.has(filePath));
   }
 
   async resetToCommit(
@@ -1232,6 +1518,10 @@ export class GitService {
   }
 
   async stashPush(message?: string, filePaths?: string[]): Promise<void> {
+    await this._enqueueStashOperation(() => this._stashPush(message, filePaths));
+  }
+
+  private async _stashPush(message?: string, filePaths?: string[]): Promise<void> {
     const args = ["stash", "push"];
     const { unstaged } = await this.getStatus();
     const untrackedPaths = new Set(
@@ -1250,25 +1540,60 @@ export class GitService {
       args.push("-m", message);
     }
     if (filePaths && filePaths.length > 0) {
-      args.push("--", ...filePaths);
+      args.push("--", ...literalPathspecs(filePaths));
     }
     await this.git(args);
   }
 
-  async stashPop(index: number = 0): Promise<void> {
-    await this.git(["stash", "pop", `stash@{${index}}`]);
+  async stashPop(index: number = 0, hash?: string): Promise<void> {
+    await this._enqueueStashOperation(async () => {
+      const ref = await this._resolveStashRef(index, hash);
+      await this.git(["stash", "pop", ref]);
+    });
   }
 
-  async stashApply(index: number = 0): Promise<void> {
-    await this.git(["stash", "apply", `stash@{${index}}`]);
+  async stashApply(index: number = 0, hash?: string): Promise<void> {
+    await this._enqueueStashOperation(async () => {
+      const ref = await this._resolveStashRef(index, hash);
+      await this.git(["stash", "apply", hash || ref]);
+    });
   }
 
-  async stashDrop(index: number): Promise<void> {
-    await this.git(["stash", "drop", `stash@{${index}}`]);
+  async stashDrop(index: number, hash?: string): Promise<void> {
+    await this._enqueueStashOperation(async () => {
+      const ref = await this._resolveStashRef(index, hash);
+      await this.git(["stash", "drop", ref]);
+    });
   }
 
   async stashClear(): Promise<void> {
-    await this.git(["stash", "clear"]);
+    await this._enqueueStashOperation(async () => {
+      await this.git(["stash", "clear"]);
+    });
+  }
+
+  private async _resolveStashRef(index: number, hash?: string): Promise<string> {
+    if (!Number.isInteger(index) || index < 0) throw new Error("Invalid stash index");
+    if (!hash) return `stash@{${index}}`;
+    const entry = (await this.stashList()).find((stash) => stash.hash === hash);
+    if (!entry) throw new Error("The selected stash no longer exists. Refresh and retry.");
+    return entry.ref;
+  }
+
+  private async _enqueueStashOperation(operation: () => Promise<void>): Promise<void> {
+    // Linked worktrees share refs/stash even though they have separate indexes.
+    const key = path.resolve(resolveGitCommonDir(this._workspaceRoot));
+    const previous = GitService._stashQueues.get(key) ?? Promise.resolve();
+    const current = previous.then(operation);
+    const settled = current.catch(() => undefined);
+    GitService._stashQueues.set(key, settled);
+    try {
+      await current;
+    } finally {
+      if (GitService._stashQueues.get(key) === settled) {
+        GitService._stashQueues.delete(key);
+      }
+    }
   }
 
   async stashShow(index: number = 0): Promise<FileChange[]> {
@@ -1276,6 +1601,7 @@ export class GitService {
       "stash",
       "show",
       "--name-status",
+      "-z",
       `stash@{${index}}`,
     ]);
     return this._parseNameStatus(output, false);
@@ -1291,8 +1617,9 @@ export class GitService {
     await this._assertCommitOnCurrentBranch(hash, "reword");
     // For HEAD commit, use amend
     const headHash = (await this.git(["rev-parse", "HEAD"])).trim();
-    if (hash === headHash) {
-      await this.git(["commit", "--amend", "-m", newMessage]);
+    if (hash === headHash || headHash.startsWith(hash.toLowerCase())) {
+      // --only without paths: change the message, never fold staged changes in.
+      await this.git(["commit", "--amend", "--only", "--allow-empty", "--no-verify", "-m", newMessage]);
     } else {
       const gitDir = resolveGitDir(this._workspaceRoot);
       const suffix = crypto.randomBytes(8).toString("hex");
@@ -1563,68 +1890,120 @@ export class GitService {
   getOperationState(): {
     type: "none" | "merge" | "rebase" | "cherry-pick" | "revert";
     detail?: string;
+    message?: string;
   } {
     const gitDir = resolveGitDir(this._workspaceRoot);
+    // Git's prepared message (MERGE_MSG / SQUASH_MSG), which IntelliJ puts in
+    // the commit message field while an operation is in progress.
+    const preparedMessage = (): string | undefined => {
+      for (const name of ["MERGE_MSG", "SQUASH_MSG"]) {
+        const message = this._readMessageFile(path.join(gitDir, name));
+        if (message) return message;
+      }
+      return undefined;
+    };
     if (fs.existsSync(path.join(gitDir, "MERGE_HEAD"))) {
-      return { type: "merge" };
+      return { type: "merge", message: preparedMessage() };
     }
     if (
       fs.existsSync(path.join(gitDir, "rebase-merge")) ||
       fs.existsSync(path.join(gitDir, "rebase-apply"))
     ) {
-      let detail: string | undefined;
-      try {
-        const msgPath = path.join(gitDir, "rebase-merge", "message");
-        if (fs.existsSync(msgPath)) {
-          detail = fs.readFileSync(msgPath, "utf-8").trim();
-        }
-      } catch {
-        /* ignore */
-      }
-      return { type: "rebase", detail };
+      // During squash the message file holds Git's commented template; show
+      // the subject of the commit being applied.
+      const message =
+        this._readMessageFile(path.join(gitDir, "rebase-merge", "message")) ??
+        this._readMessageFile(path.join(gitDir, "rebase-apply", "msg"));
+      return { type: "rebase", detail: message?.split("\n")[0] };
     }
     if (fs.existsSync(path.join(gitDir, "CHERRY_PICK_HEAD"))) {
-      return { type: "cherry-pick" };
+      return { type: "cherry-pick", message: preparedMessage() };
     }
     if (fs.existsSync(path.join(gitDir, "REVERT_HEAD"))) {
-      return { type: "revert" };
+      return { type: "revert", message: preparedMessage() };
     }
     return { type: "none" };
+  }
+
+  /** Reads a Git message file without comment lines, as `commit --cleanup=strip` would. */
+  private _readMessageFile(filePath: string): string | undefined {
+    try {
+      if (!fs.existsSync(filePath)) return undefined;
+      const message = fs
+        .readFileSync(filePath, "utf-8")
+        .split(/\r?\n/)
+        .filter((line) => !line.startsWith("#"))
+        .join("\n")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
+      return message || undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   // ── Conflict Files ──
 
   async getConflictFiles(): Promise<FileChange[]> {
-    const output = await this.git(["diff", "--name-only", "--diff-filter=U"]);
+    const output = await this.git(["diff", "--name-only", "-z", "--diff-filter=U"]);
     return output
-      .split("\n")
+      .split("\0")
       .filter(Boolean)
       .map((p) => ({
-        path: p.trim(),
+        path: p,
         status: "conflicted" as FileStatus,
         staged: false,
       }));
   }
 
+  /**
+   * The unmerged index entries (mode, blob, stage) of a file. They identify a
+   * conflict: once it is resolved, aborted or replaced they change.
+   */
+  async getUnmergedEntries(filePath: string): Promise<string> {
+    const output = await this.git(["ls-files", "-u", "-z", "--", ...literalPathspecs([filePath])]);
+    return output.split("\0").filter(Boolean).sort().join("\n");
+  }
+
+  /** The file's `conflict-marker-size` attribute, Git's default 7 otherwise. */
+  async getConflictMarkerSize(filePath: string): Promise<number> {
+    const output = await this.gitAllowNonZero(["check-attr", "-z", "conflict-marker-size", "--", filePath]);
+    const value = parseInt(output.split("\0")[2] ?? "", 10);
+    return Number.isInteger(value) && value > 0 ? value : 7;
+  }
+
   async acceptTheirs(filePath: string): Promise<void> {
-    await this.git(["checkout", "--theirs", "--", filePath]);
-    await this.git(["add", "--", filePath]);
+    await this.git(["checkout", "--theirs", "--", ...literalPathspecs([filePath])]);
+    await this.git(["add", "--", ...literalPathspecs([filePath])]);
   }
 
   async acceptYours(filePath: string): Promise<void> {
-    await this.git(["checkout", "--ours", "--", filePath]);
-    await this.git(["add", "--", filePath]);
+    await this.git(["checkout", "--ours", "--", ...literalPathspecs([filePath])]);
+    await this.git(["add", "--", ...literalPathspecs([filePath])]);
   }
 
   // ── Compare two commits ──
+
+  /** Vcs.ShowDiffWithLocal: every file that differs between a commit and the working tree. */
+  async compareWithWorkingTree(hash: string): Promise<FileChange[]> {
+    const output = await this.git(["diff", "--name-status", "-z", "-M", hash, "--"]);
+    return this._parseNameStatus(output, false);
+  }
+
+  async listFilesAtRevision(hash: string): Promise<string[]> {
+    const output = await this.git(["ls-tree", "-r", "-z", "--name-only", hash]);
+    return output.split("\0").filter(Boolean);
+  }
 
   async compareCommits(hash1: string, hash2: string): Promise<FileChange[]> {
     const output = await this.git([
       "diff",
       "--name-status",
+      "-z",
       "-M",
       hash1,
       hash2,
+      "--",
     ]);
     return this._parseNameStatus(output, false);
   }
@@ -1653,20 +2032,6 @@ export class GitService {
 
   // ── Push up to commit ──
 
-  async pushUpToCommit(
-    hash: string,
-    remote: string = "origin",
-    branch?: string,
-  ): Promise<void> {
-    const currentBranch = branch || (await this.getCurrentBranch());
-    await this.git([
-      "push",
-      "--force-with-lease",
-      remote,
-      `${hash}:refs/heads/${currentBranch}`,
-    ]);
-  }
-
   // ── Patch ──
 
   async createPatch(filePaths?: string[], staged?: boolean): Promise<string> {
@@ -1675,7 +2040,7 @@ export class GitService {
       args.push("--cached");
     }
     if (filePaths && filePaths.length > 0) {
-      args.push("--", ...filePaths);
+      args.push("--", ...literalPathspecs(filePaths));
     }
     return this.git(args);
   }
@@ -1751,33 +2116,50 @@ export class GitService {
     if (!primaryRemote) return null;
 
     let baseUrl = primaryRemote.fetchUrl;
-    // Convert SSH URL to HTTPS
-    const sshMatch = baseUrl.match(/^git@([^:]+):(.+?)(?:\.git)?$/);
+    // Convert scp-style and URL-style SSH remotes to browser URLs. Local
+    // paths have no corresponding browser destination.
+    const sshMatch = baseUrl.match(/^[^/@:]+@([^:]+):(.+)$/);
     if (sshMatch) {
       baseUrl = `https://${sshMatch[1]}/${sshMatch[2]}`;
-    } else {
-      baseUrl = baseUrl.replace(/\.git$/, "");
     }
+    let remoteUrl: URL;
+    try {
+      remoteUrl = new URL(baseUrl);
+    } catch {
+      return null;
+    }
+    if (remoteUrl.protocol === "ssh:" || remoteUrl.protocol === "git:") {
+      remoteUrl = new URL(`https://${remoteUrl.hostname}${remoteUrl.pathname}`);
+    }
+    if (remoteUrl.protocol !== "https:" && remoteUrl.protocol !== "http:") return null;
+    remoteUrl.username = "";
+    remoteUrl.password = "";
+    remoteUrl.search = "";
+    remoteUrl.hash = "";
+    remoteUrl.pathname = remoteUrl.pathname.replace(/\/$/, "").replace(/\.git$/, "");
+    baseUrl = remoteUrl.toString().replace(/\/$/, "");
 
     if (!filePath && !hash) {
       return baseUrl;
     }
 
-    const isGitHub = baseUrl.includes("github.com");
-    const isGitLab = baseUrl.includes("gitlab");
+    const isGitHub = remoteUrl.hostname === "github.com";
+    const isGitLab = remoteUrl.hostname.includes("gitlab");
 
     if (hash && !filePath) {
       // Link to commit
-      if (isGitHub) return `${baseUrl}/commit/${hash}`;
-      if (isGitLab) return `${baseUrl}/-/commit/${hash}`;
-      return `${baseUrl}/commit/${hash}`;
+      const encodedHash = encodeURIComponent(hash);
+      if (isGitLab) return `${baseUrl}/-/commit/${encodedHash}`;
+      return `${baseUrl}/commit/${encodedHash}`;
     }
 
     if (filePath) {
       const ref = hash || "HEAD";
-      const branch = ref === "HEAD" ? await this.getCurrentBranch() : ref;
+      let branch = ref === "HEAD" ? await this.getCurrentBranch() : ref;
+      if (branch === "HEAD") branch = (await this.git(["rev-parse", "HEAD"])).trim();
+      const target = `${encodeURIComponent(branch)}/${filePath.split(path.sep).join("/").split("/").map(encodeURIComponent).join("/")}`;
       if (isGitHub) {
-        let url = `${baseUrl}/blob/${branch}/${filePath}`;
+        let url = `${baseUrl}/blob/${target}`;
         if (startLine) {
           url += `#L${startLine}`;
           if (endLine && endLine !== startLine) url += `-L${endLine}`;
@@ -1785,14 +2167,14 @@ export class GitService {
         return url;
       }
       if (isGitLab) {
-        let url = `${baseUrl}/-/blob/${branch}/${filePath}`;
+        let url = `${baseUrl}/-/blob/${target}`;
         if (startLine) {
           url += `#L${startLine}`;
           if (endLine && endLine !== startLine) url += `-${endLine}`;
         }
         return url;
       }
-      return `${baseUrl}/blob/${branch}/${filePath}`;
+      return `${baseUrl}/blob/${target}`;
     }
 
     return baseUrl;
@@ -1891,22 +2273,22 @@ export class GitService {
     await this.git(["fetch", "--unshallow"]);
   }
 
+  /**
+   * Wholly ignored directories are reported once with a trailing "/", like
+   * IntelliJ's `git status --ignored` listing, instead of every file inside
+   * (node_modules alone can hold hundreds of thousands).
+   */
   async getIgnoredFiles(): Promise<string[]> {
-    try {
-      const output = await this.gitAllowNonZero([
-        "ls-files",
-        "--others",
-        "--ignored",
-        "--exclude-standard",
-        "-z",
-      ]);
-      return output
-        .split("\0")
-        .map((l) => l.trim())
-        .filter(Boolean);
-    } catch {
-      return [];
-    }
+    const output = await this.git([
+      "ls-files",
+      "--others",
+      "--ignored",
+      "--exclude-standard",
+      "--directory",
+      "-z",
+    ]);
+    // NUL is the only separator: whitespace can be part of a Git path.
+    return output.split("\0").filter(Boolean);
   }
 
   // ── Line-level staging ──
@@ -1915,12 +2297,13 @@ export class GitService {
     filePath: string,
     lineRefs: string[],
     isStaged: boolean,
+    expectedDiff?: string,
   ): Promise<void> {
-    // Get the diff for this file
-    const diffArgs = isStaged
-      ? ["diff", "--cached", "--", filePath]
-      : ["diff", "--", filePath];
-    const diff = await this.git(diffArgs);
+    // Same command as the preview, so expectedDiff compares like with like.
+    const diff = await this.getWorkingDiff(filePath, isStaged);
+    if (expectedDiff !== undefined && diff !== expectedDiff) {
+      throw new Error("The file changed since this preview. Refresh and select the lines again.");
+    }
     if (!diff.trim()) return;
 
     // Build a selective patch keeping only the selected line numbers
@@ -1956,6 +2339,9 @@ export class GitService {
     let hunkNewCount = 0;
     let hunkSelectedCount = 0;
     let hasSelectedHunk = false;
+    let previousLineEmitted = false;
+    let oldLineCount = 0;
+    let newLineCount = 0;
 
     const finalizeHunk = () => {
       if (hunkHeaderIdx >= 0) {
@@ -1964,9 +2350,12 @@ export class GitService {
           return;
         }
         hasSelectedHunk = true;
+        oldLineCount += hunkOldCount;
+        newLineCount += hunkNewCount;
         // Rewrite the hunk header with correct counts
         result[hunkHeaderIdx] =
-          `@@ -${hunkOldStart},${hunkOldCount} +${hunkNewStart},${hunkNewCount} @@`;
+          `@@ -${hunkOldCount > 0 ? Math.max(1, hunkOldStart) : hunkOldStart},${hunkOldCount}` +
+          ` +${hunkNewCount > 0 ? Math.max(1, hunkNewStart) : hunkNewStart},${hunkNewCount} @@`;
       }
     };
 
@@ -1976,12 +2365,10 @@ export class GitService {
         continue;
       }
 
-      if (
-        line.startsWith("diff ") ||
-        line.startsWith("index ") ||
-        line.startsWith("--- ") ||
-        line.startsWith("+++ ")
-      ) {
+      if (line.startsWith("diff ") || (!inHunk && (
+        line.startsWith("index ") || line.startsWith("--- ") ||
+        line.startsWith("+++ ") || line.includes("file mode ")
+      ))) {
         if (inHunk) finalizeHunk();
         inHunk = false;
         result.push(line);
@@ -2003,14 +2390,17 @@ export class GitService {
         hunkOldCount = 0;
         hunkNewCount = 0;
         hunkSelectedCount = 0;
+        previousLineEmitted = false;
         continue;
       }
 
       if (!inHunk) continue;
 
       if (line.startsWith("+")) {
+        previousLineEmitted = false;
         if (lineSet.has(`${hunkIndex}:add:${currentNewLine}`)) {
           result.push(line);
+          previousLineEmitted = true;
           hunkNewCount++;
           hunkSelectedCount++;
         } else {
@@ -2019,14 +2409,17 @@ export class GitService {
           // not exist in the source and must be omitted.
           if (reverse) {
             result.push(" " + line.substring(1));
+            previousLineEmitted = true;
             hunkOldCount++;
             hunkNewCount++;
           }
         }
         currentNewLine++;
       } else if (line.startsWith("-")) {
+        previousLineEmitted = false;
         if (lineSet.has(`${hunkIndex}:del:${currentOldLine}`)) {
           result.push(line);
+          previousLineEmitted = true;
           hunkOldCount++;
           hunkSelectedCount++;
         } else {
@@ -2034,15 +2427,17 @@ export class GitService {
           // source but not in the reverse source.
           if (!reverse) {
             result.push(" " + line.substring(1));
+            previousLineEmitted = true;
             hunkOldCount++;
             hunkNewCount++;
           }
         }
         currentOldLine++;
       } else if (line.startsWith("\\ No newline at end of file")) {
-        result.push(line);
+        if (previousLineEmitted) result.push(line);
       } else {
         result.push(line);
+        previousLineEmitted = true;
         currentOldLine++;
         currentNewLine++;
         hunkOldCount++;
@@ -2055,7 +2450,31 @@ export class GitService {
       return null;
     }
 
-    const patchText = `${result.join("\n")}\n`;
+    // Partially undoing a new file or staging part of a deletion leaves a
+    // file on both sides. /dev/null and create/delete metadata would otherwise
+    // make Git reject the selective patch or remove the remaining contents.
+    const headerLines = result.slice(0, result.findIndex((line) => line.startsWith("@@ ")));
+    const oldHeader = headerLines.findIndex((line) => line === "--- /dev/null");
+    const newHeader = headerLines.findIndex((line) => line === "+++ /dev/null");
+    let normalizedFileBoundary = false;
+    if (oldHeader >= 0 && oldLineCount > 0) {
+      const target = headerLines.find((line) => line.startsWith("+++ "));
+      if (target) {
+        result[oldHeader] = target.replace(/^\+\+\+ ("?)b\//, "--- $1a/");
+        normalizedFileBoundary = true;
+      }
+    }
+    if (newHeader >= 0 && newLineCount > 0) {
+      const source = headerLines.find((line) => line.startsWith("--- "));
+      if (source) {
+        result[newHeader] = source.replace(/^--- ("?)a\//, "+++ $1b/");
+        normalizedFileBoundary = true;
+      }
+    }
+    const patchLines = normalizedFileBoundary
+      ? result.filter((line) => !/^(?:new file mode |deleted file mode |index )/.test(line))
+      : result;
+    const patchText = `${patchLines.join("\n")}\n`;
     return patchText.trim() ? patchText : null;
   }
 
@@ -2071,14 +2490,18 @@ export class GitService {
     remote: string,
     branch: string,
     remoteBranch?: string,
+    upToHash?: string,
   ): Promise<CommitInfo[]> {
     const targetBranch = remoteBranch || branch;
     const remoteRef = `${remote}/${targetBranch}`;
+    const source = upToHash || branch;
     const format = `${RECORD_SEP}%H${FIELD_SEP}%h${FIELD_SEP}%s${FIELD_SEP}%an${FIELD_SEP}%ae${FIELD_SEP}%aI${FIELD_SEP}%at${FIELD_SEP}%cI${FIELD_SEP}%ct${FIELD_SEP}%P${FIELD_SEP}%D${FIELD_SEP}%G?${FIELD_SEP}%GK${FIELD_SEP}%b`;
-    const revisionRange = (await this._remoteRefExists(remoteRef))
-      ? `${remoteRef}..${branch}`
-      : branch;
-    const output = await this.git(["log", `--format=${format}`, revisionRange, "--"]);
+    // IntelliJ GitOutgoingCommitsProvider: a new remote branch receives the
+    // commits that no branch of that remote has yet.
+    const revisions = (await this._remoteRefExists(remoteRef))
+      ? [`${remoteRef}..${source}`]
+      : [source, "--not", `--remotes=${remote}`, "--max-count=1000"];
+    const output = await this.git(["log", `--format=${format}`, ...revisions, "--"]);
     const records = output.split(RECORD_SEP).filter((r) => r.trim());
     const commits: CommitInfo[] = [];
     for (const record of records) {
@@ -2106,47 +2529,212 @@ export class GitService {
       });
   }
 
+  /**
+   * Entries for IntelliJ's "Interactively Rebase from Here…": the selected
+   * commit and everything above it, oldest first, as Git would list them
+   * (merge commits are linearised away; rebase.autoSquash is honoured).
+   */
+  async getInteractiveRebaseEntries(fromHash: string, options: { autosquash?: boolean } = {}): Promise<{
+    onto: string | null;
+    entries: Array<{
+      hash: string;
+      subject: string;
+      message: string;
+      action: InteractiveRebaseAction;
+      overrideMessage?: boolean;
+    }>;
+  }> {
+    if (!/^[0-9a-f]{4,40}$/i.test(fromHash)) throw new Error(`Invalid commit hash: ${fromHash}`);
+    await this._assertCommitOnCurrentBranch(fromHash, "rebase from");
+    const parents = (await this.git(["rev-list", "--parents", "-n", "1", fromHash])).trim().split(/\s+/).slice(1);
+    const onto = parents[0] ?? null;
+    const output = await this.git([
+      "log", "--reverse", "--no-merges", `--format=%H${FIELD_SEP}%s${FIELD_SEP}%B${RECORD_SEP}`,
+      onto ? `${onto}..HEAD` : "HEAD", "--",
+    ]);
+    let entries = output
+      .split(RECORD_SEP)
+      .map((record) => record.replace(/^\n/, ""))
+      .filter((record) => record.trim())
+      .map((record) => {
+        const [hash, subject, ...body] = record.split(FIELD_SEP);
+        return {
+          hash,
+          subject,
+          message: body.join(FIELD_SEP).replace(/\s+$/, ""),
+          action: "pick" as InteractiveRebaseAction,
+          overrideMessage: undefined as boolean | undefined,
+        };
+      });
+    const autoSquash = (await this.gitAllowNonZero(["config", "--bool", "--get", "rebase.autoSquash"])).trim();
+    if (options.autosquash !== false && autoSquash === "true") entries = this._applyAutosquash(entries);
+    return { onto, entries };
+  }
+
+  /** git rebase --autosquash ordering, applied before the dialog is shown. */
+  private _applyAutosquash<T extends {
+    hash: string;
+    subject: string;
+    action: InteractiveRebaseAction;
+    overrideMessage?: boolean;
+  }>(
+    entries: T[],
+  ): T[] {
+    const result: T[] = [];
+    const pending = [...entries];
+    const marker = /^(fixup|squash|amend)! /;
+    const placed = new Set<T>();
+    for (const entry of pending) {
+      if (placed.has(entry)) continue;
+      result.push(entry);
+      placed.add(entry);
+      // Pull every later fixup!/squash!/amend! that targets this commit.
+      for (const candidate of pending) {
+        if (placed.has(candidate)) continue;
+        const match = marker.exec(candidate.subject);
+        if (!match) continue;
+        let target = candidate.subject;
+        while (marker.test(target)) target = target.replace(marker, "");
+        const bySubject = !marker.test(entry.subject) && target === entry.subject;
+        const byHash = /^[0-9a-f]{4,40}$/i.test(target) && entry.hash.startsWith(target.toLowerCase());
+        const targetsEntry = bySubject || byHash;
+        if (!targetsEntry) continue;
+        candidate.action = match[1] === "squash" ? "squash" : "fixup";
+        // amend! is `fixup -C`: its own message replaces the target's.
+        if (match[1] === "amend") candidate.overrideMessage = true;
+        result.push(candidate);
+        placed.add(candidate);
+      }
+    }
+    return result;
+  }
+
+  /**
+   * Runs `git rebase -i` with the todo list chosen in the dialog. Reworded
+   * and squashed messages come from the dialog too: Git cannot open an editor
+   * from the extension host, so they are applied by `exec git commit --amend`
+   * lines that survive a stop for conflicts or `edit`.
+   */
   async executeInteractiveRebase(
-    onto: string,
-    entries: Array<{ action: string; hash: string }>,
+    onto: string | null,
+    entries: Array<{ action: string; hash: string; message?: string; overrideMessage?: boolean }>,
     autosquash?: boolean,
   ): Promise<void> {
-    if (autosquash) {
-      // GIT_SEQUENCE_EDITOR=: is a shell no-op, accepts the --autosquash-generated todo as-is
-      const env = { ...process.env, GIT_SEQUENCE_EDITOR: ":" };
-      await this.git(["rebase", "-i", "--autosquash", onto], undefined, env);
+    const gitDir = resolveGitDir(this._workspaceRoot);
+    if (autosquash && entries.length === 0) {
+      // Fixup commits created by "amend!" are folded by Git's own ordering.
+      await this.git(["rebase", "-i", "--autosquash", onto ?? "--root"], undefined, {
+        GIT_SEQUENCE_EDITOR: ":",
+      });
       return;
     }
-    // Build the todo list for git rebase
-    const todoContent =
-      entries.map((e) => `${e.action} ${e.hash}`).join("\n") + "\n";
+    const actions = new Set(["pick", "reword", "edit", "squash", "fixup", "drop"]);
+    for (const entry of entries) {
+      if (!actions.has(entry.action)) throw new Error(`Unknown rebase action: ${entry.action}`);
+      if (!/^[0-9a-f]{4,40}$/i.test(entry.hash)) throw new Error(`Invalid commit hash: ${entry.hash}`);
+    }
+    const kept = entries.filter((entry) => entry.action !== "drop");
+    if (kept[0] && (kept[0].action === "squash" || kept[0].action === "fixup")) {
+      throw new Error(`Cannot ${kept[0].action} without a previous commit`);
+    }
 
-    // Write a GIT_SEQUENCE_EDITOR script that outputs our todo
+    this._removeStaleRebaseHelpers(gitDir);
     const rand = crypto.randomBytes(8).toString("hex");
-    const gitDir = resolveGitDir(this._workspaceRoot);
+    const messageDir = path.join(gitDir, `intellij-git-rebase-messages-${rand}`);
     const tmpTodo = path.join(gitDir, `.intellij-git-rebase-todo-${rand}`);
     const tmpScript = path.join(gitDir, `.intellij-git-rebase-editor-${rand}.sh`);
-    fs.writeFileSync(tmpTodo, todoContent, "utf8");
-    // Shell-escape tmpTodo by wrapping in single quotes and escaping any single quotes inside
-    const shellQuoted = `'${tmpTodo.replace(/'/g, "'\\''")}'`;
-    fs.writeFileSync(tmpScript, `#!/bin/sh\ncat ${shellQuoted} > "$1"\n`, {
+    const lines: string[] = [];
+    let messageCount = 0;
+    const amendWith = (message: string) => {
+      if (!fs.existsSync(messageDir)) fs.mkdirSync(messageDir);
+      const file = path.join(messageDir, `${++messageCount}.txt`);
+      fs.writeFileSync(file, message.endsWith("\n") ? message : `${message}\n`, "utf8");
+      const portable = file.split(path.sep).join("/");
+      return `exec git commit --amend --only --no-verify --allow-empty -F ${this._quoteShellArg(portable)}`;
+    };
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (entry.action === "drop") {
+        lines.push(`drop ${entry.hash}`);
+        continue;
+      }
+      if (entry.action === "squash" || entry.action === "fixup") {
+        lines.push(this._rebaseTodoLine(entry));
+        continue;
+      }
+      // A chain head: pick/reword/edit followed by squash/fixup entries.
+      let end = i + 1;
+      let hasSquash = false;
+      while (end < entries.length && entries[end].action !== "pick" &&
+        entries[end].action !== "reword" && entries[end].action !== "edit") {
+        if (entries[end].action === "squash") hasSquash = true;
+        end++;
+      }
+      lines.push(`${entry.action === "reword" ? "pick" : entry.action} ${entry.hash}`);
+      for (let j = i + 1; j < end; j++) {
+        lines.push(this._rebaseTodoLine(entries[j]));
+      }
+      const needsMessage = entry.action === "reword" || hasSquash;
+      if (needsMessage && entry.message !== undefined && entry.message.trim()) {
+        lines.push(amendWith(entry.message));
+      }
+      i = end - 1;
+    }
+    if (messageCount > 0) {
+      lines.push(`exec rm -rf ${this._quoteShellArg(messageDir.split(path.sep).join("/"))}`);
+    }
+    fs.writeFileSync(tmpTodo, `${lines.join("\n")}\n`, "utf8");
+    fs.writeFileSync(tmpScript, `#!/bin/sh\ncat ${this._quoteShellArg(tmpTodo)} > "$1"\n`, {
       mode: 0o755,
     });
 
     try {
-      const env = { ...process.env, GIT_SEQUENCE_EDITOR: tmpScript };
-      await this.git(["rebase", "-i", onto], undefined, env);
+      await this.git(["rebase", "-i", onto ?? "--root"], undefined, {
+        GIT_SEQUENCE_EDITOR: this._shellEditorCommand(tmpScript),
+      });
+    } catch (error) {
+      // Nothing was started: the message files are not needed by any exec.
+      if (!this._isRebaseInProgress(gitDir)) {
+        fs.rmSync(messageDir, { recursive: true, force: true });
+      }
+      throw error;
     } finally {
-      try {
-        fs.unlinkSync(tmpTodo);
-      } catch {
-        /* ignore */
+      for (const file of [tmpTodo, tmpScript]) {
+        try {
+          fs.unlinkSync(file);
+        } catch {
+          /* ignore */
+        }
       }
-      try {
-        fs.unlinkSync(tmpScript);
-      } catch {
-        /* ignore */
+    }
+  }
+
+  private _rebaseTodoLine(entry: { action: string; hash: string; overrideMessage?: boolean }): string {
+    return entry.action === "fixup" && entry.overrideMessage
+      ? `fixup -C ${entry.hash}`
+      : `${entry.action} ${entry.hash}`;
+  }
+
+  async isRebaseInProgress(): Promise<boolean> {
+    return this._isRebaseInProgress(resolveGitDir(this._workspaceRoot));
+  }
+
+  private _isRebaseInProgress(gitDir: string): boolean {
+    return fs.existsSync(path.join(gitDir, "rebase-merge")) ||
+      fs.existsSync(path.join(gitDir, "rebase-apply"));
+  }
+
+  /** Message files of an aborted rebase are no longer referenced by any todo. */
+  private _removeStaleRebaseHelpers(gitDir: string): void {
+    if (this._isRebaseInProgress(gitDir)) return;
+    try {
+      for (const name of fs.readdirSync(gitDir)) {
+        if (name.startsWith("intellij-git-rebase-messages-")) {
+          fs.rmSync(path.join(gitDir, name), { recursive: true, force: true });
+        }
       }
+    } catch {
+      /* ignore */
     }
   }
 
@@ -2157,9 +2745,11 @@ export class GitService {
     const output = await this.git([
       "diff",
       "--name-status",
+      "-z",
       "-M",
       from,
       to,
+      "--",
     ]);
     return this._parseNameStatus(output, false);
   }
@@ -2206,10 +2796,12 @@ export class GitService {
     message: string,
     amend: boolean = false,
     noVerify: boolean = false,
+    options: CommitOptions = {},
   ): Promise<string> {
     const args = ["commit", "-S", "-m", message];
     if (amend) args.push("--amend");
     if (noVerify) args.push("--no-verify");
+    args.push(...this._commitOptionArgs(options));
     const output = await this.git(args);
     const match = output.match(/\[.+?\s+([a-f0-9]+)\]/);
     return match ? match[1] : "";
@@ -2351,12 +2943,62 @@ export class GitService {
     }
   }
 
-  private async _fileExistsInHead(filePath: string): Promise<boolean> {
+  private async _hasHead(): Promise<boolean> {
     try {
-      await this.git(["cat-file", "-e", `HEAD:${filePath}`]);
+      await this.git(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
       return true;
-    } catch {
-      return false;
+    } catch (error: any) {
+      if (error?.code === 1) return false;
+      throw error;
+    }
+  }
+
+  /**
+   * IntelliJ lists every untracked file (--untracked-files=all). A repository
+   * that turns untracked listing off usually does so because scanning is too
+   * slow, so status.showUntrackedFiles=no is honoured.
+   */
+  private async _untrackedFilesMode(): Promise<"all" | "no"> {
+    const value = (await this.git([
+      "config", "--default", "normal", "--get", "status.showUntrackedFiles",
+    ])).trim().toLowerCase();
+    return ["no", "false", "off", "0"].includes(value) ? "no" : "all";
+  }
+
+  private async _pathsWithRenameSources(filePaths: string[]): Promise<string[]> {
+    const { staged } = await this.getStatus({ untracked: false });
+    const paths = new Set(filePaths);
+    for (const file of staged) {
+      if (file.status === "renamed" && file.oldPath && paths.has(file.path)) {
+        paths.add(file.oldPath);
+      }
+    }
+    return [...paths];
+  }
+
+  private _resolveWorktreePath(filePath: string): string {
+    const root = path.resolve(this._workspaceRoot);
+    const absolute = path.resolve(root, filePath);
+    const relative = path.relative(root, absolute);
+    if (!relative || relative === ".." || relative.startsWith(`..${path.sep}`) ||
+        path.isAbsolute(relative) || relative.split(path.sep).some((part) => part.toLowerCase() === ".git")) {
+      throw new Error(`Invalid worktree file path: ${filePath}`);
+    }
+    for (let dir = path.dirname(absolute); dir !== root; dir = path.dirname(dir)) {
+      if (this._worktreeEntryExists(dir) && fs.lstatSync(dir).isSymbolicLink()) {
+        throw new Error(`Worktree file path contains a symbolic link: ${filePath}`);
+      }
+    }
+    return absolute;
+  }
+
+  private _worktreeEntryExists(filePath: string): boolean {
+    try {
+      fs.lstatSync(filePath);
+      return true;
+    } catch (error: any) {
+      if (error?.code === "ENOENT") return false;
+      throw error;
     }
   }
 

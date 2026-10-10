@@ -132,6 +132,8 @@ export type ShelfPatchEntry =
       content: string;
       /** "base64" for binary files, "utf-8" (default for legacy entries) otherwise */
       encoding?: "utf-8" | "base64";
+      mode?: number;
+      symlink?: boolean;
     };
 
 // ── Log Filter ──
@@ -153,6 +155,10 @@ export interface LogFilter {
 // ── Webview Messages ──
 
 export type ExtensionToWebviewMessage =
+  | { type: "commit-repository-changed"; workspaceRoot: string; generation: number }
+  | { type: "git-log-repository-changed"; workspaceRoot: string; generation: number }
+  | { type: "commit-status-error"; message: string }
+  | { type: "staging-operation-finished"; requestId: number; error?: string }
   | {
       type: "git-log-loaded";
       commits: CommitInfo[];
@@ -166,13 +172,21 @@ export type ExtensionToWebviewMessage =
       current: string;
       workspaceRoot?: string;
     }
-  | { type: "commit-detail-loaded"; commit: CommitInfo; files: FileChange[] }
+  | { type: "commit-detail-loaded"; commit: CommitInfo; files: FileChange[]; requestId?: number }
+  | { type: "commit-detail-error"; hash: string; requestId?: number; message: string }
+  | { type: "commit-operation-finished"; requestId: number; error?: string }
   | {
       type: "staged-files-updated";
       staged: FileChange[];
       unstaged: FileChange[];
     }
-  | { type: "commit-success"; hash?: string; preserveDraft?: boolean }
+  | {
+      type: "commit-success";
+      hash?: string;
+      preserveDraft?: boolean;
+      /** Set only when the commit finished after the panel switched repositories. */
+      generation?: number;
+    }
   | { type: "commit-error"; error: string }
   | { type: "loading"; loading: boolean }
   | { type: "error"; message: string }
@@ -195,6 +209,8 @@ export type ExtensionToWebviewMessage =
       state: {
         type: "none" | "merge" | "rebase" | "cherry-pick" | "revert";
         detail?: string;
+        /** Git's prepared commit message (MERGE_MSG / SQUASH_MSG). */
+        message?: string;
       };
     }
   | {
@@ -221,6 +237,8 @@ export type ExtensionToWebviewMessage =
       filePath: string;
       diff: string;
       staged: boolean;
+      requestId?: number;
+      error?: string;
     }
   // ── Console ──
   | {
@@ -235,15 +253,27 @@ export type ExtensionToWebviewMessage =
   // ── Changelist ──
   | { type: "changelists-loaded"; changelists: Changelist[] }
   // ── Interactive Rebase ──
-  | { type: "interactive-rebase-loaded"; entries: RebaseEntry[]; onto: string }
+  | { type: "reword-dialog"; hash: string; message: string; author: string }
+  | { type: "squash-commits-dialog"; hashes: string[]; message: string }
+  | {
+      type: "interactive-rebase-loaded";
+      entries: RebaseEntry[];
+      /** Parent of the selected commit; null when rebasing from the root. */
+      onto: string | null;
+      fromHash: string;
+    }
   | { type: "interactive-rebase-done"; success: boolean; error?: string }
   // ── Push Dialog ──
   | {
       type: "push-preview-loaded";
       remote: string;
       branch: string;
+      /** Branch on `remote` the push updates (may differ from the upstream's). */
+      remoteBranch: string;
       upstream?: string;
       commits: CommitInfo[];
+      /** "Push All up to Here…": push this commit instead of the branch tip. */
+      upToHash?: string;
     }
   // ── GPG Config ──
   | {
@@ -272,19 +302,14 @@ export type ExtensionToWebviewMessage =
     }
   // ── Cherry-pick highlight ──
   | { type: "cherry-picked-loaded"; hashes: string[] }
-  // ── Extract files from commit ──
-  | {
-      type: "commit-files-for-extract-loaded";
-      hash: string;
-      files: string[];
-    }
   // ── Amend specific commit ──
   | {
       type: "recent-commits-loaded";
-      commits: Array<{ hash: string; subject: string; date?: string }>;
+      /** HEAD first, then the commits that "Amend specific commit" offers. */
+      commits: Array<{ hash: string; subject: string; date?: string; message?: string }>;
     }
   // ── Ignored files ──
-  | { type: "ignored-files-loaded"; files: string[] }
+  | { type: "ignored-files-loaded"; files: string[]; requestId?: number; error?: string }
   // ── Status bar branch sync (ahead/behind) ──
   | {
       type: "branch-sync-loaded";
@@ -303,28 +328,44 @@ export interface Changelist {
   files: string[]; // file paths
 }
 
+/** IntelliJ commit options (gear popup): Author and Sign-off commit. */
+export interface CommitOptionsPayload {
+  author?: string;
+  signOff?: boolean;
+}
+
 // ── Interactive Rebase ──
 
 export interface RebaseEntry {
   hash: string;
   shortHash: string;
   subject: string;
+  /** Full commit message, the default for reword and squash. */
+  message: string;
   action: "pick" | "reword" | "edit" | "squash" | "fixup" | "drop";
+  /** Git `fixup -C`: an `amend!` commit's message replaces the target's. */
+  overrideMessage?: boolean;
+  /** Message chosen in the dialog for a reworded commit or a squash chain head. */
+  newMessage?: string;
 }
 
-export type WebviewToExtensionMessage =
+export type WebviewToExtensionMessage = {
+  /** Commit panel snapshot identity; other webviews may omit these fields. */
+  workspaceRoot?: string;
+  repositoryGeneration?: number;
+} & (
   | { type: "fetch-log"; filter: LogFilter }
   | { type: "fetch-more-log"; offset: number; filter: LogFilter }
   | { type: "fetch-branches" }
-  | { type: "fetch-commit-detail"; hash: string }
-  | { type: "stage-file"; path: string }
-  | { type: "unstage-file"; path: string }
-  | { type: "stage-files"; paths: string[] }
-  | { type: "unstage-files"; paths: string[] }
+  | { type: "fetch-commit-detail"; hash: string; requestId?: number }
+  | { type: "stage-file"; path: string; requestId?: number }
+  | { type: "unstage-file"; path: string; requestId?: number }
+  | { type: "stage-files"; paths: string[]; requestId?: number }
+  | { type: "unstage-files"; paths: string[]; requestId?: number }
   | { type: "stage-all" }
   | { type: "unstage-all" }
-  | { type: "commit"; message: string; amend: boolean }
-  | { type: "commit-and-push"; message: string; amend: boolean }
+  | { type: "commit"; message: string; amend: boolean } & CommitOptionsPayload
+  | { type: "commit-and-push"; message: string; amend: boolean } & CommitOptionsPayload
   | { type: "checkout-branch"; name: string }
   | { type: "checkout-and-rebase"; name: string }
   | { type: "create-branch"; name: string; from: string }
@@ -342,12 +383,16 @@ export type WebviewToExtensionMessage =
   | { type: "copy-to-clipboard"; text: string }
   | { type: "cherry-pick"; hash: string }
   | { type: "cherry-pick-multiple"; hashes: string[] }
+  | { type: "drop-commits"; hashes: string[] }
+  /** Without `message` the extension validates and answers with "squash-commits-dialog". */
+  | { type: "squash-commits"; hashes: string[]; message?: string }
+  | { type: "browse-repo-at-revision"; hash: string }
+  | { type: "compare-with-local"; hash: string }
   | { type: "revert-commit"; hash: string }
   | { type: "reset-to-commit"; hash: string; mode: "soft" | "mixed" | "hard" }
   | { type: "create-tag"; name: string; hash: string }
   | { type: "refresh" }
   | { type: "fetch-status" }
-  | { type: "revert-file"; path: string }
   | { type: "webview-ready" }
   | { type: "rename-branch"; oldName: string; newName: string }
   | { type: "merge-branch"; name: string }
@@ -376,8 +421,8 @@ export type WebviewToExtensionMessage =
   | { type: "delete-shelf"; id: string }
   | { type: "rename-shelf"; id: string; name: string }
   | { type: "fetch-shelves" }
-  | { type: "commit-no-verify"; message: string; amend: boolean }
-  | { type: "commit-and-push-no-verify"; message: string; amend: boolean }
+  | { type: "commit-no-verify"; message: string; amend: boolean } & CommitOptionsPayload
+  | { type: "commit-and-push-no-verify"; message: string; amend: boolean } & CommitOptionsPayload
   | { type: "new-branch-from-branch"; from: string }
   | { type: "new-branch-from-commit"; from: string }
   | { type: "rename-branch-dialog"; name: string }
@@ -387,24 +432,25 @@ export type WebviewToExtensionMessage =
   | { type: "fetch-commit-message-template" }
   // ── New messages for missing IntelliJ features ──
   | { type: "stash-push"; message?: string; filePaths?: string[] }
-  | { type: "stash-pop"; index: number }
-  | { type: "stash-apply"; index: number }
-  | { type: "stash-drop"; index: number }
+  | { type: "stash-pop"; index: number; hash?: string }
+  | { type: "stash-apply"; index: number; hash?: string }
+  | { type: "stash-drop"; index: number; hash?: string }
   | { type: "stash-clear" }
   | { type: "fetch-stash-list" }
   | { type: "uncommit" }
-  | { type: "reword-commit"; hash: string }
+  /** Without `message` the extension validates and answers with "reword-dialog". */
+  | { type: "reword-commit"; hash: string; message?: string }
   | { type: "drop-commit"; hash: string }
   | { type: "fixup-commit"; hash: string }
   | { type: "squash-commit"; hash: string }
-  | { type: "cherry-pick-continue" }
-  | { type: "cherry-pick-abort" }
-  | { type: "rebase-continue" }
-  | { type: "rebase-abort" }
-  | { type: "rebase-skip" }
-  | { type: "complete-merge" }
-  | { type: "merge-abort" }
-  | { type: "revert-abort" }
+  | { type: "cherry-pick-continue"; requestId?: number }
+  | { type: "cherry-pick-abort"; requestId?: number }
+  | { type: "rebase-continue"; requestId?: number }
+  | { type: "rebase-abort"; requestId?: number }
+  | { type: "rebase-skip"; requestId?: number }
+  | { type: "complete-merge"; requestId?: number }
+  | { type: "merge-abort"; requestId?: number }
+  | { type: "revert-abort"; requestId?: number }
   | { type: "delete-tag"; name: string }
   | { type: "push-tag"; name: string; remote: string }
   | { type: "push-all-tags"; remote: string }
@@ -425,7 +471,7 @@ export type WebviewToExtensionMessage =
   | { type: "accept-yours"; path: string }
   | { type: "fetch-conflict-files" }
   | { type: "cleanup-merged-branches" }
-  | { type: "push-up-to-commit"; hash: string; remote: string }
+  | { type: "push-up-to-commit"; hash: string }
   | {
       type: "create-patch";
       filePaths?: string[];
@@ -445,12 +491,12 @@ export type WebviewToExtensionMessage =
   | { type: "delete-remote-branch"; name: string; remote: string }
   | { type: "webview-focus"; focused: boolean }
   // ── Hunk-level staging ──
-  | { type: "get-file-diff"; path: string; staged: boolean }
-  | { type: "stage-hunk"; path: string; patch: string }
-  | { type: "unstage-hunk"; path: string; patch: string }
+  | { type: "get-file-diff"; path: string; staged: boolean; requestId?: number }
+  | { type: "stage-hunk"; path: string; patch: string; requestId?: number }
+  | { type: "unstage-hunk"; path: string; patch: string; requestId?: number }
   // ── Line-level staging ──
-  | { type: "stage-lines"; filePath: string; lineRefs: string[] }
-  | { type: "unstage-lines"; filePath: string; lineRefs: string[] }
+  | { type: "stage-lines"; filePath: string; lineRefs: string[]; requestId?: number; expectedDiff?: string }
+  | { type: "unstage-lines"; filePath: string; lineRefs: string[]; requestId?: number; expectedDiff?: string }
   // ── Changelist ──
   | { type: "fetch-changelists" }
   | { type: "create-changelist"; name: string }
@@ -461,12 +507,12 @@ export type WebviewToExtensionMessage =
   // ── Console ──
   | { type: "fetch-console-log" }
   // ── Interactive Rebase ──
-  | { type: "fetch-interactive-rebase"; onto: string }
+  /** IntelliJ "Interactively Rebase from Here…": `hash` is the oldest commit to edit. */
+  | { type: "fetch-interactive-rebase"; hash: string }
   | {
       type: "execute-interactive-rebase";
-      onto: string;
-      entries: Array<{ action: string; hash: string }>;
-      autosquash?: boolean;
+      onto: string | null;
+      entries: Array<{ action: string; hash: string; message?: string; overrideMessage?: boolean }>;
     }
   // ── Push Dialog ──
   | {
@@ -474,6 +520,7 @@ export type WebviewToExtensionMessage =
       remote: string;
       branch: string;
       upstream?: string;
+      upToHash?: string;
     }
   | {
       type: "execute-push";
@@ -482,6 +529,7 @@ export type WebviewToExtensionMessage =
       force: boolean;
       setUpstream: boolean;
       upstream?: string;
+      upToHash?: string;
     }
   // ── Compare branches ──
   | { type: "compare-branches"; from: string; to: string }
@@ -514,7 +562,7 @@ export type WebviewToExtensionMessage =
       message: string;
       amend: boolean;
       noVerify: boolean;
-    }
+    } & CommitOptionsPayload
   | { type: "fetch-gpg-config" }
   | { type: "set-gpg-sign-commits"; enabled: boolean }
   | { type: "set-gpg-signing-key"; key: string }
@@ -556,22 +604,26 @@ export type WebviewToExtensionMessage =
   // ── Cherry-pick highlight ──
   | { type: "fetch-cherry-picked"; compareBranch: string }
   // ── Extract files from commit ──
-  | { type: "fetch-commit-files-for-extract"; hash: string }
   | { type: "extract-changes-from-commit"; hash: string; filePaths: string[] }
   // ── Amend specific commit ──
   | { type: "fetch-recent-commits" }
   | { type: "commit-amend-specific"; targetHash: string; message?: string }
   // ── Ignored files ──
-  | { type: "fetch-ignored-files" }
+  | { type: "fetch-ignored-files"; requestId?: number }
   // ── Rollback dialog ──
-  | { type: "rollback-changes-dialog"; paths?: string[] }
+  /** IntelliJ staging Rollback: discard unstaged changes (`git checkout -- paths`). */
+  | { type: "rollback-unstaged"; paths: string[] }
+  /** Open the 3-way merge for a conflicted file. */
+  | { type: "merge-conflict"; path: string }
+  | { type: "stage-without-content"; paths: string[] }
+  /** IntelliJ "Stash Files" / "Stash Silently" (no paths = everything). */
+  | { type: "stash-files"; paths?: string[] }
+  | { type: "delete-files"; paths: string[] }
   // ── Context menu actions ──
   | { type: "open-file-in-editor"; path: string }
-  | { type: "delete-file"; path: string }
   | { type: "commit-single-file"; path: string; message: string }
   // ── Dialog-first actions (backend prompts via showInputBox/showWarningMessage) ──
   | { type: "commit-file-dialog"; path: string }
-  | { type: "rollback-file-dialog"; path: string }
   | { type: "new-changelist-dialog" }
   | { type: "edit-changelist-dialog"; id: string }
   | { type: "delete-changelist-dialog"; id: string }
@@ -585,4 +637,5 @@ export type WebviewToExtensionMessage =
   // ── Git log dialog actions ──
   | { type: "go-to-hash-dialog" }
   | { type: "save-filter-dialog"; filter: LogFilter }
-  | { type: "create-branch-dialog" };
+  | { type: "create-branch-dialog" }
+);

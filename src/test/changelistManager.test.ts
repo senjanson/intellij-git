@@ -57,6 +57,43 @@ describe("ChangelistManager", () => {
     expect(names).toContain("Persistent");
   });
 
+  it("损坏的数据结构不会覆盖原始恢复副本", () => {
+    const storeDir = path.join(workspaceRoot, ".git", "intellij-git");
+    const malformed = JSON.stringify([{ id: "old", name: "Old", files: null }]);
+    fs.writeFileSync(path.join(storeDir, "changelists.json"), malformed);
+    const restored = new ChangelistManager(workspaceRoot);
+    expect(restored.getAll()[0].isDefault).toBe(true);
+    const backup = fs.readdirSync(storeDir).find((file) => file.includes(".corrupt-"))!;
+    expect(fs.readFileSync(path.join(storeDir, backup), "utf8")).toBe(malformed);
+  });
+
+  it("加载时修复默认列表与重复文件的不变量", () => {
+    const store = path.join(workspaceRoot, ".git", "intellij-git", "changelists.json");
+    fs.writeFileSync(store, JSON.stringify([
+      { id: "a", name: "A", files: ["x", "x"], isDefault: false },
+      { id: "b", name: "B", files: ["x", "y"], isDefault: false },
+    ]));
+    const restored = new ChangelistManager(workspaceRoot);
+    restored.assignUntracked(["z"]);
+    expect(restored.getAll()).toEqual([
+      { id: "a", name: "A", files: ["x", "z"], isDefault: true },
+      { id: "b", name: "B", files: ["y"], isDefault: false },
+    ]);
+  });
+
+  it("持久化失败时文件和内存都保留最后成功的状态", () => {
+    const storeDir = path.join(workspaceRoot, ".git", "intellij-git");
+    const original = manager.getAll();
+    fs.chmodSync(storeDir, 0o555);
+    try {
+      expect(() => manager.create("cannot save")).toThrow();
+      expect(manager.getAll()).toEqual(original);
+      expect(new ChangelistManager(workspaceRoot).getAll()).toEqual(original);
+    } finally {
+      fs.chmodSync(storeDir, 0o755);
+    }
+  });
+
   // ── rename ───────────────────────────────────────────────
   it("rename 修改 changelist 名称", () => {
     const cl = manager.create("Old Name");
@@ -122,6 +159,11 @@ describe("ChangelistManager", () => {
 
   it("setDefault 不存在的 id 返回 false", () => {
     expect(manager.setDefault("ghost")).toBe(false);
+  });
+
+  it("assignUntracked deduplicates partially staged paths within a snapshot", () => {
+    manager.assignUntracked(["partial.ts", "partial.ts", "other.ts"]);
+    expect(manager.getAll()[0].files).toEqual(["partial.ts", "other.ts"]);
   });
 
   // ── assignUntracked ──────────────────────────────────────

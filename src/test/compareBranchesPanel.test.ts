@@ -197,4 +197,65 @@ describe("CompareBranchesPanel", () => {
       "/repo-a",
     );
   });
+  it("latest comparison wins and an older failure cannot stop its loading indicator", async () => {
+    const { CompareBranchesPanel } = await import("../providers/CompareBranchesPanel");
+    let rejectOld!: (error: Error) => void;
+    const pending = new Promise((_resolve, reject) => { rejectOld = reject; });
+    const service = createGitService();
+    service.compareBranchCommits.mockReturnValueOnce(pending);
+    CompareBranchesPanel.show({ fsPath: "/extension" } as any, service, "main", "feature");
+    const first = panels[0].dispatch({ type: "webview-ready" });
+    await panels[0].dispatch({ type: "compare-with-current", name: "feature" });
+    panels[0].webview.postMessage.mockClear();
+    rejectOld(new Error("stale"));
+    await first;
+    expect(panels[0].webview.postMessage).not.toHaveBeenCalled();
+    expect(showErrorMessage).not.toHaveBeenCalled();
+  });
+
+  it("a disposed panel drops pending failures and ignores subsequent actions", async () => {
+    const { CompareBranchesPanel } = await import("../providers/CompareBranchesPanel");
+    let rejectLoad!: (error: Error) => void;
+    const service = createGitService();
+    service.compareBranchCommits.mockReturnValue(new Promise((_resolve, reject) => { rejectLoad = reject; }));
+    CompareBranchesPanel.show({ fsPath: "/extension" } as any, service, "main", "feature");
+    const load = panels[0].dispatch({ type: "webview-ready" });
+    panels[0].dispose();
+    rejectLoad(new Error("disposed"));
+    await load;
+    await panels[0].dispatch({ type: "open-file-readonly", hash: "abc", filePath: "f" });
+    expect(showErrorMessage).not.toHaveBeenCalled();
+    expect(executeCommand).not.toHaveBeenCalled();
+  });
+
+  it("valid branch names containing arrows do not collide in the panel registry", async () => {
+    const { CompareBranchesPanel } = await import("../providers/CompareBranchesPanel");
+    const service = createGitService();
+    CompareBranchesPanel.show({ fsPath: "/extension" } as any, service, "a↔b", "c");
+    CompareBranchesPanel.show({ fsPath: "/extension" } as any, service, "a", "b↔c");
+    expect(panels).toHaveLength(2);
+  });
+
+  it("diff lookup failures are reported instead of escaping the message handler", async () => {
+    const { CompareBranchesPanel } = await import("../providers/CompareBranchesPanel");
+    const service = createGitService();
+    service.getCommitDetail = vi.fn().mockRejectedValue(new Error("bad ref"));
+    CompareBranchesPanel.show({ fsPath: "/extension" } as any, service, "main", "feature");
+    await expect(panels[0].dispatch({ type: "open-diff", hash: "bad", filePath: "f" })).resolves.toBeUndefined();
+    expect(panels[0].webview.postMessage).toHaveBeenCalledWith({ type: "error", message: "Operation failed: bad ref" });
+  });
+
+  it("closing the panel during diff lookup does not open a late diff editor", async () => {
+    const { CompareBranchesPanel } = await import("../providers/CompareBranchesPanel");
+    let resolveDetail!: (detail: any) => void;
+    const service = createGitService();
+    service.getCommitDetail = vi.fn().mockReturnValue(new Promise((resolve) => { resolveDetail = resolve; }));
+    CompareBranchesPanel.show({ fsPath: "/extension" } as any, service, "main", "feature");
+    const diff = panels[0].dispatch({ type: "open-diff", hash: "abc", filePath: "f" });
+    panels[0].dispose();
+    resolveDetail({ commits: [{ parents: ["parent"] }] });
+    await diff;
+    expect(executeCommand).not.toHaveBeenCalled();
+  });
+
 });

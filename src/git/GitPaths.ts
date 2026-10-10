@@ -21,12 +21,12 @@ export function resolveGitDir(workspaceRoot: string): string {
     throw new Error(`Unsupported .git entry at ${dotGitPath}`);
   }
 
-  const content = fs.readFileSync(dotGitPath, "utf-8").trim();
-  const match = content.match(/^gitdir:\s*(.+)$/i);
+  const content = fs.readFileSync(dotGitPath, "utf-8").replace(/\r?\n$/, "");
+  const match = content.match(/^gitdir: (.+)$/i);
   if (!match) {
     throw new Error(`Invalid .git file at ${dotGitPath}`);
   }
-  return path.resolve(path.dirname(dotGitPath), match[1].trim());
+  return path.resolve(path.dirname(dotGitPath), match[1]);
 }
 
 /** Resolve the shared git directory used for refs and info/exclude. */
@@ -37,6 +37,6 @@ export function resolveGitCommonDir(workspaceRoot: string): string {
     return gitDir;
   }
 
-  const commonDir = fs.readFileSync(commonDirPath, "utf-8").trim();
+  const commonDir = fs.readFileSync(commonDirPath, "utf-8").replace(/\r?\n$/, "");
   return commonDir ? path.resolve(gitDir, commonDir) : gitDir;
 }

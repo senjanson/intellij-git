@@ -203,7 +203,7 @@ describe("GitService", () => {
     const branches = await cloneService.getBranchesContaining(headHash);
 
     expect(branches).toContain(currentBranch);
-    expect(branches).toContain(`remotes/origin/${currentBranch}`);
+    expect(branches).toContain(`origin/${currentBranch}`);
     expect(branches.some((branch) => branch.includes("HEAD ->"))).toBe(false);
 
   });

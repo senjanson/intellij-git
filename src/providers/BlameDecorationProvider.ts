@@ -40,6 +40,7 @@ export class BlameDecorationProvider {
   }
 
   enable(): void {
+    if (this._enabled) return;
     this._enabled = true;
     this._requestGeneration += 1;
     // Apply blame to current editor
@@ -90,6 +91,13 @@ export class BlameDecorationProvider {
     this._disposables = [];
   }
 
+  refresh(): void {
+    this._cachedBlames.clear();
+    this._requestGeneration += 1;
+    const editor = vscode.window.activeTextEditor;
+    if (this._enabled && editor) void this._applyBlame(editor);
+  }
+
   private async _applyBlame(editor: vscode.TextEditor): Promise<void> {
     if (!this._enabled) {
       return;
@@ -101,6 +109,13 @@ export class BlameDecorationProvider {
 
     const requestGeneration = ++this._requestGeneration;
     const documentVersion = editor.document.version;
+    // Git blame reads the working tree on disk. Unsaved edits have different
+    // line numbers, so do not attach disk annotations to the dirty buffer.
+    if (editor.document.isDirty) {
+      this._cachedBlames.delete(fsPath);
+      editor.setDecorations(BLAME_DECORATION_TYPE, []);
+      return;
+    }
     try {
       let blames = this._cachedBlames.get(fsPath);
       if (!blames) {
@@ -131,8 +146,8 @@ export class BlameDecorationProvider {
       const timestamps = blames
         .filter((b) => !b.isUncommitted)
         .map((b) => b.authorTimestamp);
-      const minTime = timestamps.length > 0 ? Math.min(...timestamps) : now;
-      const maxTime = timestamps.length > 0 ? Math.max(...timestamps) : now;
+      const minTime = timestamps.reduce((min, time) => Math.min(min, time), timestamps[0] ?? now);
+      const maxTime = timestamps.reduce((max, time) => Math.max(max, time), timestamps[0] ?? now);
       const timeRange = maxTime - minTime || 1;
 
       const decorations: vscode.DecorationOptions[] = [];
@@ -169,7 +184,7 @@ export class BlameDecorationProvider {
               backgroundColor: BLAME_AGE_COLORS[colorIdx],
             },
           },
-          hoverMessage: this._buildHoverMessage(blame),
+          hoverMessage: this._buildHoverMessage(blame, editor.document.uri),
         });
       }
 
@@ -202,12 +217,12 @@ export class BlameDecorationProvider {
     return `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()}`;
   }
 
-  private _buildHoverMessage(blame: BlameInfo): vscode.MarkdownString {
+  private _buildHoverMessage(blame: BlameInfo, uri: vscode.Uri): vscode.MarkdownString {
     if (blame.isUncommitted) {
       return new vscode.MarkdownString("*Not Committed Yet*");
     }
     const md = new vscode.MarkdownString();
-    md.isTrusted = true;
+    md.isTrusted = { enabledCommands: ["intellijGit.openCommitInLog"] };
     md.appendMarkdown(`**${this._escapeMarkdown(blame.summary)}**\n\n`);
     md.appendMarkdown(
       `\`${blame.shortHash}\` by ${this._escapeMarkdown(blame.authorName)}\n\n`,
@@ -215,7 +230,8 @@ export class BlameDecorationProvider {
     md.appendMarkdown(
       `${new Date(blame.authorTimestamp * 1000).toLocaleString()}\n\n`,
     );
-    const args = encodeURIComponent(JSON.stringify({ hash: blame.hash }));
+    const workspaceRoot = this._gitServiceManager.getGitService(uri).workspaceRoot;
+    const args = encodeURIComponent(JSON.stringify([{ hash: blame.hash, workspaceRoot }]));
     md.appendMarkdown(
       `[在 Git Log 中查看](command:intellijGit.openCommitInLog?${args})`,
     );
@@ -223,7 +239,7 @@ export class BlameDecorationProvider {
   }
 
   private _escapeMarkdown(text: string): string {
-    return text.replace(/[*_`[\]]/g, "\\$&");
+    return text.replace(/[\\*_`[\]<>]/g, "\\$&");
   }
 
   dispose(): void {

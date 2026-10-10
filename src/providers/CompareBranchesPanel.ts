@@ -2,6 +2,7 @@ import * as vscode from "vscode";
 import * as path from "path";
 import { GitService } from "../git/GitService";
 import { GitFileContentProvider } from "./GitFileContentProvider";
+import { getFromRevision } from "./getFromRevision";
 import { getNonce } from "../utils/nonce";
 import {
   ExtensionToWebviewMessage,
@@ -22,6 +23,7 @@ export class CompareBranchesPanel {
   private readonly _disposables: vscode.Disposable[] = [];
   private readonly _workspaceRoot: string;
   private _disposed = false;
+  private _compareGeneration = 0;
 
   static show(
     extensionUri: vscode.Uri,
@@ -48,7 +50,7 @@ export class CompareBranchesPanel {
     branch: string,
     otherBranch: string,
   ): string {
-    return `${workspaceRoot}\0${branch}↔${otherBranch}`;
+    return JSON.stringify([workspaceRoot, branch, otherBranch]);
   }
 
   private constructor(
@@ -97,6 +99,8 @@ export class CompareBranchesPanel {
     this._disposables.push(
       this._panel.webview.onDidReceiveMessage(
         async (msg: WebviewToExtensionMessage) => {
+          if (this._disposed) return;
+          try {
           switch (msg.type) {
           case "webview-ready":
             await this._loadCompareData();
@@ -107,21 +111,22 @@ export class CompareBranchesPanel {
                 msg.hash,
               );
               const commit = commits[0];
-              if (!commit) return;
+              if (!commit) throw new Error("Commit not found");
               const files = await this._gitService.getCommitFiles(msg.hash);
               this._post({
                 type: "commit-detail-loaded",
                 commit,
                 files,
+                requestId: msg.requestId,
               });
             } catch (e: any) {
               this._post({
-                type: "error",
+                type: "commit-detail-error",
+                hash: msg.hash,
+                requestId: msg.requestId,
                 message: `Failed to load commit: ${e.message}`,
               });
-              vscode.window.showErrorMessage(
-                `Failed to load commit: ${e.message}`,
-              );
+
             }
             break;
           case "fetch-branches-containing":
@@ -153,6 +158,7 @@ export class CompareBranchesPanel {
               rightRef = msg.hash;
               leftRef = commit?.parents[0] || "__empty__";
             }
+            if (this._disposed) return;
             const leftPath = msg.leftFilePath || msg.filePath;
             const rightPath = msg.rightFilePath || msg.filePath;
             const leftUri = GitFileContentProvider.createUri(
@@ -160,11 +166,13 @@ export class CompareBranchesPanel {
               leftRef,
               this._workspaceRoot,
             );
-            const rightUri = GitFileContentProvider.createUri(
-              rightPath,
-              rightRef,
-              this._workspaceRoot,
-            );
+            const rightUri = rightRef === "__working__"
+              ? vscode.Uri.file(path.join(this._workspaceRoot, rightPath))
+              : GitFileContentProvider.createUri(
+                  rightPath,
+                  rightRef,
+                  this._workspaceRoot,
+                );
             const title =
               msg.title ||
               `${msg.filePath} (${leftRef === "__empty__" ? "Initial" : leftRef.substring(0, 8)} ↔ ${rightRef.substring(0, 8)})`;
@@ -178,6 +186,21 @@ export class CompareBranchesPanel {
           }
           case "copy-to-clipboard":
             await vscode.env.clipboard.writeText(msg.text);
+            break;
+          case "compare-with-local": {
+            // Vcs.ShowDiffWithLocal: every file differing from the working tree.
+            const files = await this._gitService.compareWithWorkingTree(msg.hash);
+            if (this._disposed) return;
+            this._post({
+              type: "compare-commits-loaded",
+              hash1: msg.hash,
+              hash2: "__working__",
+              files,
+            });
+            break;
+          }
+          case "extract-changes-from-commit":
+            await getFromRevision(this._gitService, msg.hash, msg.filePaths);
             break;
           case "compare-with-current":
             // Refresh button — re-run the compare against same branches.
@@ -241,6 +264,11 @@ export class CompareBranchesPanel {
             }
             break;
           }
+          } catch (error: any) {
+            if (this._disposed) return;
+            this._post({ type: "error", message: `Operation failed: ${error.message}` });
+            vscode.window.showErrorMessage(`Operation failed: ${error.message}`);
+          }
         },
       ),
     );
@@ -248,6 +276,7 @@ export class CompareBranchesPanel {
 
   private async _loadCompareData(): Promise<void> {
     if (this._disposed) return;
+    const generation = ++this._compareGeneration;
     this._post({ type: "loading", loading: true });
     try {
       const { onlyInBranch, onlyInOther } =
@@ -255,6 +284,7 @@ export class CompareBranchesPanel {
           this._branch,
           this._otherBranch,
         );
+      if (this._disposed || generation !== this._compareGeneration) return;
       this._post({
         type: "compare-branch-commits-loaded",
         branch: this._branch,
@@ -263,10 +293,11 @@ export class CompareBranchesPanel {
         onlyInOther,
       });
     } catch (e: any) {
+      if (this._disposed || generation !== this._compareGeneration) return;
       this._post({ type: "error", message: `Compare failed: ${e.message}` });
       vscode.window.showErrorMessage(`Compare failed: ${e.message}`);
     } finally {
-      this._post({ type: "loading", loading: false });
+      if (generation === this._compareGeneration) this._post({ type: "loading", loading: false });
     }
   }
 

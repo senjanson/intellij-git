@@ -138,6 +138,8 @@ export interface RemoteInfo {
 export interface OperationState {
   type: "none" | "merge" | "rebase" | "cherry-pick" | "revert";
   detail?: string;
+  /** Git's prepared commit message (MERGE_MSG / SQUASH_MSG). */
+  message?: string;
 }
 
 // ── Changelist ──
@@ -155,7 +157,13 @@ export interface RebaseEntry {
   hash: string;
   shortHash: string;
   subject: string;
+  /** Full commit message, the default for reword and squash. */
+  message: string;
   action: "pick" | "reword" | "edit" | "squash" | "fixup" | "drop";
+  /** Git `fixup -C`: an `amend!` commit's message replaces the target's. */
+  overrideMessage?: boolean;
+  /** Message chosen in the dialog for a reworded commit or a squash chain head. */
+  newMessage?: string;
 }
 
 // ── Console ──
