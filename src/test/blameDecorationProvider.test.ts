@@ -1,134 +1,389 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const decorationType = { dispose: vi.fn() };
-const onDidChangeActiveTextEditor = vi.fn(() => ({ dispose() {} }));
-const onDidChangeTextDocument = vi.fn(() => ({ dispose() {} }));
-const onDidSaveTextDocument = vi.fn(() => ({ dispose() {} }));
-let activeEditor: any;
-
-vi.mock("vscode", () => ({
-  window: {
-    createTextEditorDecorationType: vi.fn(() => decorationType),
-    get activeTextEditor() {
-      return activeEditor;
-    },
-    get visibleTextEditors() {
-      return activeEditor ? [activeEditor] : [];
-    },
-    onDidChangeActiveTextEditor,
-  },
-  workspace: {
-    onDidChangeTextDocument,
-    onDidSaveTextDocument,
-  },
-  ThemeColor: class {
-    constructor(readonly id: string) {}
-  },
-  DecorationRangeBehavior: { ClosedOpen: 1 },
-  Range: class {},
-  MarkdownString: class {
-    value = "";
-    appendMarkdown(value: string) { this.value += value; }
-  },
+const mocks = vi.hoisted(() => ({
+  decorationType: { dispose: vi.fn() },
+  executeCommand: vi.fn(),
+  showErrorMessage: vi.fn(),
+  listeners: {} as Record<string, (value: any) => void>,
+  activeEditor: undefined as any,
+  visibleEditors: [] as any[],
 }));
 
-function deferredPromise<T>() {
+vi.mock("vscode", () => {
+  const event = (name: string) => (handler: (value: any) => void) => {
+    mocks.listeners[name] = handler;
+    return { dispose() { delete mocks.listeners[name]; } };
+  };
+  return {
+    window: {
+      createTextEditorDecorationType: vi.fn(() => mocks.decorationType),
+      get activeTextEditor() {
+        return mocks.activeEditor;
+      },
+      get visibleTextEditors() {
+        return mocks.visibleEditors;
+      },
+      activeColorTheme: { kind: 2 },
+      onDidChangeActiveTextEditor: event("activeEditor"),
+      onDidChangeVisibleTextEditors: event("visibleEditors"),
+      onDidChangeActiveColorTheme: event("theme"),
+      showErrorMessage: mocks.showErrorMessage,
+    },
+    workspace: {
+      textDocuments: [],
+      onDidChangeTextDocument: event("changeDocument"),
+      onDidCloseTextDocument: event("closeDocument"),
+    },
+    commands: { executeCommand: mocks.executeCommand },
+    DecorationRangeBehavior: { ClosedOpen: 1 },
+    Range: class {
+      constructor(readonly startLine: number, readonly startCharacter: number, readonly endLine: number, readonly endCharacter: number) {}
+    },
+    MarkdownString: class {
+      isTrusted: unknown;
+      constructor(public value = "") {}
+    },
+    Uri: { from: (parts: any) => ({ ...parts, toString: () => `${parts.scheme}:${parts.path}?${parts.query}` }) },
+  };
+});
+
+import { GitService } from "../git/GitService";
+import {
+  annotationPalette,
+  buildAnnotationModel,
+  buildTooltipMarkdown,
+  computeOrderColors,
+  formatPrettyDate,
+  generateLinearColorSequence,
+  shortenName,
+} from "../providers/blamePresentation";
+import type { BlameInfo } from "../types";
+
+function blame(overrides: Partial<BlameInfo>): BlameInfo {
+  return {
+    hash: "a".repeat(40),
+    shortHash: "aaaaaaaa",
+    authorName: "John Smith",
+    authorEmail: "john@example.com",
+    authorDate: "",
+    authorTimestamp: new Date(2023, 11, 20, 12).getTime() / 1000,
+    summary: "subject",
+    lineNumber: 1,
+    isUncommitted: false,
+    ...overrides,
+  };
+}
+
+function deferred<T>() {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((res) => {
-    resolve = res;
-  });
+  const promise = new Promise<T>((res) => { resolve = res; });
   return { promise, resolve };
 }
+
+function fileEditor(fsPath = "/repo/src/file.ts", lines = 3, version = 1) {
+  const uri = { scheme: "file", fsPath, path: fsPath, query: "", toString: () => `file://${fsPath}` };
+  return {
+    document: { uri, version, lineCount: lines, getText: () => "buffer text", isDirty: true },
+    setDecorations: vi.fn(),
+    selection: { active: { line: 0 } },
+  };
+}
+
+const flush = async () => {
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+};
+
+describe("blamePresentation (IntelliJ annotation gutter)", () => {
+  it("builds the 21-color Order palette from the 5 new UI anchors like ColorGenerator", () => {
+    const dark = annotationPalette("dark");
+    expect(dark).toHaveLength(21);
+    expect(dark[0]).toBe("#2f5194");
+    expect(dark[5]).toBe("#2d416b");
+    expect(dark[20]).toBe("#22252e");
+    expect(annotationPalette("light")[0]).toBe("#a1bef7");
+    expect(annotationPalette("light")[20]).toBe("#f7f8fa");
+    // (int)(val1 + (val2 - val1) * ratio) truncates toward zero.
+    expect(generateLinearColorSequence(["#000000", "#0a0a0a"], 1)).toEqual(["#000000", "#050505", "#0a0a0a"]);
+  });
+
+  it("colors revisions by their rank in the file history and skips a single revision", () => {
+    const palette = annotationPalette("light");
+    const colors = computeOrderColors(["new", "mid", "old"], palette)!;
+    expect(colors.get("new")).toBe(palette[0]);
+    expect(colors.get("mid")).toBe(palette[7]);
+    expect(colors.get("old")).toBe(palette[14]);
+    expect(computeOrderColors(["only"], palette)).toBeUndefined();
+  });
+
+  it("formats dates like formatPrettyDate: Today / Yesterday by calendar day, else the short date", () => {
+    const now = new Date(2024, 0, 5, 0, 30);
+    expect(formatPrettyDate(new Date(2024, 0, 5, 0, 1).getTime() / 1000, now, "en-US")).toBe("Today");
+    // 23:59 the day before is "Yesterday" although less than an hour ago.
+    expect(formatPrettyDate(new Date(2024, 0, 4, 23, 59).getTime() / 1000, now, "en-US")).toBe("Yesterday");
+    expect(formatPrettyDate(new Date(2023, 11, 31, 10).getTime() / 1000, now, "en-US")).toBe("12/31/23");
+  });
+
+  it("shortens author names like ShortNameType (default: last name)", () => {
+    expect(shortenName("John Smith <john@example.com>")).toBe("Smith");
+    expect(shortenName("John Smith <john@example.com>", "firstname")).toBe("John");
+    expect(shortenName("John Smith <john@example.com>", "initials")).toBe("JS");
+    expect(shortenName("John Smith <john@example.com>", "email")).toBe("john@example.com");
+    expect(shortenName("john.smith@example.com")).toBe("Smith");
+    expect(shortenName("asen")).toBe("asen");
+  });
+
+  it("pads Date and Author columns to one width, bolds the last commit and leaves uncommitted lines blank", () => {
+    const newest = "b".repeat(40);
+    const model = buildAnnotationModel(
+      [
+        blame({ hash: newest, lineNumber: 1, authorName: "Al Li", authorTimestamp: new Date(2024, 0, 5, 9).getTime() / 1000 }),
+        blame({ lineNumber: 2, authorName: "Johnathan Smithers" }),
+        blame({ hash: "0".repeat(40), lineNumber: 3, isUncommitted: true }),
+      ],
+      {
+        lineCount: 4,
+        kind: "dark",
+        revisions: [newest, "a".repeat(40)],
+        now: new Date(2024, 0, 5, 10),
+        locale: "en-US",
+      },
+    );
+    const nbsp = " ";
+    // "Today" / "12/20/23" → date column 8 wide; "Li" / "Smithers" → 8 wide.
+    expect(model.width).toBe(8 + 1 + 8 + 1);
+    expect(model.lines).toHaveLength(4);
+    expect(model.lines[0].text).toBe(`Today${nbsp.repeat(4)}Li${nbsp.repeat(7)}`);
+    expect(model.lines[0]).toMatchObject({ line: 0, bold: true, color: "#ced0d6", backgroundColor: "#2f5194" });
+    expect(model.lines[1].text).toBe(`12/20/23${nbsp}Smithers${nbsp}`);
+    expect(model.lines[1]).toMatchObject({ bold: false, color: "#8d9199", backgroundColor: annotationPalette("dark")[10] });
+    // Not committed yet: same width (code stays aligned), no text, color or blame.
+    for (const line of [model.lines[2], model.lines[3]]) {
+      expect(line.text).toBe(nbsp.repeat(model.width));
+      expect(line.blame).toBeUndefined();
+      expect(line.backgroundColor).toBeUndefined();
+    }
+  });
+
+  it("writes the tooltip like GitFileAnnotation: commit link, Author, Date, Path, full message", () => {
+    const markdown = buildTooltipMarkdown(
+      blame({ filename: "old/name.ts" }),
+      { commitLink: "command:open", annotatedPath: "src/file.ts", message: "Subject\n\nBody *text*", locale: "en-US" },
+    );
+    const lines = markdown.split("\n");
+    expect(lines[0]).toBe(`commit [${"a".repeat(40)}](command:open)  `);
+    expect(markdown).toContain("Author: John Smith \\<john@example\\.com\\>");
+    expect(markdown).toContain("Date: ");
+    expect(markdown).toContain("Path: old/name\\.ts");
+    expect(markdown).toContain("Subject  \n  \nBody \\*text\\*");
+    expect(buildTooltipMarkdown(blame({}), { commitLink: "x" })).toMatch(/subject {2}\n\\\.\\\.\\\.$/);
+  });
+});
+
+describe("GitService blame porcelain parsing", () => {
+  it("keeps orig line, filename and previous revision per line", () => {
+    const service = new GitService("/repo");
+    const sha = "c".repeat(40);
+    const parent = "d".repeat(40);
+    const output = [
+      `${sha} 7 1 1`,
+      "author Jane Roe",
+      "author-mail <jane@example.com>",
+      "author-time 1700000000",
+      "committer-time 1700000100",
+      "summary change",
+      `previous ${parent} old path.ts`,
+      "filename new path.ts",
+      "\tline one",
+      `${"0".repeat(40)} 2 2 1`,
+      "author Not Committed Yet",
+      "author-mail <not.committed.yet>",
+      "author-time 1700000200",
+      "committer-time 1700000200",
+      "summary Version of file.ts from file.ts",
+      "filename new path.ts",
+      "\tline two",
+      "",
+    ].join("\n");
+    const blames = (service as any)._parseBlameOutput(output) as BlameInfo[];
+    expect(blames[0]).toMatchObject({
+      hash: sha,
+      lineNumber: 1,
+      originalLineNumber: 7,
+      authorEmail: "jane@example.com",
+      committerTimestamp: 1700000100,
+      previousHash: parent,
+      previousFilename: "old path.ts",
+      filename: "new path.ts",
+      isUncommitted: false,
+    });
+    // "previous" must not leak from the record before.
+    expect(blames[1]).toMatchObject({ lineNumber: 2, isUncommitted: true, previousHash: undefined });
+  });
+});
 
 describe("BlameDecorationProvider", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    activeEditor = undefined;
+    mocks.activeEditor = undefined;
+    mocks.visibleEditors = [];
   });
 
-  it("关闭 Blame 后丢弃仍在加载的旧请求", async () => {
-    const pending = deferredPromise<any[]>();
-    const getBlame = vi.fn().mockReturnValue(pending.promise);
-    const setDecorations = vi.fn();
-    activeEditor = {
-      document: {
-        uri: { scheme: "file", fsPath: "/repo/file.ts" },
-        version: 1,
-        lineCount: 1,
-      },
-      setDecorations,
+  async function createProvider(service: any) {
+    const { BlameDecorationProvider } = await import("../providers/BlameDecorationProvider");
+    return new BlameDecorationProvider({
+      getGitService: () => service,
+      getGitServiceByRoot: () => service,
+    } as any);
+  }
+
+  it("annotates one editor from its buffer and toggles it off without touching other editors", async () => {
+    const editor = fileEditor();
+    const other = fileEditor("/repo/other.ts");
+    mocks.activeEditor = editor;
+    mocks.visibleEditors = [editor, other];
+    const service = {
+      workspaceRoot: "/repo",
+      getBlame: vi.fn().mockResolvedValue([blame({ lineNumber: 1 })]),
+      getFileRevisions: vi.fn().mockResolvedValue([{ hash: "a".repeat(40), message: "full message" }]),
     };
-    const manager = {
-      getGitService: vi.fn().mockReturnValue({ getBlame }),
-    } as any;
-    const { BlameDecorationProvider } = await import(
-      "../providers/BlameDecorationProvider"
-    );
-    const provider = new BlameDecorationProvider(manager);
+    const provider = await createProvider(service);
 
-    provider.enable();
-    provider.disable();
-    pending.resolve([
-      {
-        lineNumber: 1,
-        isUncommitted: false,
-        authorTimestamp: 1,
-        authorName: "Old",
-        summary: "stale",
-      },
-    ]);
-    await Promise.resolve();
-    await Promise.resolve();
+    await provider.toggle(editor as any);
 
-    expect(setDecorations).toHaveBeenCalledTimes(1);
-    expect(setDecorations).toHaveBeenCalledWith(decorationType, []);
+    expect(service.getBlame).toHaveBeenCalledWith("/repo/src/file.ts", { contents: "buffer text" });
+    expect(service.getFileRevisions).toHaveBeenCalledWith("src/file.ts", undefined);
+    const decorations = editor.setDecorations.mock.calls.at(-1)![1];
+    expect(decorations).toHaveLength(3);
+    expect(decorations[0].renderOptions.before).toMatchObject({ fontWeight: "bold", width: expect.stringMatching(/ch$/) });
+    expect(decorations[0].hoverMessage.value).toContain("full message");
+    expect(decorations[0].hoverMessage.isTrusted).toEqual({ enabledCommands: ["intellijGit.openCommitInLog"] });
+    const args = decorations[0].hoverMessage.value.match(/openCommitInLog\?([^)]*)/)[1];
+    expect(JSON.parse(decodeURIComponent(args))).toEqual([{ hash: "a".repeat(40), workspaceRoot: "/repo" }]);
+    expect(decorations[1].hoverMessage).toBeUndefined();
+    expect(other.setDecorations).not.toHaveBeenCalled();
+    expect(mocks.executeCommand).toHaveBeenCalledWith("setContext", "intellijGit.blameActive", true);
+    expect(mocks.executeCommand).toHaveBeenCalledWith("setContext", "intellijGit.blameUnannotatedLines", [2, 3]);
+    expect(provider.getLineBlame(editor.document.uri as any, 0)?.hash).toBe("a".repeat(40));
+
+    // An edit shifts lines: until the reload maps them again, line actions
+    // get no annotation rather than another line's commit.
+    vi.useFakeTimers();
+    try {
+      mocks.listeners.changeDocument({ document: editor.document, contentChanges: [{}] });
+      expect(provider.getLineBlame(editor.document.uri as any, 0)).toBeUndefined();
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+
+    await provider.toggle(editor as any);
+    expect(editor.setDecorations).toHaveBeenLastCalledWith(mocks.decorationType, []);
+    expect(provider.isAnnotated(editor.document.uri as any)).toBe(false);
+    expect(mocks.executeCommand).toHaveBeenLastCalledWith("setContext", "intellijGit.blameUnannotatedLines", []);
+  });
+
+  it("drops a slow annotation when the editor's annotations are closed meanwhile", async () => {
+    const editor = fileEditor();
+    mocks.activeEditor = editor;
+    mocks.visibleEditors = [editor];
+    const pending = deferred<BlameInfo[]>();
+    const service = {
+      workspaceRoot: "/repo",
+      getBlame: vi.fn().mockReturnValue(pending.promise),
+      getFileRevisions: vi.fn().mockResolvedValue([]),
+    };
+    const provider = await createProvider(service);
+    const annotating = provider.annotate(editor as any);
+    provider.close(editor.document.uri as any);
+    pending.resolve([blame({})]);
+    await annotating;
+    expect(editor.setDecorations).toHaveBeenCalledTimes(1);
+    expect(editor.setDecorations).toHaveBeenCalledWith(mocks.decorationType, []);
+  });
+
+  it("re-annotates the edited buffer after typing pauses and closes with the document", async () => {
+    vi.useFakeTimers();
+    try {
+      const editor = fileEditor();
+      mocks.activeEditor = editor;
+      mocks.visibleEditors = [editor];
+      const service = {
+        workspaceRoot: "/repo",
+        getBlame: vi.fn().mockResolvedValue([blame({})]),
+        getFileRevisions: vi.fn().mockResolvedValue([]),
+      };
+      const provider = await createProvider(service);
+      await provider.annotate(editor as any);
+      expect(service.getBlame).toHaveBeenCalledTimes(1);
+
+      mocks.listeners.changeDocument({ document: editor.document, contentChanges: [{}] });
+      mocks.listeners.changeDocument({ document: editor.document, contentChanges: [{}] });
+      await vi.advanceTimersByTimeAsync(400);
+      expect(service.getBlame).toHaveBeenCalledTimes(2);
+
+      mocks.listeners.closeDocument(editor.document);
+      expect(provider.isAnnotated(editor.document.uri as any)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("annotates a past revision document with git blame <revision>", async () => {
+    const uri = {
+      scheme: "intellij-git",
+      path: "/src/file.ts",
+      query: "ref=abc1234&root=%2Frepo",
+      toString: () => "intellij-git:/src/file.ts?ref=abc1234",
+    };
+    const editor = { document: { uri, version: 1, lineCount: 1, getText: () => "" }, setDecorations: vi.fn() };
+    mocks.activeEditor = editor;
+    mocks.visibleEditors = [editor];
+    const service = {
+      workspaceRoot: "/repo",
+      getBlame: vi.fn().mockResolvedValue([blame({})]),
+      getFileRevisions: vi.fn().mockResolvedValue([]),
+    };
+    const provider = await createProvider(service);
+    await provider.annotate(editor as any);
+    expect(service.getBlame).toHaveBeenCalledWith("/repo/src/file.ts", { revision: "abc1234" });
+    expect(service.getFileRevisions).toHaveBeenCalledWith("src/file.ts", "abc1234");
+  });
+
+  it("reports a failed first annotation and does not stay annotated", async () => {
+    const editor = fileEditor();
+    mocks.activeEditor = editor;
+    mocks.visibleEditors = [editor];
+    const service = {
+      workspaceRoot: "/repo",
+      getBlame: vi.fn().mockRejectedValue(new Error("fatal: no such path 'src/file.ts' in HEAD")),
+      getFileRevisions: vi.fn().mockResolvedValue([]),
+    };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const provider = await createProvider(service);
+      await provider.annotate(editor as any);
+      expect(provider.isAnnotated(editor.document.uri as any)).toBe(false);
+      expect(mocks.showErrorMessage).toHaveBeenCalledWith("Annotate: fatal: no such path 'src/file.ts' in HEAD");
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
 
-it("does not run disk blame for unsaved edits, and enabling twice does not duplicate listeners", async () => {
-  vi.clearAllMocks();
-  const getBlame = vi.fn();
-  activeEditor = {
-    document: { uri: { scheme: "file", fsPath: "/repo/file.ts" }, version: 2, isDirty: true, lineCount: 2 },
-    setDecorations: vi.fn(),
-  };
-  const { BlameDecorationProvider } = await import("../providers/BlameDecorationProvider");
-  const provider = new BlameDecorationProvider({ getGitService: () => ({ getBlame }) } as any);
-  provider.enable();
-  provider.enable();
-  expect(getBlame).not.toHaveBeenCalled();
-  expect(activeEditor.setDecorations).toHaveBeenCalledWith(decorationType, []);
-  expect(onDidChangeActiveTextEditor).toHaveBeenCalledTimes(1);
-  provider.dispose();
-});
-
-it("hover links use command argument arrays, stay in their repository, and restrict command trust", async () => {
-  const { BlameDecorationProvider } = await import("../providers/BlameDecorationProvider");
-  const provider = new BlameDecorationProvider({ getGitService: () => ({ workspaceRoot: "/repo-a" }) } as any);
-  const hover = (provider as any)._buildHoverMessage({ hash: "abc", shortHash: "abc", authorName: "Author", summary: "\\[command](command:evil)", authorTimestamp: 1 }, { scheme: "file", fsPath: "/repo-a/file" });
-  expect(hover.isTrusted).toEqual({ enabledCommands: ["intellijGit.openCommitInLog"] });
-  const args = hover.value.match(/openCommitInLog\?([^)]*)/)[1];
-  expect(JSON.parse(decodeURIComponent(args))).toEqual([{ hash: "abc", workspaceRoot: "/repo-a" }]);
-});
-
-it("repository refresh invalidates cached blame without re-enabling annotations", async () => {
-  vi.clearAllMocks();
-  const getBlame = vi.fn().mockResolvedValue([]);
-  activeEditor = {
-    document: { uri: { scheme: "file", fsPath: "/repo/file.ts" }, version: 1, isDirty: false, lineCount: 1 },
-    setDecorations: vi.fn(),
-  };
-  const { BlameDecorationProvider } = await import("../providers/BlameDecorationProvider");
-  const provider = new BlameDecorationProvider({ getGitService: () => ({ getBlame }) } as any);
-  provider.enable();
-  await Promise.resolve();
-  await Promise.resolve();
-  expect(getBlame).toHaveBeenCalledTimes(1);
-  provider.refresh();
-  await Promise.resolve();
-  expect(getBlame).toHaveBeenCalledTimes(2);
-  expect(provider.enabled).toBe(true);
-  provider.disable();
-  provider.refresh();
-  expect(getBlame).toHaveBeenCalledTimes(2);
+describe("View ▸ Colors: Author mode", () => {
+  it("shuffles the palette like getAuthorsColors and colors revisions by their sorted author", async () => {
+    const { authorPalette, computeAuthorColors } = await import("../providers/blamePresentation");
+    const palette = annotationPalette("light");
+    const shuffled = authorPalette(palette);
+    expect(shuffled).toHaveLength(21);
+    expect(shuffled.slice(0, 3)).toEqual([palette[0], palette[4], palette[8]]);
+    const colors = computeAuthorColors(new Map([["h1", "Zed"], ["h2", "Amy"], ["h3", "Zed"]]), palette)!;
+    expect(colors.get("h2")).toBe(shuffled[0]);
+    expect(colors.get("h1")).toBe(shuffled[1]);
+    expect(colors.get("h3")).toBe(shuffled[1]);
+    const hidden = buildAnnotationModel([blame({})], { lineCount: 1, kind: "light", revisions: ["a".repeat(40), "x"], colorMode: "none" });
+    expect(hidden.lines[0].backgroundColor).toBeUndefined();
+    const names = buildAnnotationModel([blame({})], { lineCount: 1, kind: "light", nameType: "initials", now: new Date(2024, 0, 1), locale: "en-US" });
+    expect(names.lines[0].text).toContain("JS");
+  });
 });

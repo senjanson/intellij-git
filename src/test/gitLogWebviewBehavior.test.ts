@@ -221,9 +221,11 @@ describe("Git Log webview behavior", () => {
       type: "push-preview-loaded", remote: "fork", branch: "main", remoteBranch: "main",
       upstream: "origin/main", commits: [],
     });
-    const dialog = h.document.body.children.at(-1);
-    expect(dialog.innerHTML).toContain("fork/main");
-    expect(dialog.innerHTML).not.toContain("origin/main");
+    // GitPushTargetPanel: "main → fork : main".
+    const target = h.elements.get("push-branch-row").innerHTML;
+    expect(target).toContain(">fork</button>");
+    expect(target).toContain('id="push-target" tabindex="0" role="button" title="Edit target branch">main<');
+    expect(target).not.toContain("origin");
   });
 
   it("keeps the amend! message as fixup -C in the rebase dialog", () => {

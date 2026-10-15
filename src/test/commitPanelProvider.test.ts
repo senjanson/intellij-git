@@ -252,6 +252,25 @@ describe("CommitPanelProvider", () => {
     expect(repoB.stageFile).toHaveBeenCalledWith("b-next.ts");
   });
 
+  it("冲突对话框所在的仓库在活动仓库变化前一直保持", async () => {
+    const { CommitPanelProvider } = await import("../providers/CommitPanelProvider");
+    const repoA = createGitService("/repo-a");
+    const repoB = createGitService("/repo-b");
+    const repoC = createGitService("/repo-c");
+    let activeService = repoB;
+    const provider = new CommitPanelProvider({ fsPath: "/extension" } as any, repoB, () => activeService);
+    (provider as any)._webviewReady = true;
+
+    await provider.showConflictsDialog(repoA as any);
+    await (provider as any)._handleMessage({ type: "stage-file", path: "conflict.txt", workspaceRoot: "/repo-a" });
+    expect(repoA.stageFile).toHaveBeenCalledWith("conflict.txt");
+    expect(repoB.stageFile).not.toHaveBeenCalled();
+
+    activeService = repoC;
+    await (provider as any)._handleMessage({ type: "stage-file", path: "c.txt" });
+    expect(repoC.stageFile).toHaveBeenCalledWith("c.txt");
+  });
+
   it("等待确认期间切换仓库不会改变消息的目标仓库", async () => {
     const { CommitPanelProvider } = await import("../providers/CommitPanelProvider");
     const repoA = createGitService("/repo-a");
@@ -654,11 +673,14 @@ describe("CommitPanelProvider", () => {
     const git = createGitService();
     const method = type === "stash-apply" ? git.stashApply : type === "stash-pop" ? git.stashPop : git.stashDrop;
     method.mockRejectedValueOnce(new Error("conflicts remain"));
+    // GitDropStashAction asks "Remove Stash stash@{1}?" first.
+    if (type === "stash-drop") showWarningMessage.mockResolvedValueOnce("Yes");
     const provider = new CommitPanelProvider({ fsPath: "/extension" } as any, git);
     await (provider as any)._handleMessage({ type, index: 1, hash: "selected-stash" });
     expect(method).toHaveBeenCalledWith(1, "selected-stash");
     expect(git.getStatus).toHaveBeenCalledTimes(1);
-    expect(git.stashList).toHaveBeenCalledTimes(1);
+    // The confirmation looks the stash message up; the refresh reloads the list.
+    expect(git.stashList).toHaveBeenCalledTimes(type === "stash-drop" ? 2 : 1);
     expect(showErrorMessage).toHaveBeenCalledWith(expect.stringContaining("conflicts remain"));
   });
 
@@ -803,6 +825,60 @@ describe("CommitPanelProvider", () => {
     expect(webview.postMessage).toHaveBeenCalledWith({ type: "commit-success", hash: "abc1234", generation: switched[0].generation });
     expect(repoB.getStatus).toHaveBeenCalled();
     expect(repoA.getStatus).toHaveBeenCalledTimes(1);
+  });
+
+  it("Commit All stages the tracked changes in the same queued task before committing", async () => {
+    const { CommitPanelProvider } = await import("../providers/CommitPanelProvider");
+    const git = createGitService();
+    git.getStatus.mockResolvedValue({
+      staged: [],
+      unstaged: [
+        { path: "tracked.ts", status: "modified", staged: false },
+        { path: "removed.ts", status: "deleted", staged: false },
+        { path: "conflict.ts", status: "conflicted", staged: false },
+      ],
+    });
+    const provider = new CommitPanelProvider({ fsPath: "/extension" } as any, git);
+    await (provider as any)._handleMessage({ type: "commit", message: "all tracked", amend: false, commitAll: true });
+    expect(git.stageFiles).toHaveBeenCalledWith(["tracked.ts", "removed.ts"]);
+    expect(git.stageFiles.mock.invocationCallOrder[0]).toBeLessThan(git.commit.mock.invocationCallOrder[0]);
+    expect(showInformationMessage).toHaveBeenCalledWith("Committed 'repo': all tracked");
+
+    git.stageFiles.mockClear();
+    await (provider as any)._handleMessage({ type: "commit", message: "staged only", amend: false });
+    expect(git.stageFiles).not.toHaveBeenCalled();
+  });
+
+  it("reverts one unstaged hunk and acknowledges it like the other partial operations", async () => {
+    const { CommitPanelProvider } = await import("../providers/CommitPanelProvider");
+    const git = createGitService();
+    git.revertHunk = vi.fn().mockResolvedValue(undefined);
+    const webview = createWebviewView();
+    const provider = new CommitPanelProvider({ fsPath: "/extension" } as any, git);
+    provider.resolveWebviewView(webview.view, {} as any, {} as any);
+    await (provider as any)._handleMessage({ type: "rollback-hunk", path: "a.ts", patch: "patch", requestId: 41 });
+    expect(git.revertHunk).toHaveBeenCalledWith("patch");
+    expect(git.stageHunk).not.toHaveBeenCalled();
+    expect(webview.postMessage).toHaveBeenLastCalledWith({ type: "staging-operation-finished", requestId: 41, error: undefined });
+  });
+
+  it("answers the amended commit's files and the commit options state", async () => {
+    const { CommitPanelProvider } = await import("../providers/CommitPanelProvider");
+    const git = createGitService();
+    git.getCommitFiles = vi.fn().mockResolvedValue([{ path: "a.ts", status: "modified", staged: false }]);
+    git.hasCommitHooks = vi.fn().mockResolvedValue(true);
+    git.getCurrentUserIdent = vi.fn().mockResolvedValue("Me <me@example.com>");
+    const webview = createWebviewView();
+    const provider = new CommitPanelProvider({ fsPath: "/extension" } as any, git);
+    provider.resolveWebviewView(webview.view, {} as any, {} as any);
+    await (provider as any)._handleMessage({ type: "fetch-amend-commit", hash: "HEAD" });
+    expect(webview.postMessage).toHaveBeenCalledWith({
+      type: "amend-commit-loaded", hash: "HEAD", files: [{ path: "a.ts", status: "modified", staged: false }],
+    });
+    await (provider as any)._handleMessage({ type: "fetch-commit-options-info" });
+    expect(webview.postMessage).toHaveBeenCalledWith({
+      type: "commit-options-info", hasCommitHooks: true, currentUser: "Me <me@example.com>",
+    });
   });
 
 });

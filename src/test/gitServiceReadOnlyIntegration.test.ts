@@ -327,3 +327,30 @@ describe("selective patches checked by real Git without application", () => {
     else expect(fs.readFileSync(absolute, "utf8")).toBe(working);
   });
 });
+
+describe("GitService log refs (IntelliJ GitLogUtil.LOG_ALL / GitRefManager)", () => {
+  it("classifies refs by namespace and leaves stash commits out of the log", async () => {
+    const base = commit({ "log-refs.txt": "base\n" }, [], "Alice", "log refs base");
+    const tip = commit({ "log-refs.txt": "tip\n" }, [base], "Alice", "log refs tip");
+    const stash = commit({ "log-refs.txt": "stash\n" }, [tip], "Alice", "WIP on main: stash");
+    const created = ["refs/heads/feature/slash", "refs/remotes/origin/main", "refs/tags/v-log", "refs/stash"];
+    setHead(tip);
+    realGit(["update-ref", "refs/heads/feature/slash", base]);
+    realGit(["update-ref", "refs/remotes/origin/main", base]);
+    realGit(["update-ref", "refs/tags/v-log", base]);
+    realGit(["update-ref", "refs/stash", stash]);
+    try {
+      const { commits } = await service.getLog();
+      expect(commits.some((c) => c.hash === stash)).toBe(false);
+      const head = commits.find((c) => c.hash === tip)!;
+      expect(head.refs).toEqual([{ name: "HEAD", type: "head" }, { name: "main", type: "local" }]);
+      const refs = commits.find((c) => c.hash === base)!.refs;
+      expect(refs).toContainEqual({ name: "feature/slash", type: "local" });
+      expect(refs).toContainEqual({ name: "origin/main", type: "remote", remote: "origin" });
+      expect(refs).toContainEqual({ name: "v-log", type: "tag" });
+      expect(refs.some((ref) => ref.name.includes("stash"))).toBe(false);
+    } finally {
+      for (const ref of created) realGit(["update-ref", "-d", ref]);
+    }
+  });
+});

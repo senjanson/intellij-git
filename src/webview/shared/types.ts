@@ -3,6 +3,8 @@
 
 export interface CommitInfo {
   hash: string;
+  /** File history: the file's path in this commit (it may have been renamed since). */
+  historyPath?: string;
   shortHash: string;
   subject: string;
   body: string;
@@ -14,11 +16,13 @@ export interface CommitInfo {
   commitTimestamp: number;
   parents: string[];
   refs: RefTag[];
-  graphColumns?: GraphColumn[];
+  graphRow?: GraphRow;
   graphLane?: number;
   graphColor?: number;
   signatureStatus?: "good" | "bad" | "unknown" | "none";
   signatureKey?: string;
+  committerName?: string;
+  committerEmail?: string;
 }
 
 export interface RefTag {
@@ -27,16 +31,29 @@ export interface RefTag {
   remote?: string;
 }
 
-export interface GraphColumn {
-  type:
-    | "commit"
-    | "pass-through"
-    | "merge-left"
-    | "merge-right"
-    | "fork-left"
-    | "fork-right"
-    | "empty";
+/**
+ * One commit-graph row (IntelliJ PrintElementGenerator output): the node
+ * position plus half-lines towards the adjacent rows. Positions are element
+ * indexes in the row; colors are DefaultColorGenerator color ids.
+ */
+export interface GraphLine {
+  from: number;
+  /** Position in the row below (dir 1) or above (dir -1). */
+  to: number;
+  dir: 1 | -1;
   color: number;
+  /** Long-edge arrow (PrintElementGeneratorImpl.getArrowType). */
+  arrow?: boolean;
+  /** Edge cut off in the adjacent row: a short stub instead of a full half-line. */
+  terminal?: boolean;
+}
+
+export interface GraphRow {
+  node: number;
+  color: number;
+  /** Number of element positions the row draws (graph column width). */
+  width: number;
+  lines: GraphLine[];
 }
 
 export interface BranchInfo {
@@ -83,11 +100,15 @@ export interface FileChange {
   staged: boolean;
   additions?: number;
   deletions?: number;
+  /** Unmerged files: "both modified", "deleted by them", … (GitConflictsUtil.getConflictType). */
+  conflictType?: string;
 }
 
 export interface LogFilter {
-  branch?: string;
-  author?: string;
+  /** VcsLogBranchFilter values: branch/tag names or "HEAD" (several = union). */
+  branch?: string[];
+  /** VcsLogUserFilter values; "me" stands for the configured Git user. */
+  author?: string[];
   text?: string;
   textRegex?: boolean;
   textCaseSensitive?: boolean;
@@ -97,6 +118,10 @@ export interface LogFilter {
   maxCount?: number;
   skip?: number;
   sortOrder?: "topo" | "date";
+  /** Graph Options: PermanentGraph.Options.FirstParent (`--first-parent`). */
+  firstParent?: boolean;
+  /** Graph Options: No Merges (VcsLogParentFilter, `--no-merges`). */
+  noMerges?: boolean;
 }
 
 export interface BranchTreeNode {
@@ -140,6 +165,8 @@ export interface OperationState {
   detail?: string;
   /** Git's prepared commit message (MERGE_MSG / SQUASH_MSG). */
   message?: string;
+  /** The branch the operation runs on (IntelliJ "Rebasing {0}", "Merging {0}"). */
+  branch?: string;
 }
 
 // ── Changelist ──

@@ -12,6 +12,13 @@ export async function getFromRevision(
   service: GitService,
   hash: string,
   filePaths: string[],
+  options: {
+    /** Confirmation title (ReplaceFileConfirmationDialog action name). */
+    title?: string;
+    errorTitle?: string;
+    /** Writes the files instead of extractChangesFromCommit(hash, filePaths). */
+    apply?: () => Promise<void>;
+  } = {},
 ): Promise<boolean> {
   try {
     const modified = new Set(await service.getLocallyModifiedPaths(filePaths));
@@ -28,10 +35,11 @@ export async function getFromRevision(
       const detail = modified.size > 1
         ? "Some files were locally modified."
         : `File ${[...modified][0]} has been locally modified.`;
-      const choice = await vscode.window.showWarningMessage("Get Revision", { modal: true, detail }, button);
+      const choice = await vscode.window.showWarningMessage(options.title ?? "Get Revision", { modal: true, detail }, button);
       if (choice !== button) return false;
     }
-    await service.extractChangesFromCommit(hash, filePaths);
+    if (options.apply) await options.apply();
+    else await service.extractChangesFromCommit(hash, filePaths);
     // A dirty editor keeps its buffer over a disk change; saving it would
     // undo the Get. IntelliJ reloads the documents (FileDocumentManager).
     for (const document of unsaved) {
@@ -41,7 +49,7 @@ export async function getFromRevision(
     }
     return true;
   } catch (e: any) {
-    vscode.window.showErrorMessage(`Get from Revision failed: ${e?.message ?? e}`);
+    vscode.window.showErrorMessage(`${options.errorTitle ?? "Get from Revision failed"}: ${e?.message ?? e}`);
     return false;
   }
 }

@@ -25,6 +25,16 @@ function webviewStyles(view) {
   };
 }
 
+// vsce packages with --no-dependencies, so the webviews load codicons from dist.
+function copyCodicons() {
+  const source = path.resolve("node_modules/@vscode/codicons/dist");
+  const destination = path.resolve("dist/webview/codicons");
+  fs.mkdirSync(destination, { recursive: true });
+  for (const file of ["codicon.css", "codicon.ttf"]) {
+    fs.copyFileSync(path.join(source, file), path.join(destination, file));
+  }
+}
+
 /** @type {import('esbuild').BuildOptions} */
 const extensionConfig = {
   entryPoints: ["src/extension.ts"],
@@ -75,6 +85,7 @@ const commitPanelWebviewConfig = {
 };
 
 async function main() {
+  copyCodicons();
   if (watch) {
     const extCtx = await esbuild.context(extensionConfig);
     const webCtx1 = await esbuild.context(gitLogWebviewConfig);

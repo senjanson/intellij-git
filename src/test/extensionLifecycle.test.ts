@@ -77,8 +77,12 @@ vi.mock("vscode", () => {
       showInformationMessage: vi.fn(),
       showErrorMessage: vi.fn(),
       showInputBox: vi.fn().mockResolvedValue("message"),
+      showOpenDialog: vi.fn().mockResolvedValue([{ fsPath: "/repo", scheme: "file" }]),
       withProgress: async (_options: unknown, operation: () => unknown) => operation(),
+      createStatusBarItem: () => ({ show: vi.fn(), hide: vi.fn(), dispose: vi.fn() }),
     },
+    StatusBarAlignment: { Left: 1, Right: 2 },
+    Uri: { file: (fsPath: string) => ({ fsPath, scheme: "file", toString: () => `file://${fsPath}` }) },
     commands: {
       executeCommand: vi.fn(),
       registerCommand: (name: string, handler: (...args: any[]) => any) => {
@@ -142,9 +146,12 @@ describe("extension lifecycle and command completion", () => {
 
   it("repository initialization reinstalls Git directory watchers", async () => {
     await mocks.commands.get("intellijGit.initRepository")!();
-    expect(mocks.initRepo).toHaveBeenCalledOnce();
+    // GitInit: the chosen directory, no success notification.
+    expect(mocks.initRepo).toHaveBeenCalledWith("/repo");
     expect(mocks.watchers).toHaveLength(2);
     expect(mocks.watchers[0].close).toHaveBeenCalledOnce();
+    const vscode = await import("vscode");
+    expect(vscode.window.showInformationMessage).not.toHaveBeenCalled();
   });
 
   it("editor context menu file history accepts a Uri argument", async () => {
@@ -164,5 +171,18 @@ describe("extension lifecycle and command completion", () => {
     // Like IntelliJ, "Commit and Push…" ends in the Push dialog.
     expect(mocks.openPushDialog).toHaveBeenCalledOnce();
     expect(mocks.push).not.toHaveBeenCalled();
+  });
+});
+
+describe("Project View Git menu", () => {
+  it("file history ignores the selected-resources array the explorer passes as second argument", async () => {
+    mocks.commands.clear();
+    const { activate } = await import("../extension");
+    const subscriptions: Array<{ dispose(): void }> = [];
+    activate({ subscriptions } as any);
+    const uri = { scheme: "file", fsPath: "/repo/src/file.ts" };
+    await mocks.commands.get("intellijGit.showFileHistory")!(uri, [uri]);
+    expect(mocks.showFileHistory).toHaveBeenCalledWith("src/file.ts", expect.objectContaining({ workspaceRoot: "/repo" }));
+    subscriptions.forEach((item) => item.dispose());
   });
 });

@@ -13,6 +13,7 @@ const script = ts.transpileModule(
       beginPartialStaging, selectFileRow, getVisibleFileRows, mountCommitPopup,
       renderFileLists, renderHunkDiffPanel, doCommit, doCommitAndPush,
       buildCommitPanelDiffMessage, confirmStashDrop, saveState, requestOperation,
+      setAmend, isCommitAllActive, commitActionName, formatNodeCount, relativePathFrom,
     };
   `,
   { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS } },
@@ -490,6 +491,156 @@ describe("Commit panel webview behavior", () => {
     expect(button.disabled).toBe(false);
   });
 
+  it("keeps Commit enabled and reports what is missing only when Commit is pressed", () => {
+    const h = createHarness();
+    const button = h.element();
+    h.elements.set("btn-commit", button);
+    h.state.unstaged = [{ path: "new.ts", staged: false, status: "untracked" }];
+    button.disabled = true;
+    h.doCommit();
+    expect(button.disabled).toBe(false);
+    expect(h.postMessage).not.toHaveBeenCalled();
+    expect(h.state.commitCheckError).toBe("Stage files to commit and specify commit message");
+    h.state.commitMessage = "message";
+    h.doCommit();
+    expect(h.state.commitCheckError).toBe("Stage files to commit");
+    h.state.staged = [file("a.ts", true)];
+    h.doCommit();
+    expect(h.state.commitCheckError).toBeNull();
+    expect(h.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: "commit", message: "message" }));
+  });
+
+  it("reports unresolved conflicts instead of committing", () => {
+    const h = createHarness();
+    h.state.staged = [file("a.ts", true)];
+    h.state.unstaged = [{ path: "c.ts", staged: false, status: "conflicted" }];
+    h.state.commitMessage = "message";
+    h.doCommit();
+    expect(h.postMessage).not.toHaveBeenCalled();
+    expect(h.state.commitCheckError).toBe("Resolve conflicts in order to commit");
+  });
+
+  it("commits all tracked changes when nothing is staged, unless Commit All is off", () => {
+    const h = createHarness();
+    h.state.unstaged = [file("a.ts"), { path: "new.ts", staged: false, status: "untracked" }];
+    h.state.commitMessage = "all";
+    expect(h.isCommitAllActive()).toBe(true);
+    expect(h.commitActionName()).toBe("Commit All");
+    h.doCommit();
+    expect(h.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: "commit", commitAll: true }));
+
+    const off = createHarness();
+    off.state.commitAllEnabled = false;
+    off.state.unstaged = [file("a.ts")];
+    off.state.commitMessage = "all";
+    expect(off.commitActionName()).toBe("Commit");
+    off.doCommit();
+    expect(off.postMessage).not.toHaveBeenCalled();
+    expect(off.state.commitCheckError).toBe("Stage files to commit");
+  });
+
+  it("Amend replaces the draft and author with the amended commit's and restores them", () => {
+    const h = createHarness();
+    h.document.getElementById = (id: string) => {
+      if (!h.elements.has(id)) h.elements.set(id, h.element());
+      return h.elements.get(id);
+    };
+    const lastRequestId = () => h.postMessage.mock.calls
+      .map(([message]: any[]) => message)
+      .filter((message: any) => message.type === "fetch-recent-commits")
+      .pop()?.requestId;
+    h.state.commitMessage = "my draft";
+    h.setAmend(true);
+    expect(h.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: "fetch-amend-commit", hash: "HEAD" }));
+    // A list loaded before Amend was checked may hold an old HEAD: only the
+    // answer to the request Amend made fills the message.
+    h.message({ type: "recent-commits-loaded", commits: [{ hash: "old", subject: "Old", message: "Old" }] });
+    expect(h.state.commitMessage).toBe("my draft");
+    h.message({
+      type: "recent-commits-loaded", currentUser: "Me <me@example.com>", requestId: lastRequestId(),
+      commits: [{ hash: "head", subject: "Subject", message: "Subject\n\nBody", author: "Other <other@example.com>" }],
+    });
+    expect(h.state.commitMessage).toBe("Subject\n\nBody");
+    expect(h.state.author).toBe("Other <other@example.com>");
+    expect(h.state.messageHistory).toEqual(["my draft"]);
+    h.setAmend(false);
+    expect(h.state.commitMessage).toBe("my draft");
+    expect(h.state.author).toBe("");
+
+    // An amended commit by the current user leaves Author empty.
+    h.state.author = "Someone <s@example.com>";
+    h.setAmend(true);
+    h.message({
+      type: "recent-commits-loaded", currentUser: "Me <me@example.com>", requestId: lastRequestId(),
+      commits: [{ hash: "head", subject: "Mine", message: "Mine", author: "Me <me@example.com>" }],
+    });
+    expect(h.state.author).toBe("");
+    h.setAmend(false);
+    expect(h.state.author).toBe("Someone <s@example.com>");
+
+    // A message typed while the amended commit loads is kept.
+    h.state.commitMessage = "draft";
+    h.setAmend(true);
+    h.state.commitMessage = "typed meanwhile";
+    h.message({
+      type: "recent-commits-loaded", requestId: lastRequestId(),
+      commits: [{ hash: "head", subject: "Subject", message: "Subject" }],
+    });
+    expect(h.state.commitMessage).toBe("typed meanwhile");
+    h.setAmend(false);
+
+    // HEAD requested, then an older commit picked: a late failure of the
+    // first request changes neither the target nor the message.
+    h.state.commitMessage = "";
+    h.state.author = "";
+    h.setAmend(true);
+    const first = lastRequestId();
+    h.setAmend(true, "older");
+    h.message({
+      type: "recent-commits-loaded", requestId: lastRequestId(),
+      commits: [{ hash: "head", subject: "Head" }, { hash: "older", subject: "Older", message: "Older", author: "Old <o@example.com>" }],
+    });
+    expect(h.state.amendTargetHash).toBe("older");
+    expect(h.state.commitMessage).toBe("Older");
+    h.message({ type: "recent-commits-loaded", requestId: first, commits: [], failed: true });
+    expect(h.state.amendTargetHash).toBe("older");
+    expect(h.state.commitMessage).toBe("Older");
+    h.setAmend(false);
+
+    // An Author typed while the amended commit loads is kept.
+    h.setAmend(true);
+    h.state.author = "Typed <t@example.com>";
+    h.message({
+      type: "recent-commits-loaded", requestId: lastRequestId(),
+      commits: [{ hash: "head", subject: "Head", message: "Head", author: "Other <other@example.com>" }],
+    });
+    expect(h.state.author).toBe("Typed <t@example.com>");
+  });
+
+  it("clears the author and re-enables Git hooks after a successful commit", () => {
+    const h = createHarness();
+    h.elements.set("root", h.element());
+    h.state.staged = [file("a.ts", true)];
+    h.state.commitMessage = "message";
+    h.state.author = "Other <other@example.com>";
+    h.state.noVerify = true;
+    h.doCommit();
+    expect(h.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: "commit-no-verify", author: "Other <other@example.com>" }));
+    h.message({ type: "commit-success", hash: "abc" });
+    expect(h.state.author).toBe("");
+    expect(h.state.noVerify).toBe(false);
+  });
+
+  it("formats node counts and moved-from paths like IntelliJ", () => {
+    const h = createHarness();
+    expect(h.formatNodeCount(0)).toBe("");
+    expect(h.formatNodeCount(1)).toBe("1 file");
+    expect(h.formatNodeCount(1234)).toBe("1,234 files");
+    expect(h.formatNodeCount(2, 1)).toBe("1 directory and 2 files");
+    expect(h.relativePathFrom("a/b/new.ts", "a/c/old.ts")).toBe("../c/old.ts");
+    expect(h.relativePathFrom("new.ts", "src/old.ts")).toBe("src/old.ts");
+  });
+
   it("reenables operation controls when a staging acknowledgement releases the last pending path", () => {
     const h = createHarness();
     const banner = h.element();
@@ -497,6 +648,8 @@ describe("Commit panel webview behavior", () => {
     Object.defineProperty(banner, "innerHTML", { set: () => { button.disabled = false; }, get: () => "" });
     banner.children = [button];
     h.elements.set("operation-banner", banner);
+    // GitMergeRebaseWidgetGroup: "Continue Rebase".
+    h.elements.set("cp-op-continue", button);
     h.state.operationState = { type: "rebase" };
     h.state.unstaged = [file("a.ts")];
     h.requestStaging(["a.ts"], true);

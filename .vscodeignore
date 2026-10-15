@@ -3,11 +3,11 @@ doc/**
 intellij/**
 src/**
 node_modules/**
-!node_modules/@vscode/codicons/dist/codicon.css
-!node_modules/@vscode/codicons/dist/codicon.ttf
 .gitignore
 esbuild.config.js
 tsconfig.json
+tsconfig.webview.json
+CLAUDE.md
 **/*.ts
 **/*.map
 .env

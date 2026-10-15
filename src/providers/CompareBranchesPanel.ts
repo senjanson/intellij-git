@@ -24,6 +24,13 @@ export class CompareBranchesPanel {
   private readonly _workspaceRoot: string;
   private _disposed = false;
   private _compareGeneration = 0;
+  /** Paths filter of each pane (VcsLogClassicFilterUi structure filter). */
+  private readonly _paths = { top: "", bottom: "" };
+  private readonly _pathRequests = { top: 0, bottom: 0 };
+  /** The paths whose commits the webview shows (_paths may hold pending requests). */
+  private readonly _shownPaths = { top: "", bottom: "" };
+  /** The webview's number of the latest Paths request per pane. */
+  private readonly _webviewRequestIds: { top?: number; bottom?: number } = {};
 
   static show(
     extensionUri: vscode.Uri,
@@ -45,6 +52,11 @@ export class CompareBranchesPanel {
     new CompareBranchesPanel(extensionUri, gitService, branch, otherBranch);
   }
 
+  /** GitCompareBranchesUi.getEditorTabName: "Compare: <branch> and <other>". */
+  private static _title(branch: string, otherBranch: string): string {
+    return `Compare: ${branch} and ${otherBranch}`;
+  }
+
   private static _key(
     workspaceRoot: string,
     branch: string,
@@ -62,21 +74,12 @@ export class CompareBranchesPanel {
     this._workspaceRoot = _gitService.workspaceRoot;
     this._panel = vscode.window.createWebviewPanel(
       CompareBranchesPanel._viewType,
-      `Compare: ${_branch} ↔ ${_otherBranch}`,
+      CompareBranchesPanel._title(_branch, _otherBranch),
       vscode.ViewColumn.One,
       {
         enableScripts: true,
         retainContextWhenHidden: true,
-        localResourceRoots: [
-          vscode.Uri.joinPath(_extensionUri, "dist"),
-          vscode.Uri.joinPath(
-            _extensionUri,
-            "node_modules",
-            "@vscode",
-            "codicons",
-            "dist",
-          ),
-        ],
+        localResourceRoots: [vscode.Uri.joinPath(_extensionUri, "dist")],
       },
     );
 
@@ -206,6 +209,41 @@ export class CompareBranchesPanel {
             // Refresh button — re-run the compare against same branches.
             await this._loadCompareData();
             break;
+          case "compare-pane-path-filter": {
+            const requestedPath = msg.path.trim();
+            this._paths[msg.pane] = requestedPath;
+            this._webviewRequestIds[msg.pane] = msg.requestId;
+            const range = msg.pane === "top"
+              ? `${this._otherBranch}..${this._branch}`
+              : `${this._branch}..${this._otherBranch}`;
+            const generation = this._compareGeneration;
+            // A later filter of the same pane supersedes this one.
+            const request = ++this._pathRequests[msg.pane];
+            const current = () =>
+              !this._disposed && generation === this._compareGeneration && request === this._pathRequests[msg.pane];
+            let result: Awaited<ReturnType<GitService["compareRangeCommits"]>>;
+            try {
+              result = await this._gitService.compareRangeCommits(range, requestedPath || undefined);
+            } catch (error: any) {
+              if (!current()) return;
+              const message = `Compare failed: ${error?.message ?? error}`;
+              this._failPathRequest(msg.pane, message);
+              vscode.window.showErrorMessage(message);
+              return;
+            }
+            if (!current()) return;
+            this._paths[msg.pane] = requestedPath;
+            this._shownPaths[msg.pane] = requestedPath;
+            this._post({
+              type: "compare-pane-commits-loaded",
+              pane: msg.pane,
+              path: requestedPath,
+              commits: result.commits,
+              ...(result.truncated ? { truncated: true } : {}),
+              ...(msg.requestId !== undefined ? { requestId: msg.requestId } : {}),
+            });
+            break;
+          }
           // ── File context menu actions (mirrored from GitLogPanelProvider) ──
           // The compare webview is its own message channel, so the main
           // provider's handlers don't reach it. We re-implement the file-only
@@ -277,28 +315,56 @@ export class CompareBranchesPanel {
   private async _loadCompareData(): Promise<void> {
     if (this._disposed) return;
     const generation = ++this._compareGeneration;
+    const pathRequests = { ...this._pathRequests };
     this._post({ type: "loading", loading: true });
     try {
-      const { onlyInBranch, onlyInOther } =
-        await this._gitService.compareBranchCommits(
-          this._branch,
-          this._otherBranch,
-        );
+      const { onlyInBranch, onlyInOther, truncatedBranch, truncatedOther } =
+        this._paths.top || this._paths.bottom
+          ? await this._gitService.compareBranchCommits(this._branch, this._otherBranch, 5000, {
+              branch: this._paths.top || undefined,
+              other: this._paths.bottom || undefined,
+            })
+          : await this._gitService.compareBranchCommits(this._branch, this._otherBranch);
       if (this._disposed || generation !== this._compareGeneration) return;
+      // A pane filter changed meanwhile: these lists use the old paths.
+      if (pathRequests.top !== this._pathRequests.top || pathRequests.bottom !== this._pathRequests.bottom) {
+        void this._loadCompareData();
+        return;
+      }
       this._post({
         type: "compare-branch-commits-loaded",
         branch: this._branch,
         otherBranch: this._otherBranch,
         onlyInBranch,
         onlyInOther,
+        ...(truncatedBranch ? { truncatedBranch } : {}),
+        ...(truncatedOther ? { truncatedOther } : {}),
+        topPath: this._paths.top,
+        bottomPath: this._paths.bottom,
       });
+      this._shownPaths.top = this._paths.top;
+      this._shownPaths.bottom = this._paths.bottom;
     } catch (e: any) {
       if (this._disposed || generation !== this._compareGeneration) return;
+      // The reload superseded the pane requests sent before it started: they
+      // fail with it. A request sent after it still runs and keeps its path.
+      for (const pane of ["top", "bottom"] as const) {
+        if (this._pathRequests[pane] === pathRequests[pane]) this._failPathRequest(pane, `Compare failed: ${e.message}`);
+      }
       this._post({ type: "error", message: `Compare failed: ${e.message}` });
       vscode.window.showErrorMessage(`Compare failed: ${e.message}`);
     } finally {
       if (generation === this._compareGeneration) this._post({ type: "loading", loading: false });
     }
+  }
+
+  /**
+   * The pane keeps the commits it shows: later reloads use their path again,
+   * and the webview may retry the failed path.
+   */
+  private _failPathRequest(pane: "top" | "bottom", message: string): void {
+    this._paths[pane] = this._shownPaths[pane];
+    this._post({ type: "compare-pane-commits-failed", pane, requestId: this._webviewRequestIds[pane], message });
   }
 
   private _post(message: ExtensionToWebviewMessage): void {
@@ -343,9 +409,9 @@ export class CompareBranchesPanel {
     const codiconsUri = webview.asWebviewUri(
       vscode.Uri.joinPath(
         this._extensionUri,
-        "node_modules",
-        "@vscode/codicons",
         "dist",
+        "webview",
+        "codicons",
         "codicon.css",
       ),
     );
@@ -354,7 +420,7 @@ export class CompareBranchesPanel {
       branch: this._branch,
       otherBranch: this._otherBranch,
     }).replace(/</g, "\\u003c");
-    const title = `Compare: ${this._branch} ↔ ${this._otherBranch}`
+    const title = CompareBranchesPanel._title(this._branch, this._otherBranch)
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")

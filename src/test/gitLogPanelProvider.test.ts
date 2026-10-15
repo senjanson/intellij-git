@@ -225,9 +225,8 @@ describe("GitLogPanelProvider", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
 
     expect(gitService.completeMerge).toHaveBeenCalledTimes(1);
-    expect(showInformationMessage).toHaveBeenCalledWith(
-      "Merge commit created",
-    );
+    // Git.Merge.Commit ("Commit merge") reports only failures.
+    expect(showInformationMessage).not.toHaveBeenCalled();
     expect(gitService.getLog).toHaveBeenCalledTimes(2);
   });
 
@@ -487,11 +486,13 @@ describe("GitLogPanelProvider", () => {
 
     await (provider as any)._handleMessage({ type: "stash-pop", index: 0 });
 
+    // No conflicted files: an ordinary unstash failure (GitStashOperations).
     expect(showErrorMessage).toHaveBeenCalledWith(
-      "Stash pop failed: conflict",
+      "Unstash failed: conflict",
     );
     expect(gitService.getLog).toHaveBeenCalledTimes(1);
-    expect(gitService.getOperationState).toHaveBeenCalledTimes(1);
+    // Once to classify the failure, once for the refreshed operation state.
+    expect(gitService.getOperationState).toHaveBeenCalledTimes(2);
   });
 
   it("cherry-pick 冲突失败后仍刷新 Log 和 operation state", async () => {
@@ -567,6 +568,17 @@ describe("Git Log asynchronous boundaries", () => {
     expect(serviceA.cherryPick).not.toHaveBeenCalled();
     expect(serviceB.cherryPick).not.toHaveBeenCalled();
     expect(webview.postMessage).toHaveBeenCalledWith({ type: "git-log-repository-changed", workspaceRoot: "/repo-b", generation: 2 });
+  });
+
+  it("runs a Git Branches popup action only in the repository the popup was built for", async () => {
+    const { provider, serviceA, serviceB, switchTo } = await providerFixture();
+    switchTo(serviceB);
+    await provider.runBranchAction({ type: "cherry-pick", hash: "a" }, serviceA as any);
+    expect(serviceA.cherryPick).not.toHaveBeenCalled();
+    expect(serviceB.cherryPick).not.toHaveBeenCalled();
+    expect(showWarningMessage).toHaveBeenCalledWith("Repository changed. Run the action again.");
+    await provider.runBranchAction({ type: "cherry-pick", hash: "a" }, serviceB as any);
+    expect(serviceB.cherryPick).toHaveBeenCalled();
   });
 
   it("a mutation finishing in A does not switch the displayed B repository back to A", async () => {
@@ -807,6 +819,17 @@ describe("Git Log review regressions", () => {
     });
   });
 
+  it("runs an Interactive Rebase with the Update refs choice of its own dialog", async () => {
+    const gitService = createGitService();
+    gitService.executeInteractiveRebase = vi.fn().mockResolvedValue(undefined);
+    const { provider } = await readyProvider(gitService);
+    const entries = [{ action: "pick", hash: "abcd1234" }];
+    await (provider as any)._handleMessage({ type: "execute-interactive-rebase", onto: "base", entries, updateRefs: true });
+    await (provider as any)._handleMessage({ type: "execute-interactive-rebase", onto: "base", entries });
+    expect(gitService.executeInteractiveRebase).toHaveBeenNthCalledWith(1, "base", entries, undefined, true);
+    expect(gitService.executeInteractiveRebase).toHaveBeenNthCalledWith(2, "base", entries, undefined, false);
+  });
+
   it("refuses to drop commits across a merge instead of linearizing it", async () => {
     const gitService = createGitService();
     gitService.checkHeadLinearHistory = vi.fn().mockResolvedValue("Commit abc has 2 parents");
@@ -924,5 +947,43 @@ describe("Git Log review regressions", () => {
     );
     const appended = posted(webview, "git-log-loaded").find((message) => message.append);
     expect(appended.commits.map((c: any) => c.hash)).toEqual(["text-3"]);
+  });
+  it("Merge and Rebase from the branch menu run without a confirmation; a merged local branch can be deleted", async () => {
+    const { GitLogPanelProvider } = await import("../providers/GitLogPanelProvider");
+    const gitService = createGitService();
+    gitService.getCurrentBranch = vi.fn().mockResolvedValue("main");
+    gitService.gitAllowNonZero = vi.fn().mockResolvedValue("refs/heads/feature\n");
+    gitService.mergeBranch = vi.fn().mockResolvedValue(undefined);
+    gitService.rebaseOnto = vi.fn().mockResolvedValue(undefined);
+    const provider = new GitLogPanelProvider({ fsPath: "/extension" } as any, gitService);
+    (provider as any).refresh = vi.fn().mockResolvedValue(undefined);
+    showInformationMessage.mockResolvedValue(undefined);
+
+    await (provider as any)._handleMessage({ type: "merge-branch", name: "feature" });
+    await (provider as any)._handleMessage({ type: "rebase-onto", name: "feature" });
+
+    expect(showWarningMessage).not.toHaveBeenCalled();
+    expect(gitService.mergeBranch).toHaveBeenCalledWith("feature");
+    expect(gitService.rebaseOnto).toHaveBeenCalledWith("feature");
+    expect(withProgress).toHaveBeenCalledWith(expect.objectContaining({ title: "Merging feature…" }), expect.any(Function));
+    expect(withProgress).toHaveBeenCalledWith(expect.objectContaining({ title: "Rebasing onto feature…" }), expect.any(Function));
+    // GitMergeOperation: "Merged X to Y" proposes deleting an unprotected local branch.
+    expect(showInformationMessage).toHaveBeenCalledWith("Merged feature to main", "Delete feature");
+  });
+
+  it("Delete tag asks nothing and offers Restore and Delete on Remote", async () => {
+    const { GitLogPanelProvider } = await import("../providers/GitLogPanelProvider");
+    const gitService = createGitService();
+    gitService.git = vi.fn().mockResolvedValue("tagobject\n");
+    gitService.deleteTag = vi.fn().mockResolvedValue(undefined);
+    const provider = new GitLogPanelProvider({ fsPath: "/extension" } as any, gitService);
+    (provider as any)._refreshAfterMutation = vi.fn().mockResolvedValue(undefined);
+    showInformationMessage.mockResolvedValue(undefined);
+
+    await (provider as any)._handleMessage({ type: "delete-tag", name: "v1.0" });
+
+    expect(showWarningMessage).not.toHaveBeenCalled();
+    expect(gitService.deleteTag).toHaveBeenCalledWith("v1.0");
+    expect(showInformationMessage).toHaveBeenCalledWith("Deleted tag v1.0", "Restore", "Delete on Remote");
   });
 });

@@ -1,248 +1,312 @@
+import * as path from "path";
 import * as vscode from "vscode";
 import { GitServiceManager } from "../git/GitServiceManager";
+import type { GitService } from "../git/GitService";
 import { BlameInfo } from "../types";
+import { GitFileContentProvider } from "./GitFileContentProvider";
+import {
+  AnnotationColorMode,
+  AnnotationThemeKind,
+  buildAnnotationModel,
+  buildTooltipMarkdown,
+  ShortNameType,
+} from "./blamePresentation";
 
+/**
+ * The annotation column sits before the code, like IntelliJ's gutter
+ * annotation (Date and Author aspects). Each line's text, width and colors
+ * come from {@link buildAnnotationModel}.
+ */
 const BLAME_DECORATION_TYPE = vscode.window.createTextEditorDecorationType({
-  after: {
-    margin: "0 0 0 2em",
-    color: new vscode.ThemeColor("editorCodeLens.foreground"),
-  },
+  before: { margin: "0 1ch 0 0" },
   rangeBehavior: vscode.DecorationRangeBehavior.ClosedOpen,
 });
 
-const BLAME_AGE_COLORS = [
-  "rgba(255, 140, 0, 0.15)", // newest
-  "rgba(255, 140, 0, 0.12)",
-  "rgba(255, 140, 0, 0.09)",
-  "rgba(255, 140, 0, 0.06)",
-  "rgba(255, 140, 0, 0.03)",
-  "rgba(128, 128, 128, 0.03)", // oldest
-];
+/** Active editor has annotations ("Annotate with Git Blame" ↔ "Close Annotations"). */
+export const BLAME_ACTIVE_CONTEXT = "intellijGit.blameActive";
+/** 1-based lines of the active editor without annotation (not committed yet). */
+export const BLAME_UNANNOTATED_LINES_CONTEXT = "intellijGit.blameUnannotatedLines";
+
+/** Re-annotates an edited document after typing pauses. */
+const EDIT_DEBOUNCE_MS = 400;
+
+interface AnnotationSource {
+  service: GitService;
+  workspaceRoot: string;
+  /** Repository-relative path of the annotated file. */
+  relativePath: string;
+  /** Set for a document of a past revision ("Annotate Revision"). */
+  revision?: string;
+}
+
+interface AnnotationState {
+  uri: vscode.Uri;
+  source: AnnotationSource;
+  blames?: BlameInfo[];
+  byLine: Map<number, BlameInfo>;
+  /** File revisions, newest first. */
+  revisions: string[];
+  messages: Map<string, string>;
+  generation: number;
+  editTimer?: ReturnType<typeof setTimeout>;
+}
 
 export class BlameDecorationProvider {
-  private _enabled = false;
-  private _disposables: vscode.Disposable[] = [];
-  private _cachedBlames = new Map<string, BlameInfo[]>();
-  private _requestGeneration = 0;
+  private readonly _annotations = new Map<string, AnnotationState>();
+  private readonly _disposables: vscode.Disposable[] = [];
 
-  constructor(private readonly _gitServiceManager: GitServiceManager) {}
-
-  get enabled(): boolean {
-    return this._enabled;
+  constructor(private readonly _gitServiceManager: GitServiceManager) {
+    const window = vscode.window as Partial<typeof vscode.window>;
+    const workspace = vscode.workspace as Partial<typeof vscode.workspace>;
+    const listen = <T>(event: vscode.Event<T> | undefined, handler: (value: T) => void) => {
+      if (event) this._disposables.push(event(handler));
+    };
+    listen(window.onDidChangeActiveTextEditor, () => this._updateContext());
+    listen(window.onDidChangeVisibleTextEditors, (editors) => {
+      for (const editor of editors) {
+        const state = this._annotations.get(editor.document.uri.toString());
+        if (state) this._render(state, [editor]);
+      }
+    });
+    listen(window.onDidChangeActiveColorTheme, () => {
+      for (const state of this._annotations.values()) this._render(state);
+    });
+    // View ▸ Names / Colors apply to every annotated editor, as in IntelliJ.
+    listen(workspace.onDidChangeConfiguration, (event) => {
+      if (!event.affectsConfiguration("intellijGit.annotate")) return;
+      for (const state of this._annotations.values()) this._render(state);
+    });
+    listen(workspace.onDidChangeTextDocument, (event) => {
+      const state = this._annotations.get(event.document.uri.toString());
+      if (!state || event.contentChanges.length === 0) return;
+      // Line numbers shift with the edit: until the reload maps them again,
+      // line actions (Show Diff, Copy Revision…) must not hit another commit.
+      state.byLine = new Map();
+      if (state.editTimer) clearTimeout(state.editTimer);
+      state.editTimer = setTimeout(() => {
+        state.editTimer = undefined;
+        void this._load(state);
+      }, EDIT_DEBOUNCE_MS);
+    });
+    // IntelliJ closes annotations together with the editor.
+    listen(workspace.onDidCloseTextDocument, (document) => this.close(document.uri));
   }
 
-  toggle(): void {
-    if (this._enabled) {
-      this.disable();
-    } else {
-      this.enable();
-    }
+  isAnnotated(uri: vscode.Uri): boolean {
+    return this._annotations.has(uri.toString());
   }
 
-  enable(): void {
-    if (this._enabled) return;
-    this._enabled = true;
-    this._requestGeneration += 1;
-    // Apply blame to current editor
-    const editor = vscode.window.activeTextEditor;
-    if (editor) {
-      this._applyBlame(editor);
-    }
-    // Listen to editor changes
-    this._disposables.push(
-      vscode.window.onDidChangeActiveTextEditor((e) => {
-        if (e && this._enabled) {
-          this._applyBlame(e);
-        }
-      }),
-      vscode.workspace.onDidChangeTextDocument((event) => {
-        if (!this._enabled || event.document.uri.scheme !== "file") {
-          return;
-        }
-        this._cachedBlames.delete(event.document.uri.fsPath);
-        const editor = vscode.window.activeTextEditor;
-        if (editor && editor.document === event.document) {
-          void this._applyBlame(editor);
-        }
-      }),
-      vscode.workspace.onDidSaveTextDocument((doc) => {
-        if (this._enabled) {
-          this._cachedBlames.delete(doc.uri.fsPath);
-          const editor = vscode.window.activeTextEditor;
-          if (editor && editor.document === doc) {
-            this._applyBlame(editor);
-          }
-        }
-      }),
-    );
+  /** "Annotate with Git Blame" is a toggle of the given editor. */
+  async toggle(editor: vscode.TextEditor | undefined = vscode.window.activeTextEditor): Promise<void> {
+    if (!editor) return;
+    if (this.isAnnotated(editor.document.uri)) this.close(editor.document.uri);
+    else await this.annotate(editor);
   }
 
-  disable(): void {
-    this._enabled = false;
-    this._requestGeneration += 1;
-    this._cachedBlames.clear();
-    // Clear decorations from all visible editors
-    for (const editor of vscode.window.visibleTextEditors) {
-      editor.setDecorations(BLAME_DECORATION_TYPE, []);
-    }
-    for (const d of this._disposables) {
-      d.dispose();
-    }
-    this._disposables = [];
-  }
-
-  refresh(): void {
-    this._cachedBlames.clear();
-    this._requestGeneration += 1;
-    const editor = vscode.window.activeTextEditor;
-    if (this._enabled && editor) void this._applyBlame(editor);
-  }
-
-  private async _applyBlame(editor: vscode.TextEditor): Promise<void> {
-    if (!this._enabled) {
+  async annotate(editor: vscode.TextEditor): Promise<void> {
+    const uri = editor.document.uri;
+    const existing = this._annotations.get(uri.toString());
+    if (existing) {
+      this._render(existing, [editor]);
       return;
     }
-    const fsPath = editor.document.uri.fsPath;
-    if (editor.document.uri.scheme !== "file") {
-      return;
-    }
-
-    const requestGeneration = ++this._requestGeneration;
-    const documentVersion = editor.document.version;
-    // Git blame reads the working tree on disk. Unsaved edits have different
-    // line numbers, so do not attach disk annotations to the dirty buffer.
-    if (editor.document.isDirty) {
-      this._cachedBlames.delete(fsPath);
-      editor.setDecorations(BLAME_DECORATION_TYPE, []);
-      return;
-    }
+    let source: AnnotationSource | undefined;
     try {
-      let blames = this._cachedBlames.get(fsPath);
-      if (!blames) {
-        const gitService = this._gitServiceManager.getGitService(
-          editor.document.uri,
-        );
-        blames = await gitService.getBlame(fsPath);
-        if (
-          !this._enabled ||
-          requestGeneration !== this._requestGeneration ||
-          editor.document.version !== documentVersion
-        ) {
-          return;
+      source = this._resolveSource(uri);
+    } catch (error: any) {
+      vscode.window.showErrorMessage(`Annotate: ${error?.message ?? error}`);
+      return;
+    }
+    if (!source) {
+      vscode.window.showErrorMessage("Annotate: the file is not under Git");
+      return;
+    }
+    const state: AnnotationState = {
+      uri,
+      source,
+      byLine: new Map(),
+      revisions: [],
+      messages: new Map(),
+      generation: 0,
+    };
+    this._annotations.set(uri.toString(), state);
+    this._updateContext();
+    await this._load(state, true);
+  }
+
+  close(uri: vscode.Uri): void {
+    const key = uri.toString();
+    const state = this._annotations.get(key);
+    if (!state) return;
+    if (state.editTimer) clearTimeout(state.editTimer);
+    state.generation += 1;
+    this._annotations.delete(key);
+    for (const editor of this._editorsFor(key)) editor.setDecorations(BLAME_DECORATION_TYPE, []);
+    this._updateContext();
+  }
+
+  /** Repository changed (commit, checkout, …): annotate open documents again. */
+  refresh(): void {
+    for (const state of this._annotations.values()) void this._load(state);
+  }
+
+  /** Annotation of a 0-based line, if the document is annotated and the line committed. */
+  getLineBlame(uri: vscode.Uri, line: number): BlameInfo | undefined {
+    return this._annotations.get(uri.toString())?.byLine.get(line);
+  }
+
+  getSource(uri: vscode.Uri): { service: GitService; workspaceRoot: string; relativePath: string; revision?: string } | undefined {
+    return this._annotations.get(uri.toString())?.source;
+  }
+
+  private _resolveSource(uri: vscode.Uri): AnnotationSource | undefined {
+    if (uri.scheme === GitFileContentProvider.scheme) {
+      const query = new URLSearchParams(uri.query);
+      const revision = query.get("ref") || "";
+      // __index__, __stage2__, __empty__: not a revision Git can blame.
+      if (!revision || revision.startsWith("__") || revision.startsWith("-")) return undefined;
+      const root = query.get("root") || undefined;
+      const service = root
+        ? this._gitServiceManager.getGitServiceByRoot(root)
+        : this._gitServiceManager.getGitService();
+      return {
+        service,
+        workspaceRoot: service.workspaceRoot,
+        relativePath: uri.path.replace(/^\/+/, ""),
+        revision,
+      };
+    }
+    if (uri.scheme !== "file") return undefined;
+    const service = this._gitServiceManager.getGitService(uri);
+    const relativePath = path.relative(service.workspaceRoot, uri.fsPath).split(path.sep).join("/");
+    if (!relativePath || relativePath.startsWith("..")) return undefined;
+    return { service, workspaceRoot: service.workspaceRoot, relativePath };
+  }
+
+  private async _load(state: AnnotationState, initial = false): Promise<void> {
+    const key = state.uri.toString();
+    const document = this._documentFor(key);
+    if (!document) return;
+    const generation = ++state.generation;
+    const version = document.version;
+    const { service, workspaceRoot, relativePath, revision } = state.source;
+    const absolutePath = path.join(workspaceRoot, relativePath);
+    const current = () =>
+      this._annotations.get(key) === state && state.generation === generation && document.version === version;
+    try {
+      const [blames, revisions] = await Promise.all([
+        revision
+          ? service.getBlame(absolutePath, { revision })
+          : service.getBlame(absolutePath, { contents: document.getText() }),
+        service.getFileRevisions(relativePath, revision).catch(() => []),
+      ]);
+      if (!current()) return;
+      state.blames = blames;
+      state.byLine = new Map(
+        blames.filter((blame) => !blame.isUncommitted).map((blame) => [blame.lineNumber - 1, blame]),
+      );
+      state.revisions = revisions.map((entry) => entry.hash);
+      state.messages = new Map(revisions.map((entry) => [entry.hash, entry.message]));
+      this._render(state);
+      this._updateContext();
+    } catch (error: any) {
+      if (!current()) return;
+      console.warn("[IntelliJ Git] Failed to load annotations:", error);
+      if (initial) {
+        this.close(state.uri);
+        vscode.window.showErrorMessage(`Annotate: ${error?.message ?? error}`);
+      }
+    }
+  }
+
+  private _render(state: AnnotationState, editors = this._editorsFor(state.uri.toString())): void {
+    if (!state.blames || editors.length === 0) return;
+    const document = editors[0].document;
+    const config = (vscode.workspace as Partial<typeof vscode.workspace>).getConfiguration?.("intellijGit");
+    const model = buildAnnotationModel(state.blames, {
+      lineCount: document.lineCount,
+      kind: this._themeKind(),
+      revisions: state.revisions,
+      nameType: config?.get<ShortNameType>("annotate.names", "lastname"),
+      colorMode: config?.get<AnnotationColorMode>("annotate.colors", "order"),
+    });
+    const hovers = new Map<string, vscode.MarkdownString>();
+    const decorations: vscode.DecorationOptions[] = model.lines.map((line) => {
+      const blame = line.blame;
+      let hoverMessage: vscode.MarkdownString | undefined;
+      if (blame) {
+        const hoverKey = `${blame.hash}\0${blame.filename ?? ""}`;
+        hoverMessage = hovers.get(hoverKey);
+        if (!hoverMessage) {
+          hoverMessage = this._buildHoverMessage(blame, state);
+          hovers.set(hoverKey, hoverMessage);
         }
-        this._cachedBlames.set(fsPath, blames);
       }
-
-      if (
-        !this._enabled ||
-        requestGeneration !== this._requestGeneration ||
-        editor.document.version !== documentVersion
-      ) {
-        return;
-      }
-
-      // Calculate age range for coloring
-      const now = Date.now() / 1000;
-      const timestamps = blames
-        .filter((b) => !b.isUncommitted)
-        .map((b) => b.authorTimestamp);
-      const minTime = timestamps.reduce((min, time) => Math.min(min, time), timestamps[0] ?? now);
-      const maxTime = timestamps.reduce((max, time) => Math.max(max, time), timestamps[0] ?? now);
-      const timeRange = maxTime - minTime || 1;
-
-      const decorations: vscode.DecorationOptions[] = [];
-      // Group by same commit for adjacent lines
-      const seen = new Map<number, BlameInfo>();
-      for (const blame of blames) {
-        seen.set(blame.lineNumber - 1, blame);
-      }
-
-      for (const [lineIdx, blame] of seen) {
-        if (lineIdx >= editor.document.lineCount) {
-          continue;
-        }
-
-        const ageRatio = blame.isUncommitted
-          ? 0
-          : (blame.authorTimestamp - minTime) / timeRange;
-        const colorIdx = Math.min(
-          Math.floor((1 - ageRatio) * (BLAME_AGE_COLORS.length - 1)),
-          BLAME_AGE_COLORS.length - 1,
-        );
-
-        const date = this._formatDate(blame.authorTimestamp);
-        const text = blame.isUncommitted
-          ? "  Not Committed Yet"
-          : `  ${blame.authorName}, ${date} • ${blame.summary}`;
-
-        const range = new vscode.Range(lineIdx, 0, lineIdx, 0);
-        decorations.push({
-          range,
-          renderOptions: {
-            after: {
-              contentText: text,
-              backgroundColor: BLAME_AGE_COLORS[colorIdx],
-            },
+      return {
+        range: new vscode.Range(line.line, 0, line.line, 0),
+        renderOptions: {
+          before: {
+            contentText: line.text,
+            width: `${model.width}ch`,
+            color: line.color,
+            backgroundColor: line.backgroundColor,
+            fontWeight: line.bold ? "bold" : "normal",
           },
-          hoverMessage: this._buildHoverMessage(blame, editor.document.uri),
-        });
-      }
-
-      editor.setDecorations(BLAME_DECORATION_TYPE, decorations);
-    } catch (error) {
-      console.warn("[IntelliJ Git] Failed to load blame annotations:", error);
-      // File might not be tracked
-      if (
-        this._enabled &&
-        requestGeneration === this._requestGeneration &&
-        editor.document.version === documentVersion
-      ) {
-        editor.setDecorations(BLAME_DECORATION_TYPE, []);
-      }
-    }
+        },
+        hoverMessage,
+      };
+    });
+    for (const editor of editors) editor.setDecorations(BLAME_DECORATION_TYPE, decorations);
   }
 
-  private _formatDate(timestamp: number): string {
-    const date = new Date(timestamp * 1000);
-    const now = new Date();
-    const diffMs = now.getTime() - date.getTime();
-    const diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
-
-    if (diffDays === 0) {
-      return `Today ${date.getHours().toString().padStart(2, "0")}:${date.getMinutes().toString().padStart(2, "0")}`;
-    }
-    if (diffDays === 1) {
-      return `Yesterday ${date.getHours().toString().padStart(2, "0")}:${date.getMinutes().toString().padStart(2, "0")}`;
-    }
-    return `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()}`;
-  }
-
-  private _buildHoverMessage(blame: BlameInfo, uri: vscode.Uri): vscode.MarkdownString {
-    if (blame.isUncommitted) {
-      return new vscode.MarkdownString("*Not Committed Yet*");
-    }
-    const md = new vscode.MarkdownString();
+  private _buildHoverMessage(blame: BlameInfo, state: AnnotationState): vscode.MarkdownString {
+    const args = encodeURIComponent(
+      JSON.stringify([{ hash: blame.hash, workspaceRoot: state.source.workspaceRoot }]),
+    );
+    const md = new vscode.MarkdownString(
+      buildTooltipMarkdown(blame, {
+        commitLink: `command:intellijGit.openCommitInLog?${args}`,
+        annotatedPath: state.source.relativePath,
+        message: state.messages.get(blame.hash),
+      }),
+    );
     md.isTrusted = { enabledCommands: ["intellijGit.openCommitInLog"] };
-    md.appendMarkdown(`**${this._escapeMarkdown(blame.summary)}**\n\n`);
-    md.appendMarkdown(
-      `\`${blame.shortHash}\` by ${this._escapeMarkdown(blame.authorName)}\n\n`,
-    );
-    md.appendMarkdown(
-      `${new Date(blame.authorTimestamp * 1000).toLocaleString()}\n\n`,
-    );
-    const workspaceRoot = this._gitServiceManager.getGitService(uri).workspaceRoot;
-    const args = encodeURIComponent(JSON.stringify([{ hash: blame.hash, workspaceRoot }]));
-    md.appendMarkdown(
-      `[在 Git Log 中查看](command:intellijGit.openCommitInLog?${args})`,
-    );
     return md;
   }
 
-  private _escapeMarkdown(text: string): string {
-    return text.replace(/[\\*_`[\]<>]/g, "\\$&");
+  private _updateContext(): void {
+    const editor = vscode.window.activeTextEditor;
+    const state = editor ? this._annotations.get(editor.document.uri.toString()) : undefined;
+    void vscode.commands?.executeCommand("setContext", BLAME_ACTIVE_CONTEXT, !!state);
+    const unannotated: number[] = [];
+    if (state && editor) {
+      for (let line = 0; line < editor.document.lineCount; line++) {
+        if (!state.byLine.has(line)) unannotated.push(line + 1);
+      }
+    }
+    void vscode.commands?.executeCommand("setContext", BLAME_UNANNOTATED_LINES_CONTEXT, unannotated);
+  }
+
+  private _themeKind(): AnnotationThemeKind {
+    const kind = vscode.window.activeColorTheme?.kind;
+    // ColorThemeKind.Light = 1, HighContrastLight = 4
+    return kind === 1 || kind === 4 ? "light" : "dark";
+  }
+
+  private _editorsFor(key: string): vscode.TextEditor[] {
+    return (vscode.window.visibleTextEditors ?? []).filter((editor) => editor.document.uri.toString() === key);
+  }
+
+  private _documentFor(key: string): vscode.TextDocument | undefined {
+    return (
+      this._editorsFor(key)[0]?.document ??
+      (vscode.workspace.textDocuments ?? []).find((document) => document.uri.toString() === key)
+    );
   }
 
   dispose(): void {
-    this.disable();
+    for (const state of [...this._annotations.values()]) this.close(state.uri);
+    for (const disposable of this._disposables) disposable.dispose();
+    this._disposables.length = 0;
   }
 }

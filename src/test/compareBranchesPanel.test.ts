@@ -123,6 +123,8 @@ describe("CompareBranchesPanel", () => {
           otherBranch: "feature",
           onlyInBranch: [{ hash: "a", shortHash: "a" }],
           onlyInOther: [{ hash: "b", shortHash: "b" }],
+          topPath: "",
+          bottomPath: "",
         },
         { type: "loading", loading: false },
       ]);
@@ -258,4 +260,144 @@ describe("CompareBranchesPanel", () => {
     expect(executeCommand).not.toHaveBeenCalled();
   });
 
+  it("a failed filter or reload falls back to the path the pane shows", async () => {
+    const { CompareBranchesPanel } = await import("../providers/CompareBranchesPanel");
+    const gitService = createGitService("/repo-fallback");
+    gitService.compareRangeCommits = vi.fn().mockResolvedValue({ commits: [{ hash: "a" }], truncated: false });
+    CompareBranchesPanel.show({ fsPath: "/extension" } as any, gitService, "feature", "main");
+    const panel = panels.at(-1)!;
+    await panel.dispatch({ type: "compare-pane-path-filter", pane: "top", path: "A", requestId: 1 });
+
+    // B and C pending, C fails: back to A (shown), not to the pending B.
+    let resolveB!: (value: unknown) => void;
+    (gitService.compareRangeCommits as any)
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveB = resolve; }))
+      .mockRejectedValueOnce(new Error("C failed"));
+    const b = panel.dispatch({ type: "compare-pane-path-filter", pane: "top", path: "B", requestId: 2 });
+    await panel.dispatch({ type: "compare-pane-path-filter", pane: "top", path: "C", requestId: 3 });
+    resolveB({ commits: [{ hash: "b" }], truncated: false });
+    await b;
+    expect(panel.webview.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+      type: "compare-pane-commits-failed", pane: "top", requestId: 3,
+    }));
+    await panel.dispatch({ type: "compare-with-current", name: "main" });
+    expect(gitService.compareBranchCommits).toHaveBeenLastCalledWith("feature", "main", 5000, { branch: "A", other: undefined });
+
+    // D pending when a reload starts and fails: D fails with it.
+    (gitService.compareRangeCommits as any).mockImplementationOnce(() => new Promise(() => undefined));
+    (gitService.compareBranchCommits as any).mockRejectedValueOnce(new Error("reload failed"));
+    void panel.dispatch({ type: "compare-pane-path-filter", pane: "top", path: "D", requestId: 4 });
+    await Promise.resolve();
+    await panel.dispatch({ type: "compare-with-current", name: "main" });
+    expect(panel.webview.postMessage).toHaveBeenCalledWith(expect.objectContaining({
+      type: "compare-pane-commits-failed", pane: "top", requestId: 4,
+    }));
+    await panel.dispatch({ type: "compare-with-current", name: "main" });
+    expect(gitService.compareBranchCommits).toHaveBeenLastCalledWith("feature", "main", 5000, { branch: "A", other: undefined });
+
+    // A reload starts, then E is requested; the reload fails, E succeeds:
+    // E keeps its path and commits.
+    let rejectReload!: (error: Error) => void;
+    (gitService.compareBranchCommits as any).mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectReload = reject; }));
+    let resolveE!: (value: unknown) => void;
+    (gitService.compareRangeCommits as any).mockImplementationOnce(() => new Promise((resolve) => { resolveE = resolve; }));
+    const reload = panel.dispatch({ type: "compare-with-current", name: "main" });
+    await Promise.resolve();
+    const e = panel.dispatch({ type: "compare-pane-path-filter", pane: "top", path: "E", requestId: 5 });
+    await Promise.resolve();
+    rejectReload(new Error("reload failed"));
+    await reload;
+    expect(panel.webview.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({
+      type: "compare-pane-commits-failed", requestId: 5,
+    }));
+    resolveE({ commits: [{ hash: "e" }], truncated: false });
+    await e;
+    expect(panel.webview.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+      type: "compare-pane-commits-loaded", pane: "top", path: "E", commits: [{ hash: "e" }], requestId: 5,
+    }));
+    await panel.dispatch({ type: "compare-with-current", name: "main" });
+    expect(gitService.compareBranchCommits).toHaveBeenLastCalledWith("feature", "main", 5000, { branch: "E", other: undefined });
+  });
+
+  it("uses the IntelliJ tab name and applies a pane Paths filter to that pane only", async () => {
+    const vscode = await import("vscode");
+    const { CompareBranchesPanel } = await import(
+      "../providers/CompareBranchesPanel"
+    );
+    const gitService = createGitService("/repo-paths");
+    gitService.compareRangeCommits = vi.fn().mockResolvedValue({
+      commits: [{ hash: "p", shortHash: "p" }],
+      truncated: false,
+    });
+    CompareBranchesPanel.show({ fsPath: "/extension" } as any, gitService, "feature", "main");
+
+    // GitCompareBranchesUi.getEditorTabName: "Compare: <branch> and <other>".
+    expect((vscode.window.createWebviewPanel as any).mock.calls.at(-1)[1]).toBe("Compare: feature and main");
+    const panel = panels.at(-1)!;
+    await panel.dispatch({ type: "compare-pane-path-filter", pane: "bottom", path: " src/a.ts " });
+
+    expect(gitService.compareRangeCommits).toHaveBeenCalledWith("feature..main", "src/a.ts");
+    expect(panel.webview.postMessage).toHaveBeenLastCalledWith({
+      type: "compare-pane-commits-loaded",
+      pane: "bottom",
+      path: "src/a.ts",
+      commits: [{ hash: "p", shortHash: "p" }],
+    });
+
+    // A filter answered after a newer one of the same pane is dropped.
+    let resolveSlow!: (value: unknown) => void;
+    (gitService.compareRangeCommits as any)
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveSlow = resolve; }))
+      .mockResolvedValueOnce({ commits: [{ hash: "b", shortHash: "b" }], truncated: false });
+    const slow = panel.dispatch({ type: "compare-pane-path-filter", pane: "bottom", path: "A" });
+    await panel.dispatch({ type: "compare-pane-path-filter", pane: "bottom", path: "B" });
+    resolveSlow({ commits: [{ hash: "a", shortHash: "a" }], truncated: false });
+    await slow;
+    expect(panel.webview.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+      type: "compare-pane-commits-loaded", path: "B", commits: [{ hash: "b", shortHash: "b" }],
+    }));
+    // A full reload started with path A and answered after the filter
+    // changed to B loads again with B instead of showing A's lists.
+    let resolveReload!: (value: unknown) => void;
+    const lists = (hash: string) => ({ onlyInBranch: [{ hash }], onlyInOther: [], truncatedBranch: false, truncatedOther: false });
+    (gitService.compareBranchCommits as any)
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveReload = resolve; }))
+      .mockResolvedValueOnce(lists("for-B"));
+    const reload = panel.dispatch({ type: "compare-with-current", name: "main" });
+    await panel.dispatch({ type: "compare-pane-path-filter", pane: "bottom", path: "B" });
+    resolveReload(lists("for-A"));
+    await reload;
+    await vi.waitFor(() => expect(panel.webview.postMessage).toHaveBeenCalledWith(expect.objectContaining({
+      type: "compare-branch-commits-loaded", onlyInBranch: [{ hash: "for-B" }], bottomPath: "B",
+    })));
+    expect(panel.webview.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ onlyInBranch: [{ hash: "for-A" }] }));
+    await panel.dispatch({ type: "compare-pane-path-filter", pane: "bottom", path: " src/a.ts " });
+
+    // A failed filter reports its request and leaves the shown path in place.
+    (gitService.compareRangeCommits as any).mockRejectedValueOnce(new Error("bad revision"));
+    await panel.dispatch({ type: "compare-pane-path-filter", pane: "bottom", path: "broken", requestId: 7 });
+    expect(panel.webview.postMessage).toHaveBeenLastCalledWith({
+      type: "compare-pane-commits-failed", pane: "bottom", requestId: 7, message: "Compare failed: bad revision",
+    });
+    // An older failure arriving after a newer request is ignored.
+    let rejectOld!: (error: Error) => void;
+    (gitService.compareRangeCommits as any)
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectOld = reject; }))
+      .mockResolvedValueOnce({ commits: [{ hash: "n", shortHash: "n" }], truncated: false });
+    const old = panel.dispatch({ type: "compare-pane-path-filter", pane: "bottom", path: "old", requestId: 8 });
+    await panel.dispatch({ type: "compare-pane-path-filter", pane: "bottom", path: " src/a.ts ", requestId: 9 });
+    rejectOld(new Error("late"));
+    await old;
+    expect(panel.webview.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ requestId: 8 }));
+    expect(panel.webview.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+      type: "compare-pane-commits-loaded", path: "src/a.ts", requestId: 9,
+    }));
+
+    // A full reload keeps the pane filter.
+    await panel.dispatch({ type: "compare-with-current", name: "main" });
+    expect(gitService.compareBranchCommits).toHaveBeenLastCalledWith("feature", "main", 5000, {
+      branch: undefined,
+      other: "src/a.ts",
+    });
+  });
 });

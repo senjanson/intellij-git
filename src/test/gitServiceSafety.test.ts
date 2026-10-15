@@ -256,7 +256,19 @@ describe("blame and repository metadata", () => {
     const record = (hash: string, line: number, author: string) => `${hash} ${line} ${line} 1\nauthor ${author}\nauthor-time 100\nsummary ${author} subject\n\tcontent\n`;
     const git = vi.spyOn(service, "git").mockResolvedValue(record("a".repeat(40), 1, "Alice") + record("b".repeat(40), 2, "Bob") + record("a".repeat(40), 3, "Alice"));
     expect((await service.getBlame("file.txt")).map((line) => line.authorName)).toEqual(["Alice", "Bob", "Alice"]);
-    expect(git).toHaveBeenCalledWith(["blame", "--line-porcelain", "--", "file.txt"]);
+    expect(git).toHaveBeenCalledWith(["blame", "--line-porcelain", "--encoding=UTF-8", "--", "file.txt"]);
+  });
+
+  it("annotates the editor buffer through stdin and a past revision by name", async () => {
+    const input = vi.spyOn(service as any, "_gitWithInput").mockResolvedValue("");
+    const git = vi.spyOn(service, "git").mockResolvedValue("");
+    await service.getBlame("file.txt", { contents: "edited\n" });
+    expect(input).toHaveBeenCalledWith(
+      ["blame", "--line-porcelain", "--encoding=UTF-8", "--contents", "-", "--", "file.txt"],
+      "edited\n",
+    );
+    await service.getBlame("file.txt", { revision: "abc1234" });
+    expect(git).toHaveBeenCalledWith(["blame", "--line-porcelain", "--encoding=UTF-8", "abc1234", "--", "file.txt"]);
   });
 
   it("preserves trailing spaces in linked Git and common-directory paths", () => {

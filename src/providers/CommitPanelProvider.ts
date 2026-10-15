@@ -7,6 +7,7 @@ import { ShelfManager } from "../git/ShelfManager";
 import { ChangelistManager } from "../git/ChangelistManager";
 import { GitFileContentProvider } from "./GitFileContentProvider";
 import { reportSequencerResult } from "./sequencerNotifications";
+import { confirmStashClear, confirmStashDrop, stashWithOptions, unstashWithOptions } from "./stashDialogs";
 import { getNonce } from "../utils/nonce";
 import { WebviewToExtensionMessage, ExtensionToWebviewMessage } from "../types";
 
@@ -22,6 +23,13 @@ function mergeResultOf(tab: vscode.Tab | undefined): vscode.Uri | undefined {
 export class CommitPanelProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = "intellijGit.commitPanel";
   private _view?: vscode.WebviewView;
+  /** The webview has loaded its script and asked for state. */
+  private _webviewReady = false;
+  /** A Conflicts dialog requested before the webview was ready. */
+  /** The repository whose Conflicts dialog waits for the webview (null: the active one). */
+  private _pendingConflictsDialog: GitService | null | undefined;
+  /** A repository shown instead of the active one (see _runWithResolvedGitService). */
+  private _pinnedService: { service: GitService; activeRoot: string } | undefined;
   private _shelfManager?: ShelfManager;
   private _changelistManager?: ChangelistManager;
   private _managerWorkspaceRoot?: string;
@@ -53,17 +61,45 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
     this._openPushDialog = opener;
   }
 
+  /** IntelliJ Git.ResolveConflicts: the Conflicts dialog (MultipleFileMergeDialog). */
+  async showConflictsDialog(service?: GitService): Promise<void> {
+    await vscode.commands.executeCommand(`${CommitPanelProvider.viewType}.focus`);
+    if (!this._webviewReady) {
+      // Focusing creates the webview; messages posted before it loads are lost.
+      this._pendingConflictsDialog = service ?? null;
+      return;
+    }
+    // The operation's repository, which may differ from the active editor's.
+    await this._runWithResolvedGitService(async () => {
+      // The dialog lists the conflicted files of the latest status snapshot.
+      await this._refreshState();
+      this._postMessage({ type: "show-conflicts-dialog" });
+    }, service);
+  }
+
   private get _gitService(): GitService {
     return this._gitServiceContext.getStore()?.service ?? this._fallbackGitService;
   }
 
   private async _runWithResolvedGitService<T>(
     task: () => Promise<T>,
+    service?: GitService,
   ): Promise<T> {
-    if (this._gitServiceContext.getStore()) {
+    if (this._gitServiceContext.getStore() && !service) {
       return task();
     }
-    const gitService = this._resolveGitService();
+    const active = this._resolveGitService();
+    let gitService = service ?? active;
+    if (service && service.workspaceRoot !== active.workspaceRoot) {
+      // The Conflicts dialog of another repository: the panel stays on it
+      // (conflict details, the merge commit) until the active one changes.
+      this._pinnedService = { service, activeRoot: active.workspaceRoot };
+    } else if (service) {
+      this._pinnedService = undefined;
+    } else if (this._pinnedService) {
+      if (this._pinnedService.activeRoot === active.workspaceRoot) gitService = this._pinnedService.service;
+      else this._pinnedService = undefined;
+    }
     if (this._displayedRoot !== gitService.workspaceRoot) {
       this._displayedRoot = gitService.workspaceRoot;
       this._repositoryGeneration++;
@@ -94,6 +130,23 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       context.view === this._view &&
       context.generation === this._repositoryGeneration
     );
+  }
+
+  /**
+   * GitStageCommitter with "Commit All": the tracked changes are staged in the
+   * same queued task, right before the commit.
+   */
+  private async _stageTrackedChanges(): Promise<void> {
+    const { unstaged } = await this._gitService.getStatus({ untracked: false });
+    const paths = unstaged
+      .filter((file) => file.status !== "untracked" && file.status !== "conflicted")
+      .map((file) => file.path);
+    await this._gitService.stageFiles(paths);
+  }
+
+  /** GitStageShowNotificationCommitResultHandler: "Committed '<root>': <message>". */
+  private _commitNotification(message: string): string {
+    return `Committed '${path.basename(this._gitService.workspaceRoot)}': ${message.trim()}`;
   }
 
   private _enqueueGitOp<T>(task: () => Promise<T>): Promise<T> {
@@ -136,6 +189,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
     _token: vscode.CancellationToken,
   ): void {
     this._view = webviewView;
+    this._webviewReady = false;
     this._repositoryGeneration++;
     // A re-created webview must receive the repository identity again, even
     // when it resolves to the same workspace folder.
@@ -146,7 +200,6 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       localResourceRoots: [
         vscode.Uri.joinPath(this._extensionUri, "dist"),
         vscode.Uri.joinPath(this._extensionUri, "resources"),
-        vscode.Uri.joinPath(this._extensionUri, "node_modules"),
       ],
     };
 
@@ -170,6 +223,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       subscription.dispose();
       if (this._view !== webviewView) return;
       this._view = undefined;
+      this._webviewReady = false;
       this._disposeMergeWatchers();
     });
   }
@@ -215,6 +269,14 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       case "webview-ready":
       case "fetch-status":
         await this._enqueueGitOp(() => this._loadStatus());
+        if (msg.type === "webview-ready") {
+          this._webviewReady = true;
+          const pending = this._pendingConflictsDialog;
+          if (pending !== undefined) {
+            this._pendingConflictsDialog = undefined;
+            void this.showConflictsDialog(pending ?? undefined);
+          }
+        }
         break;
 
       case "refresh":
@@ -292,13 +354,14 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         }
         await this._enqueueGitOp(async () => {
           try {
+            if (msg.commitAll) await this._stageTrackedChanges();
             const hash = await this._gitService.commit(msg.message, msg.amend, false, {
               author: msg.author,
               signOff: msg.signOff,
             });
             this._postMessage({ type: "commit-success", hash });
             await this._refreshState();
-            vscode.window.showInformationMessage(`Committed: ${hash}`);
+            vscode.window.showInformationMessage(this._commitNotification(msg.message));
           } catch (e: any) {
             this._postMessage({ type: "commit-error", error: e.message });
             vscode.window.showErrorMessage(`Commit failed: ${e.message}`);
@@ -313,6 +376,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         }
         await this._enqueueGitOp(async () => {
           try {
+            if (msg.commitAll) await this._stageTrackedChanges();
             const hash = await this._gitService.commit(
               msg.message,
               msg.amend,
@@ -321,9 +385,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
             );
             this._postMessage({ type: "commit-success", hash });
             await this._refreshState();
-            vscode.window.showInformationMessage(
-              `Committed (no-verify): ${hash}`,
-            );
+            vscode.window.showInformationMessage(this._commitNotification(msg.message));
           } catch (e: any) {
             this._postMessage({ type: "commit-error", error: e.message });
             vscode.window.showErrorMessage(`Commit failed: ${e.message}`);
@@ -338,6 +400,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         }
         await this._enqueueGitOp(async () => {
           try {
+            if (msg.commitAll) await this._stageTrackedChanges();
             const hash = await this._gitService.commitSigned(
               msg.message,
               msg.amend,
@@ -346,9 +409,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
             );
             this._postMessage({ type: "commit-success", hash });
             await this._refreshState();
-            vscode.window.showInformationMessage(
-              `Committed (GPG signed): ${hash}`,
-            );
+            vscode.window.showInformationMessage(this._commitNotification(msg.message));
           } catch (e: any) {
             this._postMessage({ type: "commit-error", error: e.message });
             vscode.window.showErrorMessage(`Signed commit failed: ${e.message}`);
@@ -366,6 +427,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         const hash = await this._enqueueGitOp(async (): Promise<string | undefined> => {
           let committed: string;
           try {
+            if (msg.commitAll) await this._stageTrackedChanges();
             committed = await this._gitService.commit(msg.message, msg.amend, noVerify, {
               author: msg.author,
               signOff: msg.signOff,
@@ -438,6 +500,8 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
           leftUri,
           rightUri,
           msg.title || `${msg.filePath} (${leftRef} ↔ ${rightRef})`,
+          // Diff.ShowStandaloneDiff opens next to the current editor.
+          msg.beside ? { viewColumn: vscode.ViewColumn.Beside } : undefined,
         );
         break;
       }
@@ -557,6 +621,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       case "stash-pop":
       case "stash-apply":
       case "stash-drop":
+        if (msg.type === "stash-drop" && !(await confirmStashDrop(this._gitService, msg.index, msg.hash))) break;
         await this._enqueueGitOp(async () => {
           try {
             if (msg.type === "stash-pop") {
@@ -567,11 +632,14 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
               await this._gitService.stashDrop(msg.index, msg.hash);
             }
             vscode.window.showInformationMessage(
-              msg.type === "stash-pop" ? "Stash popped" :
-                msg.type === "stash-apply" ? "Stash applied" : "Stash dropped",
+              msg.type === "stash-drop" ? "Stash dropped" : "Stash successfully applied",
             );
           } catch (e: any) {
-            vscode.window.showErrorMessage(`Stash operation failed: ${e?.message ?? e}`);
+            if (msg.type === "stash-drop") {
+              vscode.window.showErrorMessage(`Stash operation failed: ${e?.message ?? e}`);
+            } else {
+              await reportSequencerResult(this._gitService, "Unstash", e);
+            }
           } finally {
             // A conflicted apply/pop still changes the working tree.
             await this._refreshState(false, true);
@@ -580,12 +648,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         break;
 
       case "stash-clear": {
-        const confirmClear = await vscode.window.showWarningMessage(
-          "Clear all stash entries? This cannot be undone.",
-          { modal: true },
-          "Clear All",
-        );
-        if (confirmClear === "Clear All") {
+        if (await confirmStashClear()) {
           await this._enqueueGitOp(async () => {
             try {
               await this._gitService.stashClear();
@@ -612,9 +675,6 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         await this._enqueueGitOp(async () => {
           try {
             await this._gitService.acceptTheirs(msg.path);
-            vscode.window.showInformationMessage(
-              `Accepted theirs for '${msg.path}'`,
-            );
           } catch (e: any) {
             vscode.window.showErrorMessage(`Accept theirs failed: ${e.message}`);
           } finally {
@@ -627,9 +687,6 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         await this._enqueueGitOp(async () => {
           try {
             await this._gitService.acceptYours(msg.path);
-            vscode.window.showInformationMessage(
-              `Accepted yours for '${msg.path}'`,
-            );
           } catch (e: any) {
             vscode.window.showErrorMessage(`Accept yours failed: ${e.message}`);
           } finally {
@@ -752,10 +809,9 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
           let error: string | undefined;
           try {
             await this._gitService.completeMerge();
-            vscode.window.showInformationMessage("Merge commit created");
           } catch (e: any) {
             error = e?.message ?? String(e);
-            vscode.window.showErrorMessage(`Complete merge failed: ${e.message}`);
+            vscode.window.showErrorMessage(`Merge commit failed: ${e.message}`);
           } finally {
             try {
               await this._refreshState();
@@ -855,6 +911,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
 
       case "stage-hunk":
       case "unstage-hunk":
+      case "rollback-hunk":
       case "stage-lines":
       case "unstage-lines":
         await this._enqueueGitOp(async () => {
@@ -867,6 +924,8 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
               await this._gitService.stageHunk(msg.patch);
             } else if (msg.type === "unstage-hunk") {
               await this._gitService.unstageHunk(msg.patch);
+            } else if (msg.type === "rollback-hunk") {
+              await this._gitService.revertHunk(msg.patch);
             } else {
               await this._gitService.stageLines(
                 msg.filePath, msg.lineRefs, staged, msg.expectedDiff,
@@ -917,7 +976,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         try {
           // HEAD first (its message prefills an amend), then the targets
           // offered for amending a specific commit.
-          const { commits: [head] } = await this._gitService.getLog({ maxCount: 1, branch: "HEAD" });
+          const { commits: [head] } = await this._gitService.getLog({ maxCount: 1, branch: ["HEAD"] });
           const patterns = vscode.workspace
             ?.getConfiguration("intellijGit")
             .get<string[]>("protectedBranches", ["master", "main"]);
@@ -925,17 +984,21 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
             ? await this._gitService.getAmendSpecificTargets(Array.isArray(patterns) ? patterns : ["master", "main"])
             : [];
           const commits = head ? [head, ...targets] : [];
+          const currentUser = await this._gitService.getCurrentUserIdent().catch(() => "");
           this._postMessage({
             type: "recent-commits-loaded",
+            requestId: msg.requestId,
             commits: commits.map((c) => ({
               hash: c.hash,
               subject: c.subject,
               date: c.authorDate,
               message: [c.subject, c.body.trimEnd()].filter((part) => part.trim()).join("\n\n"),
+              author: c.authorEmail ? `${c.authorName} <${c.authorEmail}>` : c.authorName,
             })),
+            currentUser,
           });
         } catch {
-          this._postMessage({ type: "recent-commits-loaded", commits: [] });
+          this._postMessage({ type: "recent-commits-loaded", requestId: msg.requestId, commits: [], failed: true });
         }
         break;
       }
@@ -1057,6 +1120,28 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         break;
       }
 
+      case "fetch-amend-commit": {
+        // EditedCommitNode: the files of the commit being amended.
+        try {
+          const files = await this._gitService.getCommitFiles(msg.hash);
+          this._postMessage({ type: "amend-commit-loaded", hash: msg.hash, files });
+        } catch (e: any) {
+          this._postMessage({
+            type: "amend-commit-loaded", hash: msg.hash, files: [], error: e?.message ?? String(e),
+          });
+        }
+        break;
+      }
+
+      case "fetch-commit-options-info": {
+        const [hasCommitHooks, currentUser] = await Promise.all([
+          this._gitService.hasCommitHooks().catch(() => false),
+          this._gitService.getCurrentUserIdent().catch(() => ""),
+        ]);
+        this._postMessage({ type: "commit-options-info", hasCommitHooks, currentUser });
+        break;
+      }
+
       case "fetch-ignored-files": {
         try {
           const files = await this._gitService.getIgnoredFiles();
@@ -1109,6 +1194,38 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
 
       case "merge-conflict":
         await this._openMergeEditor(msg.path);
+        break;
+
+      case "stash-with-options":
+        await this._enqueueGitOp(async () => {
+          try {
+            await stashWithOptions(this._gitService, msg.message, msg.keepIndex, msg.includeUntracked);
+          } finally {
+            await this._refreshState(false, true);
+          }
+        });
+        break;
+
+      case "unstash-with-options":
+        await this._enqueueGitOp(async () => {
+          try {
+            await unstashWithOptions(this._gitService, msg.index, msg.hash, msg);
+          } finally {
+            await this._refreshState(false, true);
+          }
+        });
+        break;
+
+      case "fetch-conflict-context":
+        try {
+          const [context, statuses] = await Promise.all([
+            this._gitService.getMergeConflictContext(),
+            this._gitService.getConflictSideStatuses(),
+          ]);
+          this._postMessage({ type: "conflict-context-loaded", context, statuses });
+        } catch {
+          // The dialog keeps its plain file list.
+        }
         break;
 
       case "stage-without-content":
@@ -1470,12 +1587,18 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       conflict = "";
       markerSize = 7;
     }
+    // IntelliJ GitDefaultMergeDialogCustomizer titles; during a rebase the
+    // replayed commit (stage 3) is "Yours" and goes on the left.
+    const titles = await service.getMergeConflictContext().catch(() => null);
+    const reversed = titles?.reversed ?? service.isConflictSidesReversed();
+    const yours = { uri: stage(reversed ? 3 : 2), title: titles?.yoursTitle ?? "Your version", description: filePath };
+    const theirs = { uri: stage(reversed ? 2 : 3), title: titles?.theirsTitle ?? "Changes from server", description: filePath };
     let mergeEditorOpened = true;
     try {
       await vscode.commands.executeCommand("_open.mergeEditor", {
         base: stage(1),
-        input1: { uri: stage(2), title: "Yours", description: filePath },
-        input2: { uri: stage(3), title: "Theirs", description: filePath },
+        input1: yours,
+        input2: theirs,
         output,
       });
     } catch {
@@ -1710,9 +1833,9 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
     const codiconsUri = webview.asWebviewUri(
       vscode.Uri.joinPath(
         this._extensionUri,
-        "node_modules",
-        "@vscode/codicons",
         "dist",
+        "webview",
+        "codicons",
         "codicon.css",
       ),
     );

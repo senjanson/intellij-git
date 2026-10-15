@@ -309,7 +309,7 @@ describe("GitService", () => {
     expect(runGit(repoRoot, ["branch", "--show-current"])).toBe(mainBranch);
   });
 
-  it("getCherryPickedCommits returns only current-branch commits with equivalent patches", async () => {
+  it("getCherryPickedCommits returns compared-branch commits already picked into the current branch", async () => {
     const mainBranch = runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
     runGit(repoRoot, ["checkout", "-b", "feature/base"]);
     fs.writeFileSync(path.join(repoRoot, "tracked.txt"), "base change\n", "utf-8");
@@ -328,9 +328,10 @@ describe("GitService", () => {
 
     const cherryPicked = await service.getCherryPickedCommits("feature/base");
 
-    expect(cherryPicked.has(equivalentCommit)).toBe(true);
+    // IntelliJ DeepComparator: commits of the compared branch whose patch is already in the current branch.
+    expect(cherryPicked.has(baseCommit)).toBe(true);
+    expect(cherryPicked.has(equivalentCommit)).toBe(false);
     expect(cherryPicked.has(uniqueCommit)).toBe(false);
-    expect(cherryPicked.has(baseCommit)).toBe(false);
   });
 
   it("stashPush includes untracked files when stashing all changes", async () => {
@@ -563,7 +564,7 @@ describe("GitService", () => {
     );
   });
 
-  it("updateTrackingBranch merges a divergent upstream and restores the original branch", async () => {
+  it("updateTrackingBranch fast-forwards a non-current branch without checking it out", async () => {
     const remoteRoot = path.join(
       testRoot,
       "update-branch-remote.git",
@@ -581,10 +582,8 @@ describe("GitService", () => {
     runGit(repoRoot, ["add", "shared.txt"]);
     runGit(repoRoot, ["commit", "-m", "feature base"]);
     runGit(repoRoot, ["push", "-u", "origin", "feature/update"]);
-    fs.writeFileSync(path.join(repoRoot, "local-update.txt"), "local\n", "utf-8");
-    runGit(repoRoot, ["add", "local-update.txt"]);
-    runGit(repoRoot, ["commit", "-m", "local divergence"]);
     runGit(repoRoot, ["checkout", mainBranch]);
+    const mainBefore = runGit(repoRoot, ["rev-parse", "HEAD"]);
 
     execFileSync("git", ["clone", "-b", "feature/update", remoteRoot, otherRoot], {
       encoding: "utf-8",
@@ -593,26 +592,32 @@ describe("GitService", () => {
     runGit(otherRoot, ["config", "user.email", "remote@example.com"]);
     fs.writeFileSync(path.join(otherRoot, "remote-update.txt"), "remote\n", "utf-8");
     runGit(otherRoot, ["add", "remote-update.txt"]);
-    runGit(otherRoot, ["commit", "-m", "remote divergence"]);
+    runGit(otherRoot, ["commit", "-m", "remote update"]);
     runGit(otherRoot, ["push", "origin", "feature/update"]);
+    const remoteHead = runGit(otherRoot, ["rev-parse", "HEAD"]);
 
     await service.updateTrackingBranch("feature/update", "merge");
 
     expect(runGit(repoRoot, ["branch", "--show-current"])).toBe(mainBranch);
-    const parents = runGit(repoRoot, [
-      "rev-list",
-      "--parents",
-      "-n",
-      "1",
-      "feature/update",
-    ]).split(" ");
-    expect(parents).toHaveLength(3);
-    expect(runGit(repoRoot, ["show", "feature/update:local-update.txt"])).toBe(
-      "local",
-    );
-    expect(runGit(repoRoot, ["show", "feature/update:remote-update.txt"])).toBe(
-      "remote",
-    );
+    expect(runGit(repoRoot, ["rev-parse", "HEAD"])).toBe(mainBefore);
+    expect(runGit(repoRoot, ["rev-parse", "feature/update"])).toBe(remoteHead);
+
+    // A diverged non-current branch is not merged: Git rejects the
+    // non-fast-forward update and the branch stays where it was.
+    runGit(repoRoot, ["checkout", "feature/update"]);
+    fs.writeFileSync(path.join(repoRoot, "local-update.txt"), "local\n", "utf-8");
+    runGit(repoRoot, ["add", "local-update.txt"]);
+    runGit(repoRoot, ["commit", "-m", "local divergence"]);
+    const localHead = runGit(repoRoot, ["rev-parse", "HEAD"]);
+    runGit(repoRoot, ["checkout", mainBranch]);
+    fs.writeFileSync(path.join(otherRoot, "remote-update-2.txt"), "remote\n", "utf-8");
+    runGit(otherRoot, ["add", "remote-update-2.txt"]);
+    runGit(otherRoot, ["commit", "-m", "remote divergence"]);
+    runGit(otherRoot, ["push", "origin", "feature/update"]);
+
+    await expect(service.updateTrackingBranch("feature/update", "merge")).rejects.toThrow();
+    expect(runGit(repoRoot, ["branch", "--show-current"])).toBe(mainBranch);
+    expect(runGit(repoRoot, ["rev-parse", "feature/update"])).toBe(localHead);
   });
 
   it("getBlockHistory does not include patch text in commit body", async () => {

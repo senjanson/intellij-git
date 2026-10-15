@@ -115,30 +115,32 @@ describe("Git Log webview regressions", () => {
     expect(stashSection).toMatch(/closest\("button"\)\) return/);
   });
 
-  it("rebase and cherry-pick cannot continue while conflicts remain", () => {
+  it("operation banner follows GitMergeRebaseWidgetGroup", () => {
     const banner = sourceBetween(
       "function renderOperationBanner(",
       "// ── Stash Section",
     );
 
-    expect(banner).toContain('disabled aria-disabled="true"');
-    expect(banner).toContain("Resolve all conflicts to continue");
-    expect(banner).toMatch(
-      /opType === "rebase"[\s\S]*id="op-continue"\$\{continueDisabled\}/,
-    );
-    expect(banner).toMatch(
-      /opType === "cherry-pick"[\s\S]*id="op-continue"\$\{continueDisabled\}/,
-    );
+    // git.status.bar.widget.text.*
+    expect(banner).toContain("`Rebasing ${branch}`");
+    expect(banner).toContain("`Cherry-picking in ${branch}`");
+    // Continue Rebase stays available: it opens the Conflicts dialog first.
+    expect(banner).toMatch(/opType === "rebase"[\s\S]*label: "Continue Rebase"/);
+    expect(banner).not.toMatch(/opType === "rebase"\) \{\s*if \(hasConflicts\) actions\.push\(resolve\)/);
+    // GitMergeCommitAction is hidden while conflicts remain.
+    expect(banner).toContain('hasConflicts ? resolve : { id: "op-complete", label: "Commit merge"');
+    expect(banner).toContain('label: "Resolve Conflicts…"');
   });
 
-  it("Refs tree has an accessible name and synchronized roving selection", () => {
+  it("Branches tree has an accessible name and synchronized roving selection", () => {
     const branchTree = sourceBetween(
       "function renderBranchTree(",
-      "function buildBranchTree(",
+      "function setBranchSelection(",
     );
 
+    // git.log.branches.tree.accessible.name
     expect(webviewSource).toContain(
-      'id="branch-tree" role="tree" aria-label="Git references"',
+      'id="branch-tree" role="tree" aria-multiselectable="true" aria-label="Git branches"',
     );
     expect(branchTree).toContain('label.setAttribute("aria-selected"');
     expect(branchTree).toContain("label.tabIndex = -1");
@@ -164,13 +166,14 @@ describe("Git Log webview regressions", () => {
     );
   });
 
-  it("Git Console does not prefix an already complete git command twice", () => {
+  it("Git Console lines read like GitVcsConsoleWriter: \"HH:mm:ss.SSS: git …\"", () => {
     const consoleTab = sourceBetween(
       "function renderConsoleTab(",
       "// ── Feature 3: Column Resize",
     );
 
-    expect(consoleTab).toContain('$ ${escapeHtml(e.command)}');
-    expect(consoleTab).not.toContain('$ git ${escapeHtml(e.command)}');
+    expect(consoleTab).toContain('${formatConsoleTime(e.timestamp)}:</span>');
+    expect(consoleTab).toContain('<span class="console-cmd">${escapeHtml(e.command)}</span>');
+    expect(consoleTab).not.toContain('$ ${escapeHtml(e.command)}');
   });
 });
