@@ -149,13 +149,6 @@
         "category": "IntelliJ Git"
       },
       {
-        "command": "intellijGit.applyMergeResult",
-        "title": "Apply Merge Result",
-        "shortTitle": "Apply",
-        "category": "IntelliJ Git",
-        "icon": "$(check)"
-      },
-      {
         "command": "intellijGit.rebaseContinue",
         "title": "Continue Rebase",
         "category": "IntelliJ Git"
@@ -370,10 +363,6 @@
     ],
     "menus": {
       "commandPalette": [
-        {
-          "command": "intellijGit.applyMergeResult",
-          "when": "isMergeEditor && mergeEditorResultUri in intellijGit.mergeResults"
-        },
         {
           "command": "intellijGit.openCommitInLog",
           "when": "false"
@@ -794,13 +783,6 @@
           "group": "9_sequencer@3",
           "when": "intellijGit.repoState == 'cherry-pick'"
         }
-      ],
-      "editor/title": [
-        {
-          "command": "intellijGit.applyMergeResult",
-          "when": "isMergeEditor && mergeEditorResultUri in intellijGit.mergeResults",
-          "group": "navigation@-10"
-        }
       ]
     },
     "keybindings": [
@@ -858,11 +840,6 @@
         "when": "workspaceFolderCount > 0 && !terminalFocus && !isWindows"
       }
     ],
-    "configurationDefaults": {
-      "cursor.general.pinnedTitleActions": [
-        "intellijGit.applyMergeResult"
-      ]
-    },
     "configuration": {
       "title": "IntelliJ Git",
       "properties": {
@@ -882,16 +859,16 @@
           "description": "Date format in commit list"
         },
         "intellijGit.protectedBranches": {
-        "type": "array",
-        "items": {
-          "type": "string"
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "master",
+            "main"
+          ],
+          "description": "Protected branches (regular expressions). Commits already pushed to these remote branches cannot be edited, as in IntelliJ."
         },
-        "default": [
-          "master",
-          "main"
-        ],
-        "description": "Protected branches (regular expressions). Commits already pushed to these remote branches cannot be edited, as in IntelliJ."
-      },
         "intellijGit.annotate.names": {
           "type": "string",
           "default": "lastname",
@@ -943,6 +920,12 @@
     "test:watch": "vitest"
   },
   "devDependencies": {
+    "@codemirror/commands": "^6.11.1",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/language-data": "^6.5.2",
+    "@codemirror/search": "^6.7.2",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.43.14",
     "@types/node": "^20.11.0",
     "@types/vscode": "^1.85.0",
     "esbuild": "^0.20.0",

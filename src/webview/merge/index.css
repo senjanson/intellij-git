@@ -1,0 +1,816 @@
+/* ============================================================
+   IntelliJ Git — Conflicts dialog & Merge Revisions window
+   ============================================================ */
+
+:root,
+body.vscode-dark {
+  --ig-bg: #2b2d30;
+  --ig-panel: #2b2d30;
+  --ig-border: #393b40;
+  --ig-fg: #dfe1e5;
+  --ig-fg-muted: #9da0a8;
+  --ig-fg-dim: #868a91;
+  --ig-accent: #548af7;
+  --ig-sel-bg: #2e436e;
+  --ig-sel-inactive: #43454a;
+  --ig-hover: #393b40;
+  --ig-button-bg: #2b2d30;
+  --ig-button-border: #4e5157;
+  --ig-default-bg: #3574f0;
+  --ig-default-border: #3574f0;
+  --ig-success: #5fb865;
+  --ig-badge-fg: #b4b8bf;
+  --ig-badge-bg: rgba(180, 184, 191, 0.20);
+  --ig-badge-modified-fg: #d1e0ff;
+  --ig-badge-modified-bg: rgba(53, 83, 143, 0.8);
+  --ig-header-fg: #868a91;
+  --mv-editor-bg: var(--vscode-editor-background, #1e1f22);
+  --mv-active-line: rgba(255, 255, 255, 0.03);
+  --mv-inserted: #294436;
+  --mv-deleted: #484a4a;
+  --mv-modified: #385570;
+  --mv-conflict: #45302b;
+  --mv-inner-inserted: #3b6e4c;
+  --mv-inner-deleted: #656868;
+  --mv-inner-modified: #43698d;
+  --mv-inner-conflict: #6e4436;
+}
+
+body.vscode-light {
+  --ig-bg: #f7f8fa;
+  --ig-panel: #ffffff;
+  --ig-border: #ebecf0;
+  --ig-fg: #000000;
+  --ig-fg-muted: #6c707e;
+  --ig-fg-dim: #818594;
+  --ig-accent: #3574f0;
+  --ig-sel-bg: #d4e2ff;
+  --ig-sel-inactive: #dfe1e5;
+  --ig-hover: #dfe1e5;
+  --ig-button-bg: #ffffff;
+  --ig-button-border: #c9ccd6;
+  --ig-default-bg: #3574f0;
+  --ig-default-border: #3574f0;
+  --ig-success: #369650;
+  --ig-badge-fg: #5a5d6b;
+  --ig-badge-bg: rgba(90, 93, 107, 0.16);
+  --ig-badge-modified-fg: #2e55a3;
+  --ig-badge-modified-bg: rgba(53, 116, 240, 0.16);
+  --ig-header-fg: #818594;
+  --mv-editor-bg: var(--vscode-editor-background, #ffffff);
+  --mv-active-line: rgba(0, 0, 0, 0.03);
+  --mv-inserted: #bee6be;
+  --mv-deleted: #d6d6d6;
+  --mv-modified: #c2d8f2;
+  --mv-conflict: #ffd5cc;
+  --mv-inner-inserted: #92d392;
+  --mv-inner-deleted: #b8b8b8;
+  --mv-inner-modified: #9cbde6;
+  --mv-inner-conflict: #ffae9c;
+}
+
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", "PingFang SC", Roboto, sans-serif;
+  font-size: 13px;
+  color: var(--ig-fg);
+  background: var(--ig-panel);
+  overflow: hidden;
+  height: 100vh;
+  padding: 0;
+}
+
+#root {
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.hidden {
+  display: none !important;
+}
+
+/* ── Buttons ── */
+
+.ig-button {
+  height: 28px;
+  min-width: 72px;
+  padding: 0 14px;
+  border: 1px solid var(--ig-button-border);
+  border-radius: 4px;
+  background: var(--ig-button-bg);
+  color: var(--ig-fg);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.ig-button:hover:not(:disabled) {
+  border-color: var(--ig-accent);
+}
+
+.ig-button:focus-visible {
+  outline: 2px solid var(--ig-accent);
+  outline-offset: 1px;
+}
+
+.ig-button-default {
+  background: var(--ig-default-bg);
+  border-color: var(--ig-default-border);
+  color: #ffffff;
+}
+
+.ig-button-default:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.ig-button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.ig-icon-button,
+.ig-text-button {
+  height: 26px;
+  min-width: 26px;
+  padding: 0 4px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ig-fg);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+}
+
+.ig-text-button {
+  padding: 0 6px 0 3px;
+}
+
+.ig-icon-button:hover:not(:disabled),
+.ig-text-button:hover:not(:disabled) {
+  background: var(--ig-hover);
+}
+
+.ig-icon-button:disabled,
+.ig-text-button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* ── Message dialog (MessageDialogBuilder) ── */
+
+.ig-modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.35);
+  z-index: 3000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ig-message-dialog {
+  width: min(460px, calc(100vw - 32px));
+  background: var(--ig-panel);
+  border: 1px solid var(--ig-border);
+  border-radius: 8px;
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.45);
+  padding: 18px 20px 16px;
+}
+
+.ig-message-title {
+  font-weight: 600;
+  margin-bottom: 10px;
+}
+
+.ig-message-content {
+  display: flex;
+  gap: 14px;
+  align-items: flex-start;
+}
+
+.ig-message-icon {
+  font-size: 30px !important;
+  flex-shrink: 0;
+}
+
+.ig-message-icon-question {
+  color: var(--ig-accent);
+}
+
+.ig-message-icon-warning {
+  color: #e2b86b;
+}
+
+.ig-message-text {
+  line-height: 1.5;
+  padding-top: 4px;
+}
+
+.ig-message-buttons {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 18px;
+}
+
+/* ── Popup menu ── */
+
+.ig-popup {
+  position: fixed;
+  z-index: 4000;
+  min-width: 200px;
+  padding: 5px;
+  background: var(--ig-panel);
+  border: 1px solid var(--ig-border);
+  border-radius: 8px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+  font-size: 13px;
+}
+
+.ig-popup-item {
+  height: 26px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px 0 6px;
+  border-radius: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ig-popup-item:hover:not(.disabled) {
+  background: var(--ig-sel-bg);
+}
+
+.ig-popup-item.disabled {
+  color: var(--ig-fg-dim);
+  cursor: default;
+}
+
+.ig-popup-icon {
+  width: 18px;
+  display: inline-flex;
+  justify-content: center;
+}
+
+.ig-popup-separator {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--ig-border);
+}
+
+/* ============================================================
+   Conflicts dialog (MultipleFileMergeDialog, iterative flow)
+   ============================================================ */
+
+.cd-root {
+  padding: 8px 20px 16px;
+}
+
+.cd-dialog {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  max-width: 1100px;
+}
+
+.cd-description {
+  padding: 8px 0 4px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cd-description-success .codicon {
+  color: var(--ig-success);
+}
+
+.cd-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 0 10px;
+}
+
+.cd-resolve-auto .codicon {
+  font-size: 14px;
+}
+
+.cd-status {
+  color: var(--ig-fg-muted);
+}
+
+.cd-spacer {
+  flex: 1;
+}
+
+.cd-table {
+  flex: 1;
+  min-height: 160px;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--ig-border);
+  border-radius: 4px;
+  outline: none;
+  position: relative;
+  overflow: hidden;
+}
+
+.cd-table:focus-visible {
+  border-color: var(--ig-accent);
+}
+
+.cd-table.disabled::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--ig-panel);
+  opacity: 0.4;
+}
+
+.cd-header,
+.cd-row {
+  display: grid;
+  grid-template-columns: minmax(120px, 1fr) minmax(110px, 260px) minmax(110px, 260px);
+  align-items: center;
+}
+
+.cd-header {
+  height: 28px;
+  color: var(--ig-header-fg);
+  border-bottom: 1px solid var(--ig-border);
+  flex-shrink: 0;
+}
+
+.cd-header .cd-col-side {
+  padding-left: 6px;
+  border-left: 1px solid var(--ig-border);
+  height: 100%;
+  display: flex;
+  align-items: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cd-rows {
+  flex: 1;
+  overflow-y: auto;
+}
+
+.cd-row {
+  height: 28px;
+  cursor: default;
+  user-select: none;
+}
+
+.cd-row .cd-col-name {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow: hidden;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.cd-group-label {
+  font-weight: 600;
+}
+
+.cd-count {
+  color: var(--ig-fg-dim);
+  margin-left: 4px;
+}
+
+.cd-icon-resolved {
+  color: var(--ig-success);
+}
+
+.cd-icon-unresolved {
+  color: var(--ig-fg-muted);
+}
+
+.cd-file.selected {
+  background: var(--ig-sel-inactive);
+}
+
+.cd-table:focus .cd-file.selected {
+  background: var(--ig-sel-bg);
+}
+
+.cd-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cd-dir-hint {
+  color: var(--ig-fg-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cd-badge {
+  font-size: 11px;
+  line-height: 16px;
+  padding: 0 7px;
+  border-radius: 8px;
+  color: var(--ig-badge-fg);
+  background: var(--ig-badge-bg);
+  flex-shrink: 0;
+}
+
+.cd-badge-modified {
+  color: var(--ig-badge-modified-fg);
+  background: var(--ig-badge-modified-bg);
+}
+
+.cd-row .cd-col-side {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-left: 6px;
+  overflow: hidden;
+}
+
+.cd-side-label {
+  color: var(--ig-fg);
+  white-space: nowrap;
+}
+
+.cd-inline-accept {
+  display: none;
+  height: 20px;
+  padding: 0 8px;
+  border: 1px solid var(--ig-button-border);
+  border-radius: 4px;
+  background: var(--ig-button-bg);
+  color: var(--ig-fg);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.cd-inline-accept:hover {
+  border-color: var(--ig-accent);
+}
+
+.cd-file.inline-visible .cd-inline-accept {
+  display: inline-flex;
+  align-items: center;
+}
+
+.cd-buttons {
+  display: flex;
+  gap: 10px;
+  padding-top: 32px;
+}
+
+/* ============================================================
+   Merge Revisions window (MergeThreesideViewer)
+   ============================================================ */
+
+.mv-container {
+  height: 100vh;
+}
+
+.mv-root {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--ig-panel);
+}
+
+.mv-toolbar {
+  height: 36px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--ig-border);
+}
+
+.mv-toolbar-separator {
+  width: 1px;
+  height: 18px;
+  margin: 0 6px;
+  background: var(--ig-border);
+}
+
+.mv-tb-icon {
+  display: inline-flex;
+  align-items: center;
+}
+
+.mv-tb-icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+.mv-tb-both svg {
+  width: 11px;
+}
+
+.mv-dropdown-arrow {
+  font-size: 10px !important;
+  margin-left: -2px;
+}
+
+.mv-spacer {
+  flex: 1;
+}
+
+.mv-status {
+  white-space: nowrap;
+  color: var(--ig-fg-muted);
+  font-size: 12px;
+  margin-right: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.mv-status-done {
+  color: var(--ig-success);
+}
+
+.mv-titles {
+  display: flex;
+  flex-shrink: 0;
+  height: 28px;
+  align-items: center;
+  border-bottom: 1px solid var(--ig-border);
+  font-size: 12px;
+  color: var(--ig-fg-muted);
+}
+
+.mv-title {
+  flex: 1;
+  min-width: 0;
+  padding: 0 10px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mv-title-gap {
+  width: 30px;
+  flex-shrink: 0;
+}
+
+.mv-editors {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+.mv-pane {
+  flex: 1;
+  min-width: 0;
+  position: relative;
+  background: var(--mv-editor-bg);
+}
+
+.mv-pane > .cm-editor {
+  height: 100%;
+}
+
+.mv-divider {
+  width: 30px;
+  flex-shrink: 0;
+  height: 100%;
+  background: var(--mv-editor-bg);
+  display: block;
+}
+
+.mv-pane-left .cm-editor {
+  border-right: 1px solid var(--ig-border);
+}
+
+.mv-pane-center .cm-editor {
+  border-left: 1px solid var(--ig-border);
+  border-right: 1px solid var(--ig-border);
+}
+
+.mv-pane-right .cm-editor {
+  border-left: 1px solid var(--ig-border);
+}
+
+.mv-line-numbers .cm-gutterElement {
+  padding: 0 6px 0 8px;
+  min-width: 28px;
+  text-align: right;
+  font-size: 0.9em;
+}
+
+.mv-pane-left .mv-line-numbers .cm-gutterElement {
+  text-align: left;
+  padding: 0 8px 0 6px;
+}
+
+.mv-ops .cm-gutterElement {
+  padding: 0;
+}
+
+.mv-ops-line {
+  display: inline-flex;
+  align-items: center;
+  height: 100%;
+  min-height: 1.5em;
+}
+
+.mv-op {
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 3px;
+  cursor: pointer;
+  color: var(--ig-fg-muted);
+}
+
+.mv-op:hover {
+  background: var(--ig-hover);
+  color: var(--ig-fg);
+}
+
+.mv-op svg {
+  width: 14px;
+  height: 14px;
+}
+
+/* Change highlighting (DiffDrawUtil.LineHighlighterBuilder) */
+
+.cm-line.mv-default.mv-inserted, .mv-gutter-inserted { background-color: var(--mv-inserted); }
+.cm-line.mv-default.mv-deleted, .mv-gutter-deleted { background-color: var(--mv-deleted); }
+.cm-line.mv-default.mv-modified, .mv-gutter-modified { background-color: var(--mv-modified); }
+.cm-line.mv-default.mv-conflict, .mv-gutter-conflict { background-color: var(--mv-conflict); }
+
+/* PaintMode.IGNORED: TextDiffType.getIgnoredColor = mix(color, background, 0.6) */
+.cm-line.mv-ignored.mv-inserted { background-color: color-mix(in srgb, var(--mv-inserted) 40%, var(--mv-editor-bg)); }
+.cm-line.mv-ignored.mv-deleted { background-color: color-mix(in srgb, var(--mv-deleted) 40%, var(--mv-editor-bg)); }
+.cm-line.mv-ignored.mv-modified { background-color: color-mix(in srgb, var(--mv-modified) 40%, var(--mv-editor-bg)); }
+.cm-line.mv-ignored.mv-conflict { background-color: color-mix(in srgb, var(--mv-conflict) 40%, var(--mv-editor-bg)); }
+
+.mv-inner-inserted { background-color: var(--mv-inner-inserted); }
+.mv-inner-deleted { background-color: var(--mv-inner-deleted); }
+.mv-inner-modified { background-color: var(--mv-inner-modified); }
+.mv-inner-conflict { background-color: var(--mv-inner-conflict); }
+
+/* Separators and PaintMode.RESOLVED (dotted borders), drawn without changing line heights */
+.cm-line.mv-sep-top,
+.cm-line.mv-sep-bottom,
+.cm-line.mv-resolved-first,
+.cm-line.mv-resolved-last {
+  --mv-line-color: var(--mv-modified);
+  background-repeat: no-repeat;
+}
+
+.cm-line.mv-inserted { --mv-line-color: color-mix(in srgb, var(--mv-inserted) 70%, var(--ig-fg) 30%); }
+.cm-line.mv-deleted { --mv-line-color: color-mix(in srgb, var(--mv-deleted) 70%, var(--ig-fg) 30%); }
+.cm-line.mv-modified { --mv-line-color: color-mix(in srgb, var(--mv-modified) 70%, var(--ig-fg) 30%); }
+.cm-line.mv-conflict { --mv-line-color: color-mix(in srgb, var(--mv-conflict) 70%, var(--ig-fg) 30%); }
+
+.cm-line.mv-sep-top {
+  background-image: linear-gradient(var(--mv-line-color), var(--mv-line-color));
+  background-size: 100% 2px;
+  background-position: top;
+}
+
+.cm-line.mv-sep-bottom {
+  background-image: linear-gradient(var(--mv-line-color), var(--mv-line-color));
+  background-size: 100% 2px;
+  background-position: bottom;
+}
+
+.cm-line.mv-sep-top.mv-sep-dotted,
+.cm-line.mv-sep-bottom.mv-sep-dotted,
+.cm-line.mv-resolved-first,
+.cm-line.mv-resolved-last {
+  background-image: repeating-linear-gradient(to right, var(--mv-line-color) 0 2px, transparent 2px 4px);
+  background-size: 100% 1px;
+}
+
+.cm-line.mv-resolved-first {
+  background-position: top;
+}
+
+.cm-line.mv-resolved-last {
+  background-position: bottom;
+}
+
+.cm-line.mv-resolved-first.mv-resolved-last {
+  background-image:
+    repeating-linear-gradient(to right, var(--mv-line-color) 0 2px, transparent 2px 4px),
+    repeating-linear-gradient(to right, var(--mv-line-color) 0 2px, transparent 2px 4px);
+  background-size: 100% 1px, 100% 1px;
+  background-position: top, bottom;
+}
+
+/* "All changes have been processed" */
+.mv-balloon {
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 500;
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  padding: 10px 14px;
+  background: var(--ig-panel);
+  border: 1px solid var(--ig-border);
+  border-radius: 8px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+  font-size: 13px;
+}
+
+.mv-balloon .codicon {
+  color: var(--ig-success);
+  margin-top: 1px;
+}
+
+.mv-balloon-title {
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.mv-balloon-link {
+  color: var(--ig-accent);
+  text-decoration: none;
+}
+
+.mv-balloon-link:hover {
+  text-decoration: underline;
+}
+
+.mv-buttons {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--ig-border);
+}
+
+.mv-binary .mv-pane {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.mv-binary-label {
+  color: var(--ig-fg-muted);
+}
+
+.cd-group .cd-col-name,
+.cd-dir .cd-col-name {
+  grid-column: 1 / -1;
+}
+
+/* Narrow windows: toolbar and button rows keep their items whole instead of overlapping them. */
+.mv-toolbar,
+.mv-buttons {
+  overflow: hidden;
+}
+
+.mv-toolbar > *,
+.mv-buttons > .ig-button,
+.cd-buttons > .ig-button,
+.cd-toolbar > .ig-button {
+  flex-shrink: 0;
+}
+
+.mv-status {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex-shrink: 1 !important;
+  min-width: 0;
+}
+
+/* While the result is being saved nothing in the window changes it. */
+.mv-saving .mv-toolbar,
+.mv-saving .mv-buttons,
+.mv-saving .mv-op {
+  pointer-events: none;
+}

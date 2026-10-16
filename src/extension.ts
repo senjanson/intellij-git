@@ -5,6 +5,7 @@ import { GitService } from "./git/GitService";
 import {
   GitServiceManager,
   createGitServiceProxy,
+  resolveFixedGitService,
 } from "./git/GitServiceManager";
 import { GitLogPanelProvider } from "./providers/GitLogPanelProvider";
 import { BranchesPopup } from "./providers/BranchesPopup";
@@ -13,6 +14,7 @@ import { CommitPanelProvider } from "./providers/CommitPanelProvider";
 import { BlameDecorationProvider } from "./providers/BlameDecorationProvider";
 import { GitFileContentProvider } from "./providers/GitFileContentProvider";
 import { reportSequencerResult, setConflictsDialogOpener } from "./providers/sequencerNotifications";
+import { ConflictsDialogPanel, MergeCompareContentProvider, showMergeWindowForFile } from "./providers/MergeConflictsPanels";
 import { ShelfManager } from "./git/ShelfManager";
 import { resolveGitCommonDir, resolveGitDir } from "./git/GitPaths";
 import {
@@ -308,6 +310,12 @@ export function activate(context: vscode.ExtensionContext): void {
     ),
   );
 
+  const mergeCompareContentProvider = new MergeCompareContentProvider();
+  context.subscriptions.push(
+    mergeCompareContentProvider,
+    vscode.workspace.registerTextDocumentContentProvider(MergeCompareContentProvider.scheme, mergeCompareContentProvider),
+  );
+
   // Register Git Log panel (bottom panel)
   const gitLogProvider = new GitLogPanelProvider(
     context.extensionUri,
@@ -349,7 +357,12 @@ export function activate(context: vscode.ExtensionContext): void {
     await gitLogProvider.openGitDialog(dialog, service);
   };
   commitPanelProvider.setPushDialogOpener(openPushDialog);
-  setConflictsDialogOpener((service) => commitPanelProvider.showConflictsDialog(service));
+  commitPanelProvider.setMergeHandlers({
+    showConflicts: (service, files) => openConflicts(service, { files }),
+    showMergeWindow: (service, filePath) => showMergeWindowForFile(context, service, filePath),
+  });
+  setConflictsDialogOpener((service, operation) =>
+    openConflicts(service, operation && operation !== "Unstash" ? { finishOperation: () => finishConflictingOperation(service) } : {}));
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(
       CommitPanelProvider.viewType,
@@ -364,6 +377,64 @@ export function activate(context: vscode.ExtensionContext): void {
     void branchesPopup.refreshStatus();
     try { await gitLogProvider.refresh(); }
     catch (error) { console.warn("[IntelliJ Git] Log refresh failed:", error); }
+  };
+  /** AbstractVcsHelper.showMergeDialog: the Conflicts dialog in the editor area. */
+  const openConflicts = (service: GitService, options: { files?: string[]; finishOperation?: () => Promise<void> }): Promise<void> =>
+    ConflictsDialogPanel.show(context, service, {
+      ...options,
+      onDidChange: () => {
+        void refreshCommitPanel();
+        void refreshGitLog();
+      },
+    });
+  /** GitConflictResolver.proceedAfterAllMerged after "Accept and Finish", in the dialog's repository. */
+  const finishConflictingOperation = async (service: GitService): Promise<void> => {
+    service = resolveFixedGitService(service);
+    const state = service.getOperationState().type;
+    if (state === "merge") {
+      try {
+        await service.completeMerge();
+      } catch (e) {
+        void notifyError("Merge commit failed", errorText(e));
+      }
+      void refreshCommitPanel();
+      void refreshGitLog();
+    } else if (state === "rebase") {
+      await continueRebase(service);
+    } else if (state === "cherry-pick") {
+      await continueCherryPick(service);
+    } else if (state === "revert") {
+      try {
+        await service.revertContinue();
+        await reportSequencerResult(service, "Revert");
+      } catch (e) {
+        await reportSequencerResult(service, "Revert", e);
+      }
+      void refreshCommitPanel();
+      void refreshGitLog();
+    }
+  };
+  const continueRebase = async (service: GitService): Promise<void> => {
+    try {
+      await service.rebaseContinue();
+      await reportSequencerResult(service, "Rebase");
+    } catch (e: any) {
+      await reportSequencerResult(service, "Rebase", e);
+    } finally {
+      refreshGitLog();
+      refreshCommitPanel();
+    }
+  };
+  const continueCherryPick = async (service: GitService): Promise<void> => {
+    try {
+      await service.cherryPickContinue();
+      await reportSequencerResult(service, "Cherry-pick");
+    } catch (e: any) {
+      await reportSequencerResult(service, "Cherry-pick", e);
+    } finally {
+      refreshGitLog();
+      refreshCommitPanel();
+    }
   };
   const refreshCommitPanel = async (): Promise<void> => {
     try { await commitPanelProvider.refresh(); }
@@ -1147,9 +1218,6 @@ export function activate(context: vscode.ExtensionContext): void {
         void notifyError("Merge commit failed", errorText(e));
       }
     }),
-    vscode.commands.registerCommand("intellijGit.applyMergeResult", (resource?: unknown) =>
-      commitPanelProvider.applyMergeResult(resource),
-    ),
     registerGitCommand("intellijGit.mergeAbort", async () => {
       try {
         await gitService.mergeAbort();
@@ -1160,17 +1228,7 @@ export function activate(context: vscode.ExtensionContext): void {
         vscode.window.showErrorMessage(`Merge abort failed: ${e.message}`);
       }
     }),
-    registerGitCommand("intellijGit.rebaseContinue", async () => {
-      try {
-        await gitService.rebaseContinue();
-        await reportSequencerResult(gitService, "Rebase");
-      } catch (e: any) {
-        await reportSequencerResult(gitService, "Rebase", e);
-      } finally {
-        refreshGitLog();
-        refreshCommitPanel();
-      }
-    }),
+    registerGitCommand("intellijGit.rebaseContinue", () => continueRebase(gitServiceManager.getGitService())),
     registerGitCommand("intellijGit.rebaseAbort", async () => {
       try {
         await gitService.rebaseAbort();
@@ -1191,20 +1249,7 @@ export function activate(context: vscode.ExtensionContext): void {
         vscode.window.showErrorMessage(`Rebase skip failed: ${e.message}`);
       }
     }),
-    registerGitCommand(
-      "intellijGit.cherryPickContinue",
-      async () => {
-        try {
-          await gitService.cherryPickContinue();
-          await reportSequencerResult(gitService, "Cherry-pick");
-        } catch (e: any) {
-          await reportSequencerResult(gitService, "Cherry-pick", e);
-        } finally {
-          refreshGitLog();
-          refreshCommitPanel();
-        }
-      },
-    ),
+    registerGitCommand("intellijGit.cherryPickContinue", () => continueCherryPick(gitServiceManager.getGitService())),
     registerGitCommand("intellijGit.cherryPickAbort", async () => {
       try {
         await gitService.cherryPickAbort();

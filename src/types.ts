@@ -413,9 +413,7 @@ export type ExtensionToWebviewMessage =
   // ── IntelliJ Git dialogs opened from commands (domain D) ──
   | { type: "show-git-dialog"; dialog: GitDialogRequest }
   /** Git.ResolveConflicts: open the Commit panel's Conflicts dialog. */
-  | { type: "show-conflicts-dialog" }
   /** MultipleFileMergeDialog description, columns and per-file side statuses. */
-  | { type: "conflict-context-loaded"; context: MergeConflictContext; statuses: ConflictSideStatus[] }
   /** GitReferenceValidator result for a "Validate" button. */
   | { type: "revision-validated"; requestId: number; ok: boolean; text: string };
 
@@ -819,9 +817,8 @@ export type WebviewToExtensionMessage = {
   // ── IntelliJ Git dialogs (domain D) ──
   /** GitReferenceValidator ("Validate" in the Tag and Reset Head dialogs). */
   | { type: "validate-revision"; requestId: number; revision: string }
-  | { type: "fetch-conflict-context" }
-  /** Git.ResolveConflicts from the Git Log operation banner. */
-  | { type: "resolve-conflicts" }
+  /** Git.ResolveConflicts from an operation banner or the Unmerged node (only `paths` when given). */
+  | { type: "resolve-conflicts"; paths?: string[] }
   /** GitStashDialog: Keep index / Include untracked. */
   | { type: "stash-with-options"; message?: string; keepIndex: boolean; includeUntracked: boolean }
   /** GitUnstashAsDialog: Pop stash / Reinstate index / As new branch. */

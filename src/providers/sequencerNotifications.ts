@@ -4,7 +4,8 @@ import type { GitService } from "../git/GitService";
 /** Operations that can stop on merge conflicts. */
 export type ConflictingOperation = "Rebase" | "Cherry-pick" | "Revert" | "Merge" | "Pull" | "Unstash";
 
-type ConflictsDialogOpener = (service: GitService) => Promise<void> | void;
+/** `operation`: the operation that stopped on the conflicts ("Accept and Finish" continues it). */
+type ConflictsDialogOpener = (service: GitService, operation?: ConflictingOperation) => Promise<void> | void;
 
 let conflictsDialogOpener: ConflictsDialogOpener | undefined;
 
@@ -14,8 +15,8 @@ export function setConflictsDialogOpener(opener: ConflictsDialogOpener | undefin
 }
 
 /** IntelliJ Git.ResolveConflicts / "Resolve…" notification action. */
-export async function openConflictsDialog(service: GitService): Promise<void> {
-  await conflictsDialogOpener?.(service);
+export async function openConflictsDialog(service: GitService, operation?: ConflictingOperation): Promise<void> {
+  await conflictsDialogOpener?.(service, operation);
 }
 
 async function hasConflicts(service: GitService): Promise<boolean> {
@@ -38,7 +39,7 @@ export async function notifyConflicts(
   operation: ConflictingOperation,
   subject?: string,
 ): Promise<string> {
-  void openConflictsDialog(service);
+  void openConflictsDialog(service, operation);
   const resolve = operation === "Unstash" ? "Resolve conflicts…" : "Resolve…";
   const actions: string[] = [resolve];
   let message: string;
@@ -73,7 +74,7 @@ export async function notifyConflicts(
       "Abort Revert": "intellijGit.revertAbort",
     };
     if (choice === resolve) {
-      await openConflictsDialog(service);
+      await openConflictsDialog(service, operation);
     } else if (choice && commands[choice]) {
       await vscode.commands.executeCommand(commands[choice]);
     }

@@ -575,6 +575,18 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
    * protected branch must not be rewritten. Returns false after telling the
    * user why.
    */
+  /**
+   * GitApplyChangesProcess: a cherry-pick or revert that stops on conflicts
+   * shows the Conflicts dialog and the "performed with conflicts" notification
+   * instead of a failure. Returns whether it did.
+   */
+  private async _reportConflictStop(operation: "Cherry-pick" | "Revert", error: unknown): Promise<boolean> {
+    if (this._gitService.getOperationState().type === "none") return false;
+    if ((await this._gitService.getConflictFiles().catch(() => [])).length === 0) return false;
+    await reportSequencerResult(this._gitService, operation, error);
+    return true;
+  }
+
   private async _ensureCommitEditable(hash: string, failureTitle: string): Promise<boolean> {
     const patterns = vscode.workspace
       .getConfiguration("intellijGit")
@@ -1333,7 +1345,9 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
             `Cherry-picked ${msg.hash.substring(0, 8)}`,
           );
         } catch (e: any) {
-          vscode.window.showErrorMessage(`Cherry-pick failed: ${e.message}`);
+          if (!(await this._reportConflictStop("Cherry-pick", e))) {
+            vscode.window.showErrorMessage(`Cherry-pick failed: ${e.message}`);
+          }
         } finally {
           await this._refreshAfterMutation();
         }
@@ -1445,9 +1459,11 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
             `Cherry-picked ${picked} commits`,
           );
         } catch (e: any) {
-          vscode.window.showErrorMessage(
-            `Cherry-pick failed after ${picked}/${msg.hashes.length} commits: ${e.message}`,
-          );
+          if (!(await this._reportConflictStop("Cherry-pick", e))) {
+            vscode.window.showErrorMessage(
+              `Cherry-pick failed after ${picked}/${msg.hashes.length} commits: ${e.message}`,
+            );
+          }
         } finally {
           await this._refreshAfterMutation();
         }
@@ -1461,7 +1477,9 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
             `Reverted ${msg.hash.substring(0, 8)}`,
           );
         } catch (e: any) {
-          vscode.window.showErrorMessage(`Revert failed: ${e.message}`);
+          if (!(await this._reportConflictStop("Revert", e))) {
+            vscode.window.showErrorMessage(`Revert failed: ${e.message}`);
+          }
         } finally {
           await this._refreshAfterMutation();
         }
@@ -1472,7 +1490,9 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
           await this._gitService.revertCommits(msg.hashes);
           vscode.window.showInformationMessage(`Reverted ${msg.hashes.length} commits`);
         } catch (e: any) {
-          vscode.window.showErrorMessage(`Revert failed: ${e.message}`);
+          if (!(await this._reportConflictStop("Revert", e))) {
+            vscode.window.showErrorMessage(`Revert failed: ${e.message}`);
+          }
         } finally {
           await this._refreshAfterMutation();
         }

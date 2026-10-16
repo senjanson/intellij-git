@@ -11,9 +11,9 @@ function webviewStyles(view) {
   return {
     name: `styles-${view}`,
     setup(build) {
-      build.onLoad({ filter: /index\.tsx$/ }, (args) => ({
+      build.onLoad({ filter: /index\.tsx?$/ }, (args) => ({
         contents: fs.readFileSync(args.path, "utf-8"),
-        loader: "tsx",
+        loader: args.path.endsWith(".tsx") ? "tsx" : "ts",
         watchFiles: [source],
       }));
       build.onEnd((result) => {
@@ -84,18 +84,33 @@ const commitPanelWebviewConfig = {
   },
 };
 
+/** @type {import('esbuild').BuildOptions} */
+const mergeWebviewConfig = {
+  plugins: [webviewStyles("merge")],
+  entryPoints: ["src/webview/merge/index.ts"],
+  bundle: true,
+  outfile: "dist/webview/merge/index.js",
+  format: "iife",
+  platform: "browser",
+  target: "es2020",
+  sourcemap: !production,
+  minify: production,
+};
+
 async function main() {
   copyCodicons();
   if (watch) {
     const extCtx = await esbuild.context(extensionConfig);
     const webCtx1 = await esbuild.context(gitLogWebviewConfig);
     const webCtx2 = await esbuild.context(commitPanelWebviewConfig);
-    await Promise.all([extCtx.watch(), webCtx1.watch(), webCtx2.watch()]);
+    const webCtx3 = await esbuild.context(mergeWebviewConfig);
+    await Promise.all([extCtx.watch(), webCtx1.watch(), webCtx2.watch(), webCtx3.watch()]);
     console.log("[watch] Build started");
   } else {
     await esbuild.build(extensionConfig);
     await esbuild.build(gitLogWebviewConfig);
     await esbuild.build(commitPanelWebviewConfig);
+    await esbuild.build(mergeWebviewConfig);
     console.log("[build] Build complete");
   }
 }

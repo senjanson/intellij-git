@@ -128,8 +128,6 @@ let ignoredRequestId: number | null = null;
 let ignoredRefreshPending = false;
 const stagingRequests = new Map<number, { paths: string[]; shouldStage?: boolean }>();
 let closeCommitPopup: (() => void) | null = null;
-// Re-renders the open Conflicts dialog after each status snapshot.
-let refreshConflictsDialog: (() => void) | null = null;
 
 function requestIgnoredFiles(coalesce = false): void {
   if (coalesce && ignoredRequestId !== null) {
@@ -293,7 +291,6 @@ window.addEventListener("message", (event) => {
       }
       state.staged = msg.staged;
       state.unstaged = msg.unstaged;
-      refreshConflictsDialog?.();
       state.statusLoaded = true;
       state.statusLoading = false;
       state.statusError = null;
@@ -410,15 +407,6 @@ window.addEventListener("message", (event) => {
       if (!state.amend || state.amendCommit?.hash !== msg.hash) break;
       state.amendCommit = { hash: msg.hash, files: msg.files, error: msg.error };
       renderFileLists();
-      break;
-    case "conflict-context-loaded":
-      conflictContext = { context: msg.context, statuses: msg.statuses };
-      refreshConflictsDialog?.();
-      break;
-    case "show-conflicts-dialog":
-      // Git.ResolveConflicts from the editor or command palette.
-      selectToolWindowTab(null);
-      showConflictsDialog();
       break;
     case "commit-options-info":
       state.hasCommitHooks = !!msg.hasCommitHooks;
@@ -3777,162 +3765,10 @@ function showFileContextMenu(
 }
 
 /** MultipleFileMergeDialog data from the extension (GitDefaultMergeDialogCustomizer, GitMergeProvider). */
-let conflictContext: {
-  context: { description: string; yoursColumn: string; theirsColumn: string };
-  statuses: Array<{ path: string; yours: string; theirs: string }>;
-} | null = null;
-let conflictsGroupByDirectory = false;
-
-/**
- * IntelliJ's Conflicts dialog (MultipleFileMergeDialog, one-shot flow): the
- * operation description, a Name / Yours / Theirs table, Accept Yours,
- * Accept Theirs and Merge… for the selection, and "Group by directory".
- */
+/** IntelliJ's Conflicts dialog for these files (all conflicted files when omitted). */
 function showConflictsDialog(onlyPaths?: string[]): void {
   removeContextMenu();
-  document.getElementById("conflicts-dialog")?.remove();
-  conflictContext = null;
-  vscode.postMessage({ type: "fetch-conflict-context" });
-  const overlay = document.createElement("div");
-  overlay.className = "modal-overlay";
-  overlay.id = "conflicts-dialog";
-  overlay.innerHTML = `
-    <div class="modal-dialog conflicts-dialog" role="dialog" aria-labelledby="conflicts-title">
-      <div class="modal-header"><span id="conflicts-title">Conflicts</span><button class="modal-close" id="conflicts-close" aria-label="Close">×</button></div>
-      <div class="modal-body conflicts-body">
-        <div class="conflicts-description" id="conflicts-description">Loading merge details…</div>
-        <div class="conflicts-main">
-          <div class="conflicts-table" role="grid" aria-multiselectable="true">
-            <div class="conflicts-header" role="row" id="conflicts-header"></div>
-            <div class="conflicts-list" id="conflicts-list" role="rowgroup" tabindex="0"></div>
-          </div>
-          <div class="conflicts-actions">
-            <button class="modal-btn" id="conflicts-accept-yours" type="button">Accept Yours</button>
-            <button class="modal-btn" id="conflicts-accept-theirs" type="button">Accept Theirs</button>
-            <button class="modal-btn modal-btn-primary" id="conflicts-merge" type="button">Merge…</button>
-          </div>
-        </div>
-        <label class="conflicts-group-toggle"><input type="checkbox" id="conflicts-group" ${conflictsGroupByDirectory ? "checked" : ""}> Group by directory</label>
-      </div>
-      <div class="modal-footer"><button class="modal-btn modal-btn-primary" id="conflicts-done" type="button">Close</button></div>
-    </div>`;
-  document.body.appendChild(overlay);
-  const selected = new Set<string>();
-  let anchor: string | null = null;
-  const conflictPaths = () => {
-    const all = [...new Set([...state.staged, ...state.unstaged]
-      .filter((file) => file.status === "conflicted")
-      .map((file) => file.path))].sort((a, b) => a.localeCompare(b));
-    return onlyPaths ? all.filter((path) => onlyPaths.includes(path)) : all;
-  };
-  const close = () => {
-    overlay.remove();
-    refreshConflictsDialog = null;
-  };
-  const renderList = () => {
-    const paths = conflictPaths();
-    if (paths.length === 0) {
-      close();
-      return;
-    }
-    for (const path of [...selected]) if (!paths.includes(path)) selected.delete(path);
-    if (selected.size === 0) selected.add(paths[0]);
-    const description = overlay.querySelector<HTMLElement>("#conflicts-description");
-    if (description && conflictContext) description.textContent = conflictContext.context.description;
-    const header = overlay.querySelector<HTMLElement>("#conflicts-header");
-    if (header) {
-      header.innerHTML = `<span class="conflicts-col-name">Name</span><span class="conflicts-col-side">${escapeHtml(conflictContext?.context.yoursColumn ?? "Yours")}</span><span class="conflicts-col-side">${escapeHtml(conflictContext?.context.theirsColumn ?? "Theirs")}</span>`;
-    }
-    const statusOf = (path: string) => conflictContext?.statuses.find((status) => status.path === path);
-    const row = (path: string, grouped: boolean) => {
-      const name = path.split("/").pop() || path;
-      const dir = path.slice(0, path.length - name.length).replace(/\/$/, "");
-      const status = statusOf(path);
-      return `<div class="conflicts-row${selected.has(path) ? " selected" : ""}${grouped ? " grouped" : ""}" role="row" aria-selected="${selected.has(path)}" data-path="${escapeHtml(path)}">
-          <span class="conflicts-col-name"><span class="file-type-icon">${getCommitFileIcon(name)}</span><span class="conflicts-name">${escapeHtml(name)}</span>${dir && !grouped ? `<span class="conflicts-dir">${escapeHtml(dir)}</span>` : ""}</span>
-          <span class="conflicts-col-side">${escapeHtml(status?.yours ?? "")}</span>
-          <span class="conflicts-col-side">${escapeHtml(status?.theirs ?? "")}</span>
-        </div>`;
-    };
-    const list = overlay.querySelector<HTMLElement>("#conflicts-list")!;
-    if (conflictsGroupByDirectory) {
-      const groups = new Map<string, string[]>();
-      for (const path of paths) {
-        const dir = path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
-        groups.set(dir, [...(groups.get(dir) ?? []), path]);
-      }
-      list.innerHTML = [...groups.entries()]
-        .map(([dir, files]) => `<div class="conflicts-dir-row" role="row"><span class="codicon codicon-folder"></span>${escapeHtml(dir || "<project root>")}</div>${files.map((path) => row(path, true)).join("")}`)
-        .join("");
-    } else {
-      list.innerHTML = paths.map((path) => row(path, false)).join("");
-    }
-    list.querySelectorAll<HTMLElement>(".conflicts-row").forEach((element) => {
-      element.addEventListener("click", (event) => {
-        const path = element.dataset.path!;
-        if (event.shiftKey && anchor) {
-          const from = paths.indexOf(anchor);
-          const to = paths.indexOf(path);
-          selected.clear();
-          for (let i = Math.min(from, to); i <= Math.max(from, to); i++) selected.add(paths[i]);
-        } else if (event.metaKey || event.ctrlKey) {
-          if (selected.has(path)) selected.delete(path);
-          else selected.add(path);
-          anchor = path;
-        } else {
-          selected.clear();
-          selected.add(path);
-          anchor = path;
-        }
-        renderList();
-      });
-      element.addEventListener("dblclick", () => {
-        vscode.postMessage({ type: "merge-conflict", path: element.dataset.path! });
-      });
-    });
-    const disabled = selected.size === 0;
-    overlay.querySelectorAll<HTMLButtonElement>(".conflicts-actions button").forEach((button) => {
-      button.disabled = disabled;
-    });
-  };
-  refreshConflictsDialog = renderList;
-  overlay.querySelector("#conflicts-accept-yours")?.addEventListener("click", () => {
-    selected.forEach((path) => vscode.postMessage({ type: "accept-yours", path }));
-  });
-  overlay.querySelector("#conflicts-accept-theirs")?.addEventListener("click", () => {
-    selected.forEach((path) => vscode.postMessage({ type: "accept-theirs", path }));
-  });
-  // MultipleFileMergeDialog.showMergeDialog: every selected file, in order.
-  overlay.querySelector("#conflicts-merge")?.addEventListener("click", () => {
-    [...selected].sort((a, b) => a.localeCompare(b)).forEach((path) => vscode.postMessage({ type: "merge-conflict", path }));
-  });
-  overlay.querySelector("#conflicts-group")?.addEventListener("change", (event) => {
-    conflictsGroupByDirectory = (event.target as HTMLInputElement).checked;
-    renderList();
-  });
-  overlay.querySelector("#conflicts-list")?.addEventListener("keydown", (event) => {
-    const keyboard = event as KeyboardEvent;
-    const paths = conflictPaths();
-    if (keyboard.key === "ArrowDown" || keyboard.key === "ArrowUp") {
-      keyboard.preventDefault();
-      const current = paths.indexOf(anchor ?? [...selected][0] ?? paths[0]);
-      const next = paths[Math.max(0, Math.min(paths.length - 1, current + (keyboard.key === "ArrowDown" ? 1 : -1)))];
-      if (!keyboard.shiftKey) selected.clear();
-      selected.add(next);
-      anchor = next;
-      renderList();
-    } else if (keyboard.key === "Enter") {
-      keyboard.preventDefault();
-      (overlay.querySelector("#conflicts-merge") as HTMLButtonElement | null)?.click();
-    }
-  });
-  overlay.querySelector("#conflicts-close")?.addEventListener("click", close);
-  overlay.querySelector("#conflicts-done")?.addEventListener("click", close);
-  overlay.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") close();
-  });
-  renderList();
-  overlay.querySelector<HTMLElement>("#conflicts-list")?.focus();
+  vscode.postMessage({ type: "resolve-conflicts", paths: onlyPaths });
 }
 
 type MenuItem =

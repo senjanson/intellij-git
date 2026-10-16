@@ -513,7 +513,29 @@ describe("GitLogPanelProvider", () => {
       "Cherry-pick failed: conflict",
     );
     expect(gitService.getLog).toHaveBeenCalledTimes(1);
-    expect(gitService.getOperationState).toHaveBeenCalledTimes(1);
+    // Once to tell a conflict stop from a failure, once for the refresh.
+    expect(gitService.getOperationState).toHaveBeenCalledTimes(2);
+  });
+
+  it("cherry-pick 停在冲突时打开冲突流程而不是报失败（GitApplyChangesProcess）", async () => {
+    const { GitLogPanelProvider } = await import("../providers/GitLogPanelProvider");
+    const sequencer = await import("../providers/sequencerNotifications");
+    const opener = vi.fn();
+    sequencer.setConflictsDialogOpener(opener);
+    const gitService = createGitService();
+    gitService.cherryPick.mockRejectedValueOnce(new Error("conflict"));
+    gitService.getOperationState.mockReturnValue({ type: "cherry-pick" });
+    (gitService as any).getConflictFiles = vi.fn().mockResolvedValue([{ path: "a.txt", status: "conflicted", staged: false }]);
+    showWarningMessage.mockResolvedValueOnce(undefined);
+    const provider = new GitLogPanelProvider({ fsPath: "/extension" } as any, gitService);
+
+    await (provider as any)._handleMessage({ type: "cherry-pick", hash: "1234567890" });
+
+    expect(showErrorMessage).not.toHaveBeenCalledWith("Cherry-pick failed: conflict");
+    expect(showWarningMessage).toHaveBeenCalledWith("Cherry-pick was performed with conflicts", expect.anything(), expect.anything());
+    expect(opener).toHaveBeenCalledWith(gitService, "Cherry-pick");
+    sequencer.setConflictsDialogOpener(undefined);
+    gitService.getOperationState.mockReturnValue({ type: "none" });
   });
 
   it("非当前分支 Push 被拒后只重置消息指定的本地分支", async () => {

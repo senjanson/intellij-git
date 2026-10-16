@@ -79,6 +79,23 @@ export function literalPathspecs(paths: string[]): string[] {
   return paths.map((filePath) => `:(literal)${filePath}`);
 }
 
+/** GitMergeUtil.loadMergeData: the versions of a conflicted file (null = missing). */
+export interface MergeRevisions {
+  base: Buffer | null;
+  yours: Buffer | null;
+  theirs: Buffer | null;
+  conflictType: "DEFAULT" | "ADDED_ADDED" | "MODIFIED_DELETED" | "DELETED_MODIFIED";
+  /** A symlink or submodule version: no text merge, only Accept Yours / Theirs. */
+  special: boolean;
+  /** The operation and the unmerged index entries the versions were read from. */
+  stamp: string;
+}
+
+/** GitMergeUtil.hasMergeConflictMarkers: all of Git's three markers occur. */
+export function hasMergeConflictMarkers(content: Buffer): boolean {
+  return ["<<<<<<<", "\n=======", "\n>>>>>>>"].every((marker) => content.includes(marker));
+}
+
 /**
  * A path as Git prints it outside -z: names with control characters, `"` or
  * `\` come quoted with C escapes (octal bytes for the rest).
@@ -2136,6 +2153,10 @@ export class GitService {
     return this.git(args);
   }
 
+  async revertContinue(): Promise<void> {
+    await this.git(["revert", "--continue"]);
+  }
+
   async revertAbort(): Promise<void> {
     await this.git(["revert", "--abort"]);
   }
@@ -2298,8 +2319,8 @@ export class GitService {
    * The unmerged index entries (mode, blob, stage) of a file. They identify a
    * conflict: once it is resolved, aborted or replaced they change.
    */
-  async getUnmergedEntries(filePath: string): Promise<string> {
-    const output = await this.git(["ls-files", "-u", "-z", "--", ...literalPathspecs([filePath])]);
+  async getUnmergedEntries(filePath: string, env?: Record<string, string>): Promise<string> {
+    const output = await this.git(["ls-files", "-u", "-z", "--", ...literalPathspecs([filePath])], undefined, env);
     return output.split("\0").filter(Boolean).sort().join("\n");
   }
 
@@ -2318,31 +2339,232 @@ export class GitService {
     return this.getOperationState().type === "rebase";
   }
 
-  async acceptTheirs(filePath: string): Promise<void> {
-    await this._acceptConflictSide(filePath, this.isConflictSidesReversed() ? 2 : 3);
+  /** `stamp`: accept only while the file is still in that conflict (see {@link getConflictStamp}). */
+  async acceptTheirs(filePath: string, stamp?: string): Promise<void> {
+    await this._acceptConflictSide(filePath, this.isConflictSidesReversed() ? 2 : 3, stamp);
   }
 
-  async acceptYours(filePath: string): Promise<void> {
-    await this._acceptConflictSide(filePath, this.isConflictSidesReversed() ? 3 : 2);
+  async acceptYours(filePath: string, stamp?: string): Promise<void> {
+    await this._acceptConflictSide(filePath, this.isConflictSidesReversed() ? 3 : 2, stamp);
   }
 
   /**
    * IntelliJ GitMergeUtil.acceptOneVersion + markConflictResolved: check out
    * the chosen stage, or remove the file when that side deleted it.
    */
-  private async _acceptConflictSide(filePath: string, stage: 2 | 3): Promise<void> {
-    const entries = await this.getUnmergedEntries(filePath);
+  private async _acceptConflictSide(filePath: string, stage: 2 | 3, stamp?: string): Promise<void> {
+    await this._withIndexLock(async (env) => {
+      if (stamp !== undefined) await this.assertConflictUnchanged(filePath, stamp, env);
+      await this._acceptConflictSideLocked(filePath, stage, env);
+    });
+  }
+
+  private async _acceptConflictSideLocked(filePath: string, stage: 2 | 3, env: Record<string, string>): Promise<void> {
+    const entries = await this.getUnmergedEntries(filePath, env);
     if (!entries) throw new Error(`${filePath} has no unresolved conflict`);
-    const stages = new Set(
-      entries.split("\n").map((entry) => entry.split("\t")[0].split(" ")[2]),
+    const stages = new Map(
+      entries.split("\n").map((entry) => {
+        const [mode, oid, entryStage] = entry.split("\t")[0].split(" ");
+        return [entryStage, { mode, oid }] as const;
+      }),
     );
     const pathspec = literalPathspecs([filePath]);
-    if (stages.has(String(stage))) {
-      await this.git(["checkout", stage === 2 ? "--ours" : "--theirs", "--", ...pathspec]);
-      await this.git(["add", "--", ...pathspec]);
+    const chosen = stages.get(String(stage));
+    if (chosen?.mode === "160000") {
+      // A submodule: record the chosen commit (checkout --ours/--theirs cannot).
+      await this.git(["update-index", "--cacheinfo", `160000,${chosen.oid},${filePath}`], undefined, env);
+    } else if (chosen) {
+      await this.git(["checkout", stage === 2 ? "--ours" : "--theirs", "--", ...pathspec], undefined, env);
+      await this.git(["add", "--", ...pathspec], undefined, env);
     } else {
-      await this.git(["rm", "--quiet", "--force", "--", ...pathspec]);
+      await this.git(["rm", "--quiet", "--force", "--", ...pathspec], undefined, env);
     }
+  }
+
+  /**
+   * Runs `task` holding Git's own index lock, the way Git commands change the
+   * index: Git commands of the task work on a copy (GIT_INDEX_FILE in `env`)
+   * that replaces the index at the end. Meanwhile no other Git command can
+   * change the index or the conflicted files (an abort fails with
+   * "index.lock exists"), so a check made in the task stays true while the
+   * task writes.
+   */
+  private async _withIndexLock<T>(task: (env: Record<string, string>) => Promise<T>): Promise<T> {
+    const gitDir = resolveGitDir(this._workspaceRoot);
+    const indexPath = path.join(gitDir, "index");
+    const lockPath = `${indexPath}.lock`;
+    let lock: fs.promises.FileHandle | undefined;
+    try {
+      lock = await fs.promises.open(lockPath, "wx");
+    } catch (error: any) {
+      if (error?.code === "EEXIST") {
+        throw new Error("Another Git process is using this repository (index.lock exists). Try again when it has finished.");
+      }
+      throw error;
+    }
+    const copy = path.join(gitDir, `index.intellij-merge-${process.pid}-${Date.now()}`);
+    let committed = false;
+    try {
+      // A repository without an index file has nothing to copy; Git creates one if the task needs it.
+      let hadIndex = true;
+      await fs.promises.copyFile(indexPath, copy).catch((error) => {
+        if (error?.code !== "ENOENT") throw error;
+        hadIndex = false;
+      });
+      const result = await task({ GIT_INDEX_FILE: copy });
+      // The index is replaced, or the whole call fails: a result counts as saved only then.
+      const updated = await fs.promises.readFile(copy).catch((error) => {
+        if (hadIndex || error?.code !== "ENOENT") throw error;
+        return undefined;
+      });
+      if (updated) {
+        await lock.writeFile(updated);
+        await lock.close();
+        lock = undefined;
+        await fs.promises.rename(lockPath, indexPath);
+        committed = true;
+      }
+      return result;
+    } finally {
+      await lock?.close().catch(() => undefined);
+      if (!committed) await fs.promises.unlink(lockPath).catch(() => undefined);
+      await fs.promises.unlink(copy).catch(() => undefined);
+    }
+  }
+
+  /**
+   * GitMergeUtil.loadMergeData: base, yours and theirs of a conflicted file
+   * (yours and theirs swapped during a rebase). A missing version is null.
+   */
+  async loadMergeRevisions(filePath: string): Promise<MergeRevisions> {
+    const reversed = this.isConflictSidesReversed();
+    const entries = await this.getUnmergedEntries(filePath);
+    const stamp = await this.getConflictStamp(filePath, undefined, entries);
+    const blobs = new Map<string, { mode: string; oid: string }>();
+    for (const entry of entries.split("\n").filter(Boolean)) {
+      const [mode, oid, stage] = entry.split("\t")[0].split(" ");
+      blobs.set(stage, { mode, oid });
+    }
+    if (blobs.size === 0) throw new Error(`${filePath} has no unresolved conflict`);
+    // Symlinks (120000) and submodules (160000) are not merged as text.
+    const special = [...blobs.values()].some(({ mode }) => mode === "120000" || mode === "160000");
+    const read = async (stage: string) => {
+      const blob = blobs.get(stage);
+      if (!blob) return null;
+      return blob.mode === "160000" ? Buffer.from(`Subproject commit ${blob.oid}\n`) : this._readBlob(blob.oid);
+    };
+    let base = await read("1");
+    const ours = await read("2");
+    const theirs = await read("3");
+    const hasBase = base !== null;
+    if (base === null && !special) {
+      // Added-added: the working tree file, with Git's conflict markers.
+      base = await fs.promises.readFile(await this._worktreePath(filePath)).catch(() => null);
+    } else if (base !== null && !special && hasMergeConflictMarkers(base)) {
+      // A recursive/ort virtual base still has markers: use the merge base.
+      const mergeBase = await this._conflictMergeBase();
+      if (mergeBase) {
+        const entry = await this._treeEntry(mergeBase, filePath).catch(() => undefined);
+        if (entry && entry.mode !== "160000") base = await this._readBlob(entry.oid).catch(() => base);
+      }
+    }
+    const yours = reversed ? theirs : ours;
+    const theirsSide = reversed ? ours : theirs;
+    let conflictType: MergeRevisions["conflictType"] = "DEFAULT";
+    if (hasBase && ours && theirs) conflictType = "DEFAULT";
+    else if (ours && theirs) conflictType = "ADDED_ADDED";
+    else if (hasBase && ours) conflictType = reversed ? "DELETED_MODIFIED" : "MODIFIED_DELETED";
+    else if (hasBase && theirs) conflictType = reversed ? "MODIFIED_DELETED" : "DELETED_MODIFIED";
+    return { base, yours, theirs: theirsSide, conflictType, special, stamp };
+  }
+
+  /**
+   * Identifies a conflict: the running operation (its kind, HEAD, and the
+   * marker file Git wrote when it stopped, so two runs of the same merge
+   * differ) and the file's unmerged index entries.
+   */
+  async getConflictStamp(filePath: string, env?: Record<string, string>, entries?: string): Promise<string> {
+    const gitDir = resolveGitDir(this._workspaceRoot);
+    const markers: string[] = [];
+    for (const name of ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "rebase-merge/stopped-sha", "rebase-apply/original-commit"]) {
+      try {
+        const file = path.join(gitDir, name);
+        const stat = fs.statSync(file);
+        markers.push(`${name}:${fs.readFileSync(file, "utf-8").trim()}:${stat.ino}:${stat.mtimeMs}`);
+      } catch {
+        // not written by this operation
+      }
+    }
+    const head = (await this.gitAllowNonZero(["rev-parse", "--verify", "-q", "HEAD"]).catch(() => "")).trim();
+    entries ??= await this.getUnmergedEntries(filePath, env);
+    return [this.getOperationState().type, `HEAD:${head}`, ...markers, entries].join("\n");
+  }
+
+  /**
+   * A merge result applies only to the conflict it was made for: the file
+   * must still be unmerged with the same versions, in the same operation.
+   */
+  async assertConflictUnchanged(filePath: string, stamp: string, env?: Record<string, string>): Promise<void> {
+    if ((await this.getConflictStamp(filePath, env)) !== stamp) {
+      throw new Error(`${filePath} is no longer in the conflict that was being merged. Reload the conflicts and try again.`);
+    }
+  }
+
+  /** GitMergeUtil.findOriginalRevisionNumber: merge base of HEAD and the merged revision. */
+  private async _conflictMergeBase(): Promise<string | undefined> {
+    const gitDir = resolveGitDir(this._workspaceRoot);
+    let merged = (await this._resolveRef("MERGE_HEAD")) ?? (await this._resolveRef("CHERRY_PICK_HEAD"));
+    for (const file of ["rebase-apply/original-commit", "rebase-merge/stopped-sha"]) {
+      if (merged) break;
+      try {
+        const revision = fs.readFileSync(path.join(gitDir, file), "utf-8").trim();
+        if (revision) merged = await this._resolveRef(revision);
+      } catch {
+        // not this backend
+      }
+    }
+    if (!merged) return undefined;
+    const mergeBase = (await this.gitAllowNonZero(["merge-base", "HEAD", merged]).catch(() => "")).trim();
+    return mergeBase || undefined;
+  }
+
+  private async _readBlob(oid: string): Promise<Buffer> {
+    const { stdout } = await execFileAsync("git", ["cat-file", "blob", oid], {
+      cwd: this._workspaceRoot,
+      maxBuffer: MAX_BUFFER,
+      encoding: "buffer",
+    }) as unknown as { stdout: Buffer };
+    return stdout;
+  }
+
+  /**
+   * MergeProvider.conflictResolvedForFile with the merged content: write it
+   * and `git add` the file, or `git rm` it when `content` is null (the
+   * accepted side deleted the file, GitMergeUtil.markConflictResolved).
+   */
+  async markConflictResolvedWithContent(filePath: string, content: Buffer | null, stamp?: string): Promise<void> {
+    await this._withIndexLock(async (env) => {
+      if (stamp !== undefined) await this.assertConflictUnchanged(filePath, stamp, env);
+      await this._markConflictResolvedLocked(filePath, content, env);
+    });
+  }
+
+  private async _markConflictResolvedLocked(filePath: string, content: Buffer | null, env: Record<string, string>): Promise<void> {
+    const pathspec = literalPathspecs([filePath]);
+    if (content === null) {
+      await this.git(["rm", "--quiet", "--force", "--ignore-unmatch", "--", ...pathspec], undefined, env);
+      return;
+    }
+    const target = await this._worktreePath(filePath);
+    await fs.promises.mkdir(path.dirname(target), { recursive: true });
+    // Never write through a symlink (its target may be outside the repository).
+    const existing = await fs.promises.lstat(target).catch(() => undefined);
+    if (existing && !existing.isFile()) {
+      if (!existing.isSymbolicLink()) throw new Error(`${filePath} is not a regular file`);
+      await fs.promises.unlink(target);
+    }
+    await fs.promises.writeFile(target, content);
+    await this.git(["add", "--force", "--", ...pathspec], undefined, env);
   }
 
   // ── Compare two commits ──

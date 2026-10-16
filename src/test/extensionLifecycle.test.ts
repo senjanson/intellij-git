@@ -47,6 +47,7 @@ vi.mock("../providers/CommitPanelProvider", () => ({
     static viewType = "commit";
     refresh = mocks.refreshCommit;
     setPushDialogOpener() {}
+    setMergeHandlers() {}
   },
 }));
 vi.mock("../providers/BlameDecorationProvider", () => ({
@@ -67,6 +68,7 @@ vi.mock("vscode", () => {
       workspaceFolders: [{ uri: { fsPath: "/repo" } }],
       getWorkspaceFolder: (uri: any) => uri.fsPath?.startsWith("/repo/") ? { uri: { fsPath: "/repo" } } : undefined,
       registerTextDocumentContentProvider: disposable,
+      onDidCloseTextDocument: disposable,
       onDidChangeWorkspaceFolders: disposable,
       getConfiguration: () => ({ get: () => false }),
       createFileSystemWatcher: () => ({ ...disposable(), onDidChange() {}, onDidCreate() {}, onDidDelete() {} }),

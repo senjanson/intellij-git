@@ -11,23 +11,15 @@ import { confirmStashClear, confirmStashDrop, stashWithOptions, unstashWithOptio
 import { getNonce } from "../utils/nonce";
 import { WebviewToExtensionMessage, ExtensionToWebviewMessage } from "../types";
 
-/**
- * Result file of a merge editor tab. Its input type (TabInputTextMerge) is
- * still a proposed API, but the object carries base/input1/input2/result.
- */
-function mergeResultOf(tab: vscode.Tab | undefined): vscode.Uri | undefined {
-  const input = tab?.input as { input1?: unknown; result?: unknown } | undefined;
-  return input?.input1 && input.result instanceof vscode.Uri ? input.result : undefined;
-}
-
 export class CommitPanelProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = "intellijGit.commitPanel";
   private _view?: vscode.WebviewView;
   /** The webview has loaded its script and asked for state. */
   private _webviewReady = false;
-  /** A Conflicts dialog requested before the webview was ready. */
-  /** The repository whose Conflicts dialog waits for the webview (null: the active one). */
-  private _pendingConflictsDialog: GitService | null | undefined;
+  private _mergeHandlers?: {
+    showConflicts(service: GitService, files?: string[]): Promise<void>;
+    showMergeWindow(service: GitService, filePath: string): Promise<void>;
+  };
   /** A repository shown instead of the active one (see _runWithResolvedGitService). */
   private _pinnedService: { service: GitService; activeRoot: string } | undefined;
   private _shelfManager?: ShelfManager;
@@ -61,19 +53,15 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
     this._openPushDialog = opener;
   }
 
+  /** The Conflicts dialog and the merge window (src/providers/MergeConflictsPanels.ts). */
+  setMergeHandlers(handlers: NonNullable<CommitPanelProvider["_mergeHandlers"]>): void {
+    this._mergeHandlers = handlers;
+  }
+
   /** IntelliJ Git.ResolveConflicts: the Conflicts dialog (MultipleFileMergeDialog). */
-  async showConflictsDialog(service?: GitService): Promise<void> {
-    await vscode.commands.executeCommand(`${CommitPanelProvider.viewType}.focus`);
-    if (!this._webviewReady) {
-      // Focusing creates the webview; messages posted before it loads are lost.
-      this._pendingConflictsDialog = service ?? null;
-      return;
-    }
-    // The operation's repository, which may differ from the active editor's.
+  async showConflictsDialog(service?: GitService, files?: string[]): Promise<void> {
     await this._runWithResolvedGitService(async () => {
-      // The dialog lists the conflicted files of the latest status snapshot.
-      await this._refreshState();
-      this._postMessage({ type: "show-conflicts-dialog" });
+      await this._mergeHandlers?.showConflicts(this._gitService, files);
     }, service);
   }
 
@@ -224,7 +212,6 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       if (this._view !== webviewView) return;
       this._view = undefined;
       this._webviewReady = false;
-      this._disposeMergeWatchers();
     });
   }
 
@@ -269,14 +256,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       case "webview-ready":
       case "fetch-status":
         await this._enqueueGitOp(() => this._loadStatus());
-        if (msg.type === "webview-ready") {
-          this._webviewReady = true;
-          const pending = this._pendingConflictsDialog;
-          if (pending !== undefined) {
-            this._pendingConflictsDialog = undefined;
-            void this.showConflictsDialog(pending ?? undefined);
-          }
-        }
+        if (msg.type === "webview-ready") this._webviewReady = true;
         break;
 
       case "refresh":
@@ -1193,7 +1173,13 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       }
 
       case "merge-conflict":
-        await this._openMergeEditor(msg.path);
+        // GitChangesViewNodeAction.handleDoubleClick: the merge window for one file.
+        await this._mergeHandlers?.showMergeWindow(this._gitService, msg.path);
+        await this._refreshState();
+        break;
+
+      case "resolve-conflicts":
+        await this._mergeHandlers?.showConflicts(this._gitService, msg.paths);
         break;
 
       case "stash-with-options":
@@ -1216,17 +1202,6 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         });
         break;
 
-      case "fetch-conflict-context":
-        try {
-          const [context, statuses] = await Promise.all([
-            this._gitService.getMergeConflictContext(),
-            this._gitService.getConflictSideStatuses(),
-          ]);
-          this._postMessage({ type: "conflict-context-loaded", context, statuses });
-        } catch {
-          // The dialog keeps its plain file list.
-        }
-        break;
 
       case "stage-without-content":
         await this._enqueueGitOp(async () => {
@@ -1552,163 +1527,6 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         break;
       }
     }
-  }
-
-  private readonly _mergeWatchers = new Map<string, vscode.Disposable>();
-  /** Merge editors opened by "Merge…", keyed by the result file path. */
-  private readonly _mergeSessions = new Map<string, { service: GitService; filePath: string; conflict: string; result: vscode.Uri }>();
-  private _mergeTabsListener?: vscode.Disposable;
-
-  /**
-   * IntelliJ "Merge…": a 3-way merge of yours / base / theirs in VS Code's
-   * merge editor. Like IntelliJ's Apply (and VS Code Git's Complete Merge),
-   * only an explicit "Apply" marks the file resolved: the merge editor saves
-   * unhandled conflicts as the base text, so a plain save proves nothing.
-   */
-  private async _openMergeEditor(filePath: string): Promise<void> {
-    const service = this._gitService;
-    const context = this._gitServiceContext.getStore() ?? {
-      service,
-      view: this._view,
-      generation: this._repositoryGeneration,
-    };
-    const root = service.workspaceRoot;
-    const output = vscode.Uri.file(path.join(root, filePath));
-    const stage = (n: 1 | 2 | 3) =>
-      GitFileContentProvider.createUri(filePath, `__stage${n}__`, root);
-    let conflict: string;
-    let markerSize: number;
-    try {
-      // Applying belongs to this conflict only: an aborted or restarted
-      // operation leaves different (or no) unmerged entries for the file.
-      conflict = await service.getUnmergedEntries(filePath);
-      markerSize = await service.getConflictMarkerSize(filePath);
-    } catch {
-      conflict = "";
-      markerSize = 7;
-    }
-    // IntelliJ GitDefaultMergeDialogCustomizer titles; during a rebase the
-    // replayed commit (stage 3) is "Yours" and goes on the left.
-    const titles = await service.getMergeConflictContext().catch(() => null);
-    const reversed = titles?.reversed ?? service.isConflictSidesReversed();
-    const yours = { uri: stage(reversed ? 3 : 2), title: titles?.yoursTitle ?? "Your version", description: filePath };
-    const theirs = { uri: stage(reversed ? 2 : 3), title: titles?.theirsTitle ?? "Changes from server", description: filePath };
-    let mergeEditorOpened = true;
-    try {
-      await vscode.commands.executeCommand("_open.mergeEditor", {
-        base: stage(1),
-        input1: yours,
-        input2: theirs,
-        output,
-      });
-    } catch {
-      mergeEditorOpened = false;
-    }
-    if (mergeEditorOpened) {
-      if (conflict) {
-        this._mergeSessions.set(output.fsPath, { service, filePath, conflict, result: output });
-        this._syncMergeSessions();
-      }
-      return;
-    }
-    // Hosts without the merge editor: edit the conflict markers directly;
-    // saving them away marks the file resolved.
-    await vscode.commands.executeCommand("vscode.open", output);
-
-    const key = `${root}\0${filePath}`;
-    this._mergeWatchers.get(key)?.dispose();
-    this._mergeWatchers.delete(key);
-    if (!conflict) return;
-    const markers = new RegExp(`^(?:<{${markerSize}}|>{${markerSize}})(?: |\r?$)`, "m");
-    const dispose = () => {
-      watcher.dispose();
-      if (this._mergeWatchers.get(key) === watcher) this._mergeWatchers.delete(key);
-    };
-    const watcher = vscode.workspace.onDidSaveTextDocument(async (document) => {
-      if (document.uri.fsPath !== output.fsPath) return;
-      if (markers.test(document.getText())) return;
-      dispose();
-      await this._gitServiceContext.run(context, () =>
-        this._enqueueGitOp(async () => {
-          try {
-            // Checked right before staging, after any queued operation ran.
-            if ((await service.getUnmergedEntries(filePath)) === conflict) {
-              await service.stageFiles([filePath]);
-            }
-          } catch (e: any) {
-            vscode.window.showErrorMessage(`Failed to mark ${filePath} as resolved: ${e?.message ?? e}`);
-          } finally {
-            await this._refreshState();
-          }
-        }),
-      );
-    });
-    this._mergeWatchers.set(key, watcher);
-  }
-
-  private _disposeMergeWatchers(): void {
-    for (const watcher of this._mergeWatchers.values()) watcher.dispose();
-    this._mergeWatchers.clear();
-  }
-
-  /**
-   * "Apply" in the merge editor title (IntelliJ's merge dialog Apply): the
-   * merge editor completes the merge, asking first about unhandled
-   * conflicts, then the file is staged if it is still the same conflict.
-   */
-  async applyMergeResult(resource?: unknown): Promise<void> {
-    // The editor title passes the result file; the palette uses the active tab.
-    const resultUri = resource instanceof vscode.Uri
-      ? resource
-      : mergeResultOf(vscode.window.tabGroups.activeTabGroup.activeTab);
-    if (!resultUri) return;
-    const session = this._mergeSessions.get(resultUri.fsPath);
-    if (!session) return;
-    const result = await vscode.commands.executeCommand<{ successful?: boolean } | undefined>("mergeEditor.acceptMerge");
-    if (!result?.successful) return;
-    this._mergeSessions.delete(resultUri.fsPath);
-    this._syncMergeSessions();
-    const { service, filePath, conflict } = session;
-    // Refresh the view only while it still shows this repository.
-    const context = {
-      service,
-      view: this._displayedRoot === service.workspaceRoot ? this._view : undefined,
-      generation: this._repositoryGeneration,
-    };
-    await this._gitServiceContext.run(context, () =>
-      this._enqueueGitOp(async () => {
-        try {
-          if ((await service.getUnmergedEntries(filePath)) === conflict) {
-            await service.stageFiles([filePath]);
-          }
-        } catch (e: any) {
-          vscode.window.showErrorMessage(`Failed to mark ${filePath} as resolved: ${e?.message ?? e}`);
-        } finally {
-          await this._refreshState();
-        }
-      }),
-    );
-  }
-
-  /** Updates the Apply button; a closed merge editor ends its session. */
-  private _syncMergeSessions(): void {
-    if (this._mergeSessions.size > 0 && !this._mergeTabsListener) {
-      this._mergeTabsListener = vscode.window.tabGroups.onDidChangeTabs((event) => {
-        const closed = event.closed.flatMap((tab) => mergeResultOf(tab) ?? []);
-        if (closed.length === 0) return;
-        for (const result of closed) this._mergeSessions.delete(result.fsPath);
-        this._syncMergeSessions();
-      });
-    } else if (this._mergeSessions.size === 0) {
-      this._mergeTabsListener?.dispose();
-      this._mergeTabsListener = undefined;
-    }
-    // The merge editor's `mergeEditorResultUri` context key holds the URI string.
-    void vscode.commands.executeCommand(
-      "setContext",
-      "intellijGit.mergeResults",
-      [...this._mergeSessions.values()].flatMap((session) => [session.result.toString(), session.result.fsPath]),
-    );
   }
 
   private async _loadFileDiff(

@@ -70,7 +70,7 @@ describe("editor and workbench integration (IntelliJ Git.ContextMenu, keymap, ti
         expect.objectContaining({ submenu: "intellijGit.gitMenu", when: "resourceScheme == file && workspaceFolderCount > 0" }),
       ]);
     }
-    expect(menus["editor/title"].some((entry) => entry.command === "intellijGit.toggleBlame")).toBe(false);
+    expect((menus["editor/title"] ?? []).some((entry) => entry.command === "intellijGit.toggleBlame")).toBe(false);
   });
 
   it("orders the Git submenu like Git.FileActions followed by GitRepositoryActions", () => {
