@@ -205,7 +205,7 @@ describe("rollback and initial repository state", () => {
 
   it("captures binary content and rename source paths in shelves and propagates failure", async () => {
     mockStatus([{ path: "new.bin", oldPath: "old.bin", status: "renamed" }]);
-    const git = vi.spyOn(service, "git").mockRejectedValue(new Error("diff failed"));
+    const git = vi.spyOn(service, "gitBuffer").mockRejectedValue(new Error("diff failed"));
     await expect(service.getShelfPatch("new.bin")).rejects.toThrow("diff failed");
     expect(git).toHaveBeenCalledWith(["diff", "--binary", "HEAD", "--", ":(literal)new.bin", ":(literal)old.bin"]);
   });
@@ -256,7 +256,7 @@ describe("blame and repository metadata", () => {
     const record = (hash: string, line: number, author: string) => `${hash} ${line} ${line} 1\nauthor ${author}\nauthor-time 100\nsummary ${author} subject\n\tcontent\n`;
     const git = vi.spyOn(service, "git").mockResolvedValue(record("a".repeat(40), 1, "Alice") + record("b".repeat(40), 2, "Bob") + record("a".repeat(40), 3, "Alice"));
     expect((await service.getBlame("file.txt")).map((line) => line.authorName)).toEqual(["Alice", "Bob", "Alice"]);
-    expect(git).toHaveBeenCalledWith(["blame", "--line-porcelain", "--encoding=UTF-8", "--", "file.txt"]);
+    expect(git).toHaveBeenCalledWith(["blame", "--porcelain", "--encoding=UTF-8", "--", "file.txt"]);
   });
 
   it("annotates the editor buffer through stdin and a past revision by name", async () => {
@@ -264,11 +264,11 @@ describe("blame and repository metadata", () => {
     const git = vi.spyOn(service, "git").mockResolvedValue("");
     await service.getBlame("file.txt", { contents: "edited\n" });
     expect(input).toHaveBeenCalledWith(
-      ["blame", "--line-porcelain", "--encoding=UTF-8", "--contents", "-", "--", "file.txt"],
+      ["blame", "--porcelain", "--encoding=UTF-8", "--contents", "-", "--", "file.txt"],
       "edited\n",
     );
     await service.getBlame("file.txt", { revision: "abc1234" });
-    expect(git).toHaveBeenCalledWith(["blame", "--line-porcelain", "--encoding=UTF-8", "abc1234", "--", "file.txt"]);
+    expect(git).toHaveBeenCalledWith(["blame", "--porcelain", "--encoding=UTF-8", "abc1234", "--", "file.txt"]);
   });
 
   it("preserves trailing spaces in linked Git and common-directory paths", () => {
@@ -285,10 +285,13 @@ describe("blame and repository metadata", () => {
   });
 
   it("quotes the interactive editor path and removes helper files on failure", async () => {
-    const git = vi.spyOn(service, "git").mockRejectedValue(new Error("rebase failed"));
+    // D22-A I3: the entries are checked against `git rev-list` first (the commits are still those).
+    const git = vi.spyOn(service, "git").mockImplementation(async (args: string[]) =>
+      args[0] === "rev-list" ? `${"a".repeat(40)}\n` : Promise.reject(new Error("rebase failed")));
     await expect(service.executeInteractiveRebase("HEAD~2", [{ action: "pick", hash: "a".repeat(40) }])).rejects.toThrow("rebase failed");
-    expect(git.mock.calls[0][2]?.GIT_SEQUENCE_EDITOR).toMatch(/^\. '/);
-    expect(git.mock.calls[0][2]?.GIT_SEQUENCE_EDITOR).toContain("'\\''");
+    const rebase = git.mock.calls.find((call) => call[0][0] === "rebase")!;
+    expect(rebase[2]?.GIT_SEQUENCE_EDITOR).toMatch(/^\. '/);
+    expect(rebase[2]?.GIT_SEQUENCE_EDITOR).toContain("'\\''");
     expect(fs.readdirSync(path.join(tempRoot, ".git"))).toEqual([]);
   });
 });
@@ -296,15 +299,20 @@ describe("blame and repository metadata", () => {
 describe("stash identity and sequencing", () => {
   const stash = (hash: string, index: number) => ({ hash, index, ref: `stash@{${index}}`, message: hash, date: "" });
 
+  // D20: a stash known by its commit is dropped as stash@{n} looked up again right before the
+  // drop, and the "Dropped … (<hash>)" output is checked (savedStash.dropStash).
+  const listed = (hash: string, index: number) => `stash@{${index}}\x1f${hash}\x1fOn main: ${hash}\n`;
   it("re-resolves changed indexes by hash and refuses a disappeared selection", async () => {
-    vi.spyOn(service, "stashList").mockResolvedValue([stash("wanted", 2)]);
-    const git = vi.spyOn(service, "git").mockResolvedValue("");
-    await service.stashDrop(0, "wanted");
-    expect(git).toHaveBeenCalledWith(["stash", "drop", "stash@{2}"]);
+    vi.spyOn(service, "stashList").mockResolvedValue([stash("aaaaaaa1", 2)]);
+    const git = vi.spyOn(service, "git").mockImplementation(async (args: string[]) =>
+      args[1] === "list" ? listed("aaaaaaa1", 2) : args[1] === "drop" ? "Dropped stash@{2} (aaaaaaa1)\n" : "");
+    await service.stashDrop(0, "aaaaaaa1");
+    expect(git).toHaveBeenCalledWith(["stash", "drop", "stash@{2}"], undefined, { LC_ALL: "C" });
+    git.mockClear();
     await expect(service.stashPop(0, "gone")).rejects.toThrow("no longer exists");
-    expect(git).toHaveBeenCalledTimes(1);
-    await service.stashApply(0, "wanted");
-    expect(git).toHaveBeenLastCalledWith(["stash", "apply", "wanted"]);
+    expect(git).not.toHaveBeenCalled();
+    await service.stashApply(0, "aaaaaaa1");
+    expect(git).toHaveBeenLastCalledWith(["stash", "apply", "aaaaaaa1"]);
   });
 
   it("serializes lookup and mutation across service instances and resumes after failure", async () => {
@@ -313,18 +321,19 @@ describe("stash identity and sequencing", () => {
     const pending = new Promise<void>((resolve) => { release = resolve; });
     vi.spyOn(service, "stashList").mockResolvedValue([stash("first", 0)]);
     vi.spyOn(service, "git").mockImplementation(async () => { await pending; throw new Error("conflict"); });
-    const nextList = vi.spyOn(other, "stashList").mockResolvedValue([stash("second", 0)]);
-    const nextGit = vi.spyOn(other, "git").mockResolvedValue("");
+    const nextList = vi.spyOn(other, "stashList").mockResolvedValue([stash("bbbbbbb2", 0)]);
+    const nextGit = vi.spyOn(other, "git").mockImplementation(async (args: string[]) =>
+      args[1] === "list" ? listed("bbbbbbb2", 0) : args[1] === "drop" ? "Dropped stash@{0} (bbbbbbb2)\n" : "");
     const first = service.stashPop(0, "first");
     const rejected = expect(first).rejects.toThrow("conflict");
-    const second = other.stashDrop(1, "second");
+    const second = other.stashDrop(1, "bbbbbbb2");
     await Promise.resolve();
     await Promise.resolve();
     expect(nextList).not.toHaveBeenCalled();
     release();
     await rejected;
     await second;
-    expect(nextGit).toHaveBeenCalledWith(["stash", "drop", "stash@{0}"]);
+    expect(nextGit).toHaveBeenCalledWith(["stash", "drop", "stash@{0}"], undefined, { LC_ALL: "C" });
   });
 });
 

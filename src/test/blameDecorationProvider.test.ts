@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
-  decorationType: { dispose: vi.fn() },
+  /** Created in module order: filler, Revision, Date, Author, Commit number, then Show Diff On Hover types. */
+  decorationTypes: [] as Array<{ dispose: () => void; options: any }>,
+  hoverProvider: undefined as any,
   executeCommand: vi.fn(),
   showErrorMessage: vi.fn(),
   listeners: {} as Record<string, (value: any) => void>,
@@ -16,7 +18,11 @@ vi.mock("vscode", () => {
   };
   return {
     window: {
-      createTextEditorDecorationType: vi.fn(() => mocks.decorationType),
+      createTextEditorDecorationType: vi.fn((options: any) => {
+        const type = { dispose: vi.fn(), options };
+        mocks.decorationTypes.push(type);
+        return type;
+      }),
       get activeTextEditor() {
         return mocks.activeEditor;
       },
@@ -27,6 +33,8 @@ vi.mock("vscode", () => {
       onDidChangeActiveTextEditor: event("activeEditor"),
       onDidChangeVisibleTextEditors: event("visibleEditors"),
       onDidChangeActiveColorTheme: event("theme"),
+      onDidChangeTextEditorSelection: event("selection"),
+      onDidChangeTextEditorVisibleRanges: event("visibleRanges"),
       showErrorMessage: mocks.showErrorMessage,
     },
     workspace: {
@@ -35,6 +43,12 @@ vi.mock("vscode", () => {
       onDidCloseTextDocument: event("closeDocument"),
     },
     commands: { executeCommand: mocks.executeCommand },
+    languages: {
+      registerHoverProvider: (_selector: unknown, provider: unknown) => {
+        mocks.hoverProvider = provider;
+        return { dispose() {} };
+      },
+    },
     DecorationRangeBehavior: { ClosedOpen: 1 },
     Range: class {
       constructor(readonly startLine: number, readonly startCharacter: number, readonly endLine: number, readonly endCharacter: number) {}
@@ -72,6 +86,11 @@ function blame(overrides: Partial<BlameInfo>): BlameInfo {
     isUncommitted: false,
     ...overrides,
   };
+}
+
+/** The decorations last set on `editor` for decoration type `index` (0 filler, 1 Revision, 2 Date, 3 Author, 4 Commit number). */
+function decorationsOf(editor: { setDecorations: ReturnType<typeof vi.fn> }, index: number): any[] | undefined {
+  return editor.setDecorations.mock.calls.filter(([type]) => type === mocks.decorationTypes[index]).at(-1)?.[1];
 }
 
 function deferred<T>() {
@@ -132,7 +151,7 @@ describe("blamePresentation (IntelliJ annotation gutter)", () => {
     expect(shortenName("asen")).toBe("asen");
   });
 
-  it("pads Date and Author columns to one width, bolds the last commit and leaves uncommitted lines blank", () => {
+  it("pads Date and Author columns to one width, colors the last commit and leaves uncommitted lines blank", () => {
     const newest = "b".repeat(40);
     const model = buildAnnotationModel(
       [
@@ -153,7 +172,10 @@ describe("blamePresentation (IntelliJ annotation gutter)", () => {
     expect(model.width).toBe(8 + 1 + 8 + 1);
     expect(model.lines).toHaveLength(4);
     expect(model.lines[0].text).toBe(`Today${nbsp.repeat(4)}Li${nbsp.repeat(7)}`);
-    expect(model.lines[0]).toMatchObject({ line: 0, bold: true, color: "#ced0d6", backgroundColor: "#2f5194" });
+    // E-17: the new UI paints the last commit in ANNOTATIONS_LAST_COMMIT_COLOR, not bold.
+    expect(model.lines[0]).toMatchObject({ line: 0, bold: false, color: "#ced0d6", backgroundColor: "#2f5194" });
+    expect(model.columns).toEqual([{ id: "date", width: 8 }, { id: "author", width: 8 }]);
+    expect(model.lines[0].cells).toEqual(["Today", "Li"]);
     expect(model.lines[1].text).toBe(`12/20/23${nbsp}Smithers${nbsp}`);
     expect(model.lines[1]).toMatchObject({ bold: false, color: "#8d9199", backgroundColor: annotationPalette("dark")[10] });
     // Not committed yet: same width (code stays aligned), no text, color or blame.
@@ -176,6 +198,18 @@ describe("blamePresentation (IntelliJ annotation gutter)", () => {
     expect(markdown).toContain("Path: old/name\\.ts");
     expect(markdown).toContain("Subject  \n  \nBody \\*text\\*");
     expect(buildTooltipMarkdown(blame({}), { commitLink: "x" })).toMatch(/subject {2}\n\\\.\\\.\\\.$/);
+  });
+});
+
+describe("GitService blame options", () => {
+  it("Options ▸ Ignore Whitespaces adds -w (GitAnnotationProvider)", async () => {
+    const service = new GitService("/repo");
+    const git = vi.fn().mockResolvedValue("");
+    (service as any).git = git;
+    await service.getBlame("/repo/a.txt", { revision: "abc", ignoreWhitespace: true });
+    expect(git).toHaveBeenLastCalledWith(["blame", "--porcelain", "--encoding=UTF-8", "-w", "abc", "--", "a.txt"]);
+    await service.getBlame("/repo/a.txt", { revision: "abc", ignoreWhitespace: false });
+    expect(git).toHaveBeenLastCalledWith(["blame", "--porcelain", "--encoding=UTF-8", "abc", "--", "a.txt"]);
   });
 });
 
@@ -250,11 +284,19 @@ describe("BlameDecorationProvider", () => {
 
     await provider.toggle(editor as any);
 
-    expect(service.getBlame).toHaveBeenCalledWith("/repo/src/file.ts", { contents: "buffer text" });
+    expect(service.getBlame).toHaveBeenCalledWith("/repo/src/file.ts", { contents: "buffer text", ignoreWhitespace: true });
     expect(service.getFileRevisions).toHaveBeenCalledWith("src/file.ts", undefined);
-    const decorations = editor.setDecorations.mock.calls.at(-1)![1];
+    const decorations = decorationsOf(editor, 0)!;
     expect(decorations).toHaveLength(3);
-    expect(decorations[0].renderOptions.before).toMatchObject({ fontWeight: "bold", width: expect.stringMatching(/ch$/) });
+    // FillerColumn, then the Date and Author columns in the UI font.
+    expect(decorations[0].renderOptions.before).toMatchObject({ width: "8px" });
+    expect(decorationsOf(editor, 2)![0].renderOptions.before).toMatchObject({ fontWeight: "normal", width: expect.stringMatching(/ch$/) });
+    expect(mocks.decorationTypes[2].options.before.textDecoration).toMatch(/font-family: var\(--vscode-font-family, -apple-system/);
+    expect(decorationsOf(editor, 3)).toHaveLength(3);
+    // The last column leaves an unpainted gap before the code.
+    expect(decorationsOf(editor, 3)![0].renderOptions.before.margin).toBe("0 1ch 0 0");
+    expect(decorationsOf(editor, 2)![0].renderOptions.before.margin).toBeUndefined();
+    expect(decorationsOf(editor, 1)).toEqual([]);
     expect(decorations[0].hoverMessage.value).toContain("full message");
     expect(decorations[0].hoverMessage.isTrusted).toEqual({ enabledCommands: ["intellijGit.openCommitInLog"] });
     const args = decorations[0].hoverMessage.value.match(/openCommitInLog\?([^)]*)/)[1];
@@ -277,7 +319,7 @@ describe("BlameDecorationProvider", () => {
     }
 
     await provider.toggle(editor as any);
-    expect(editor.setDecorations).toHaveBeenLastCalledWith(mocks.decorationType, []);
+    for (let index = 0; index < 5; index++) expect(decorationsOf(editor, index)).toEqual([]);
     expect(provider.isAnnotated(editor.document.uri as any)).toBe(false);
     expect(mocks.executeCommand).toHaveBeenLastCalledWith("setContext", "intellijGit.blameUnannotatedLines", []);
   });
@@ -297,8 +339,36 @@ describe("BlameDecorationProvider", () => {
     provider.close(editor.document.uri as any);
     pending.resolve([blame({})]);
     await annotating;
-    expect(editor.setDecorations).toHaveBeenCalledTimes(1);
-    expect(editor.setDecorations).toHaveBeenCalledWith(mocks.decorationType, []);
+    for (const [, decorations] of editor.setDecorations.mock.calls) expect(decorations).toEqual([]);
+  });
+
+  it("does nothing for an unversioned, added or ignored file (AnnotateLocalFileAction.isEnabled)", async () => {
+    const editor = fileEditor();
+    mocks.activeEditor = editor;
+    mocks.visibleEditors = [editor];
+    for (const status of ["? src/file.ts\0", "! src/file.ts\0", "1 A. N... 000000 100644 100644 0 1 src/file.ts\0", "1 .A N... 000000 000000 100644 0 0 src/file.ts\0"]) {
+      const service = {
+        workspaceRoot: "/repo",
+        git: vi.fn().mockResolvedValue(status),
+        getBlame: vi.fn().mockResolvedValue([blame({})]),
+        getFileRevisions: vi.fn().mockResolvedValue([]),
+      };
+      const provider = await createProvider(service);
+      mocks.showErrorMessage.mockClear();
+      await provider.toggle(editor as any);
+      expect(service.git).toHaveBeenCalledWith(expect.arrayContaining(["status", "--ignored=matching", "--", ":(literal)src/file.ts"]));
+      expect(service.getBlame).not.toHaveBeenCalled();
+      expect(provider.isAnnotated(editor.document.uri as any)).toBe(false);
+      expect(mocks.showErrorMessage).not.toHaveBeenCalled();
+    }
+    const tracked = {
+      workspaceRoot: "/repo",
+      git: vi.fn().mockResolvedValue("1 .M N... 100644 100644 100644 0 0 src/file.ts\0"),
+      getBlame: vi.fn().mockResolvedValue([blame({})]),
+      getFileRevisions: vi.fn().mockResolvedValue([]),
+    };
+    await (await createProvider(tracked)).toggle(editor as any);
+    expect(tracked.getBlame).toHaveBeenCalled();
   });
 
   it("re-annotates the edited buffer after typing pauses and closes with the document", async () => {
@@ -345,8 +415,41 @@ describe("BlameDecorationProvider", () => {
     };
     const provider = await createProvider(service);
     await provider.annotate(editor as any);
-    expect(service.getBlame).toHaveBeenCalledWith("/repo/src/file.ts", { revision: "abc1234" });
+    expect(service.getBlame).toHaveBeenCalledWith("/repo/src/file.ts", { revision: "abc1234", ignoreWhitespace: true });
     expect(service.getFileRevisions).toHaveBeenCalledWith("src/file.ts", "abc1234");
+  });
+
+  it("Show Diff On Hover highlights what the line's commit changed while its annotation is hovered (E-05)", async () => {
+    const editor: any = fileEditor("/repo/src/file.ts", 2);
+    editor.document.lineAt = () => ({ text: "added" });
+    mocks.activeEditor = editor;
+    mocks.visibleEditors = [editor];
+    const service = {
+      workspaceRoot: "/repo",
+      getBlame: vi.fn().mockResolvedValue([
+        blame({ lineNumber: 1, originalLineNumber: 2, filename: "src/file.ts", previousHash: "p".repeat(40), previousFilename: "src/file.ts" }),
+      ]),
+      getFileRevisions: vi.fn().mockResolvedValue([]),
+      getFileAtRevision: vi.fn(async (ref: string) => (ref.startsWith("p") ? "keep\n" : "keep\nadded\n")),
+    };
+    const provider = await createProvider(service);
+    await provider.annotate(editor);
+    const inserted = mocks.decorationTypes[5];
+    expect(inserted.options).toMatchObject({ isWholeLine: true, light: { backgroundColor: "#bee6be" } });
+
+    mocks.hoverProvider.provideHover(editor.document, { line: 0, character: 0 });
+    await flush();
+    await flush();
+    expect(service.getFileAtRevision).toHaveBeenCalledWith("a".repeat(40), "src/file.ts");
+    expect(decorationsOf(editor, 5)).toEqual([expect.objectContaining({ startLine: 0 })]);
+
+    // Hovering the code (not the annotation) removes the highlight.
+    mocks.hoverProvider.provideHover(editor.document, { line: 0, character: 3 });
+    expect(decorationsOf(editor, 5)).toEqual([]);
+    // A line not committed yet has nothing to show.
+    mocks.hoverProvider.provideHover(editor.document, { line: 1, character: 0 });
+    await flush();
+    expect(decorationsOf(editor, 5)).toEqual([]);
   });
 
   it("reports a failed first annotation and does not stay annotated", async () => {

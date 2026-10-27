@@ -6,6 +6,7 @@
 import {
   compareThreesideInner,
   createLineOffsets,
+  getLineLeftToRightThreeSideDiffType,
   getLineMergeType,
   mergeLines,
   tryResolveConflict,
@@ -46,10 +47,14 @@ function conflictTypeInfo(type: MergeConflictType): MergeConflictTypeInfo {
   };
 }
 
-/** MergeDiffBuilder.rediff: the chunks and their conflict types. */
+/**
+ * MergeDiffBuilder.rediff: the chunks and their conflict types; `leftToRight`
+ * types them as SimpleThreesideTextDiffProvider does in LEFT_TO_RIGHT mode.
+ */
 export function computeMergeFragments(
   texts: readonly [string, string, string],
   policy: ComparisonPolicy,
+  leftToRight = false,
 ): Array<{ fragment: MergeFragment; conflictType: MergeConflictTypeInfo }> {
   const fragments = mergeLines(texts[0], texts[1], texts[2], policy);
   const offsets = [createLineOffsets(texts[0]), createLineOffsets(texts[1]), createLineOffsets(texts[2])] as const;
@@ -58,7 +63,9 @@ export function computeMergeFragments(
       start: [fragment.startLine1, fragment.startLine2, fragment.startLine3],
       end: [fragment.endLine1, fragment.endLine2, fragment.endLine3],
     },
-    conflictType: conflictTypeInfo(getLineMergeType(fragment, texts, offsets, policy)),
+    conflictType: conflictTypeInfo(leftToRight
+      ? getLineLeftToRightThreeSideDiffType(fragment, texts, offsets, policy)
+      : getLineMergeType(fragment, texts, offsets, policy)),
   }));
 }
 

@@ -1,7 +1,7 @@
 import * as vscode from "vscode";
 import * as path from "path";
 import { GitService } from "../git/GitService";
-import { GitFileContentProvider } from "./GitFileContentProvider";
+import { GitFileContentProvider, executeDiff } from "./GitFileContentProvider";
 import { getFromRevision } from "./getFromRevision";
 import { getNonce } from "../utils/nonce";
 import {
@@ -27,22 +27,32 @@ export class BranchDiffPanel {
   private _generation = 0;
   /** The last loaded comparison: Get from Branch maps selected paths to its changes. */
   private _files: FileChange[] = [];
+  /** Workspace storage of GitVcsOptions.SWAP_SIDES_IN_COMPARE_BRANCHES (set on activation). */
+  static memento?: vscode.Memento;
+  private static readonly _swapSidesKey = "intellijGit.swapSidesInCompareBranches";
 
-  /** @param otherBranch undefined compares `branch` with the working tree. */
+  /**
+   * @param otherBranch undefined compares `branch` with the working tree.
+   * @param folder only the changes under this repository-relative folder, titled `folder.title`
+   *   (Compare with Revision / Branch of a directory, CompareWithLocalDialog).
+   */
   static show(
     extensionUri: vscode.Uri,
     gitService: GitService,
     branch: string,
     otherBranch?: string,
+    folder?: { path: string; title: string },
+    /** Several repositories (GitShowDiffWithBranchAction of the popup's common branch): the changes of all. */
+    services?: GitService[],
   ): void {
-    const key = JSON.stringify([gitService.workspaceRoot, branch, otherBranch ?? null]);
+    const key = JSON.stringify([(services ?? [gitService]).map((service) => service.workspaceRoot), branch, otherBranch ?? null, folder?.path ?? null]);
     const existing = BranchDiffPanel._panels.get(key);
     if (existing) {
       existing._panel.reveal(vscode.ViewColumn.One);
       void existing._load();
       return;
     }
-    BranchDiffPanel._panels.set(key, new BranchDiffPanel(extensionUri, gitService, branch, otherBranch, key));
+    BranchDiffPanel._panels.set(key, new BranchDiffPanel(extensionUri, gitService, branch, otherBranch, key, folder, services));
   }
 
   /** show.diff.between.dialog.title / git.log.diff.handler.changes.between.revisions.title */
@@ -58,11 +68,14 @@ export class BranchDiffPanel {
     private readonly _branch: string,
     private readonly _otherBranch: string | undefined,
     private readonly _key: string,
+    private readonly _folder?: { path: string; title: string },
+    private readonly _services?: GitService[],
   ) {
-    this._workspaceRoot = _gitService.workspaceRoot;
+    // Several repositories: the paths are relative to their common folder ("alpha/README.md").
+    this._workspaceRoot = _services && _services.length > 1 ? commonFolder(_services.map((service) => service.workspaceRoot)) : _gitService.workspaceRoot;
     this._panel = vscode.window.createWebviewPanel(
       BranchDiffPanel._viewType,
-      BranchDiffPanel.title(_branch, _otherBranch),
+      _folder?.title ?? BranchDiffPanel.title(_branch, _otherBranch),
       vscode.ViewColumn.One,
       {
         enableScripts: true,
@@ -91,13 +104,13 @@ export class BranchDiffPanel {
         break;
       case "open-diff": {
         if (!msg.leftRef || !msg.rightRef) break;
-        const uriFor = (ref: string, filePath: string) =>
-          ref === "__working__"
-            ? vscode.Uri.file(path.join(this._workspaceRoot, filePath))
-            : GitFileContentProvider.createUri(filePath, ref, this._workspaceRoot);
-        await vscode.commands.executeCommand(
-          "vscode.diff",
-          uriFor(msg.leftRef, msg.leftFilePath || msg.filePath),
+        const uriFor = (ref: string, filePath: string) => {
+          const { service, relative } = this._resolve(filePath);
+          return ref === "__working__"
+            ? vscode.Uri.file(path.join(service.workspaceRoot, relative))
+            : GitFileContentProvider.createUri(relative, ref, service.workspaceRoot);
+        };
+        await executeDiff(uriFor(msg.leftRef, msg.leftFilePath || msg.filePath),
           uriFor(msg.rightRef, msg.rightFilePath || msg.filePath),
           msg.title || msg.filePath,
         );
@@ -117,6 +130,10 @@ export class BranchDiffPanel {
       case "get-from-branch":
         await this._getFromBranch(msg.filePaths);
         break;
+      case "set-branch-diff-swap-sides":
+        // GitVcsSettings.setSwapSidesInCompareBranches: a project setting, not per tab.
+        await BranchDiffPanel.memento?.update(BranchDiffPanel._swapSidesKey, msg.swapSides);
+        break;
     }
   }
 
@@ -127,9 +144,25 @@ export class BranchDiffPanel {
     let error: string | undefined;
     let current = "";
     try {
-      files = this._otherBranch
-        ? await this._gitService.compareBranches(this._branch, this._otherBranch)
-        : await this._gitService.compareWithWorkingTree(this._branch);
+      const load = (service: GitService) => this._otherBranch
+        ? service.compareBranches(this._branch, this._otherBranch)
+        : service.compareWithWorkingTree(this._branch);
+      if (this._services && this._services.length > 1) {
+        const prefix = (service: GitService) => path.relative(this._workspaceRoot, service.workspaceRoot).split(path.sep).join("/");
+        const perRoot = await Promise.all(this._services.map(async (service) => {
+          const rootFiles = await load(service);
+          const at = (file?: string) => (file === undefined ? undefined : `${prefix(service)}/${file}`);
+          return rootFiles.map((file) => ({ ...file, path: at(file.path)!, ...(file.oldPath ? { oldPath: at(file.oldPath) } : {}) }));
+        }));
+        files = perRoot.flat();
+      } else {
+        files = await load(this._gitService);
+      }
+      const folder = this._folder?.path;
+      if (folder) {
+        const under = (file?: string) => !!file && (file === folder || file.startsWith(`${folder}/`));
+        files = files.filter((file) => under(file.path) || under(file.oldPath));
+      }
       current = await this._gitService.getCurrentBranch();
       if (current === "HEAD") {
         current = (await this._gitService.git(["rev-parse", "--short", "HEAD"])).trim();
@@ -140,29 +173,62 @@ export class BranchDiffPanel {
     }
     if (this._disposed || generation !== this._generation) return;
     this._files = files;
-    this._post({ type: "branch-diff-loaded", branch: this._branch, current, files, error });
+    this._post({
+      type: "branch-diff-loaded",
+      branch: this._branch,
+      current,
+      files,
+      error,
+      swapSides: BranchDiffPanel.memento?.get<boolean>(BranchDiffPanel._swapSidesKey, false) ?? false,
+      repositoryName: path.basename(this._workspaceRoot),
+    });
+  }
+
+  /** A path of the panel: its repository and its path there. */
+  private _resolve(filePath: string): { service: GitService; relative: string } {
+    for (const service of this._services && this._services.length > 1 ? this._services : []) {
+      const prefix = path.relative(this._workspaceRoot, service.workspaceRoot).split(path.sep).join("/");
+      if (filePath.startsWith(`${prefix}/`)) return { service, relative: filePath.slice(prefix.length + 1) };
+    }
+    return { service: this._gitService, relative: filePath };
   }
 
   /** CompareBranchesDiffPanel "Get from Branch": take the branch version of files. */
   private async _getFromBranch(filePaths: string[]): Promise<void> {
     if (filePaths.length === 0 || this._otherBranch) return;
+    if (this._services && this._services.length > 1) {
+      // Each repository gets its own files.
+      const byService = new Map<GitService, string[]>();
+      for (const filePath of filePaths) {
+        const { service } = this._resolve(filePath);
+        byService.set(service, [...(byService.get(service) ?? []), filePath]);
+      }
+      for (const [service, paths] of byService) await this._getFromBranchIn(service, paths);
+      await this._load();
+      return;
+    }
+    await this._getFromBranchIn(this._gitService, filePaths);
+    await this._load();
+  }
+
+  private async _getFromBranchIn(service: GitService, filePaths: string[]): Promise<void> {
+    const relative = (filePath: string) => this._resolve(filePath).relative;
     // `git diff <branch>`: the old side is the branch, the new side the working tree.
     const changes = filePaths.map((filePath) => {
       const file = this._files.find((candidate) => candidate.path === filePath);
-      if (!file) return { currentPath: filePath, branchPath: filePath };
+      if (!file) return { currentPath: relative(filePath), branchPath: relative(filePath) };
       return {
-        currentPath: file.status === "deleted" ? undefined : file.path,
-        branchPath: file.status === "added" ? undefined : file.oldPath ?? file.path,
+        currentPath: file.status === "deleted" ? undefined : relative(file.path),
+        branchPath: file.status === "added" ? undefined : relative(file.oldPath ?? file.path),
       };
     });
     const touched = [...new Set(changes.flatMap((c) => [c.currentPath, c.branchPath]).filter((p): p is string => !!p))];
-    await getFromRevision(this._gitService, this._branch, touched, {
+    await getFromRevision(service, this._branch, touched, {
       // compare.branches.diff.panel.get.from.branch.title / can.not.copy.changes.error
       title: `Get from Branch '${this._branch}'`,
       errorTitle: "Cannot Copy Changes",
-      apply: () => this._gitService.getFilesFromBranch(this._branch, changes),
+      apply: () => service.getFilesFromBranch(this._branch, changes),
     });
-    await this._load();
   }
 
   private _post(message: ExtensionToWebviewMessage): void {
@@ -209,4 +275,12 @@ export class BranchDiffPanel {
 </body>
 </html>`;
   }
+}
+
+/** The deepest folder containing all the roots. */
+function commonFolder(roots: string[]): string {
+  const split = roots.map((root) => path.resolve(root).split(path.sep));
+  const common: string[] = [];
+  for (let i = 0; split.every((parts) => i < parts.length - 1 && parts[i] === split[0][i]); i++) common.push(split[0][i]);
+  return common.join(path.sep) || path.sep;
 }

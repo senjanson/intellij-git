@@ -946,6 +946,36 @@ body.vscode-light .commit-popup-menu {
   cursor: pointer;
 }
 
+/* View Options (Group By / Show): toggle actions show a check mark, the shortcut on the right. */
+.view-options-menu .commit-popup-check-item input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 14px;
+  height: 14px;
+  border: none;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  outline: none;
+  box-shadow: none;
+}
+.view-options-menu .commit-popup-check-item:focus-within {
+  background: var(--ig-accent-soft);
+}
+.view-options-menu .commit-popup-check-item input[type="checkbox"]:checked::before {
+  font-family: "codicon";
+  content: "\eab2";
+  font-size: 14px;
+  line-height: 14px;
+  color: currentColor;
+}
+.view-options-menu .commit-popup-check-item .menu-kbd {
+  margin-left: auto;
+  padding-left: 16px;
+  color: var(--ig-fg-dim);
+}
+
 .commit-popup-separator {
   height: 1px;
   margin: 4px 0;
@@ -1632,6 +1662,20 @@ body.vscode-light .context-menu {
 .context-menu-item.danger:hover .menu-icon {
   color: var(--ig-del);
 }
+/* Disabled actions stay in the popup, greyed out (as in IntelliJ). */
+.context-menu-item.disabled,
+.context-menu-item.disabled:hover,
+.context-menu-item.disabled:focus {
+  color: var(--ig-fg-dim);
+  background: transparent;
+  cursor: default;
+  opacity: 0.58;
+}
+.context-menu-item.disabled .menu-icon,
+.context-menu-item.disabled .menu-kbd,
+.context-menu-item.disabled .menu-arrow {
+  color: inherit;
+}
 
 /* ── Error toast ─────────────────────────────────────────────── */
 .error-toast {
@@ -1800,6 +1844,19 @@ body.vscode-light ::-webkit-scrollbar-thumb:hover {
   font-family: var(--ig-font-ui);
   font-size: 11px;
   font-weight: 400;
+}
+
+/* ChangesBrowserChangeListNode: the frozen ChangeListManager's reason, GRAYED_ATTRIBUTES after spaceAndThinSpace. */
+.changelist-frozen {
+  /* The name stays whole; the reason is what gets cut when the row is narrow. */
+  flex: 0 1000 auto;
+  min-width: 0;
+  margin-left: 6px;
+  overflow: hidden;
+  color: var(--ig-fg-dim);
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .stage-file-list {
@@ -2728,9 +2785,10 @@ body.vscode-light {
   cursor: default;
 }
 
+/* HoverChangesTree: the hovered row, or the lead row of the selection. */
 .file-item:hover .stage-op-btn,
 .file-item:focus-within .stage-op-btn,
-.file-item.selected .stage-op-btn,
+.file-item.selected[tabindex="0"] .stage-op-btn,
 .stage-root-header:hover .stage-op-btn,
 .stage-root-header:focus-within .stage-op-btn,
 .dir-group-header:hover .stage-op-btn,
@@ -3465,6 +3523,27 @@ textarea.cp-input {
   font-family: var(--vscode-editor-font-family, monospace);
 }
 
+/* GitStashDialog keeps its minimum size (the message editor is JBUI.size(400, 60)): a view
+   shorter than the dialog scrolls the whole dialog. */
+#cp-stash-message {
+  min-height: 60px;
+  flex-shrink: 0;
+}
+
+#cp-stash-dialog.modal-overlay {
+  align-items: safe center;
+  overflow-y: auto;
+}
+
+#cp-stash-dialog .modal-dialog {
+  max-height: none !important;
+  flex-shrink: 0;
+}
+
+#cp-stash-dialog .modal-body {
+  overflow: visible;
+}
+
 .cp-input:focus {
   border-color: var(--vscode-focusBorder, var(--ig-accent));
 }
@@ -3493,4 +3572,483 @@ textarea.cp-input {
 
 .cp-dialog-validation:empty {
   display: none;
+}
+
+/* ── Stash / Shelf tabs (SavedPatchesUi): list, changes browser, Apply / Pop ── */
+.commit-toolwindow > .saved-work-panel.active:has(.saved-patches) {
+  display: flex;
+  overflow: hidden;
+}
+
+.saved-patches {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.saved-patches-list,
+.saved-patches-changes {
+  flex: 1 1 50%;
+  min-height: 0;
+}
+
+.saved-patches-list {
+  overflow: auto;
+  padding: 2px 0;
+  outline: none;
+}
+
+.saved-patch-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 10px 0 12px;
+  cursor: default;
+  user-select: none;
+  outline: none;
+}
+
+.saved-patch-row:hover {
+  background: var(--ig-hover);
+}
+
+.saved-patch-row.selected {
+  color: var(--ig-sel-fg);
+  background: var(--ig-sel-bg);
+}
+
+.saved-patch-row:focus-visible {
+  outline: 1px solid var(--ig-accent);
+  outline-offset: -1px;
+}
+
+.saved-patch-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* GitStashBranchComponent: the branch with a label icon on the right. */
+.saved-patch-branch {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 3px;
+  color: var(--ig-fg-muted);
+}
+
+.saved-patch-branch .codicon {
+  color: #e5a50a;
+  font-size: 13px;
+}
+
+.saved-patches-changes {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--ig-border-soft);
+}
+
+.saved-patches-toolbar {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 1px;
+  height: 30px;
+  padding: 0 4px;
+  border-bottom: 1px solid var(--ig-border-soft);
+}
+
+.saved-patches-toolbar-separator {
+  width: 1px;
+  height: 16px;
+  margin: 0 3px;
+  background: var(--ig-border-soft);
+}
+
+.saved-patches-toolbar-spacer {
+  flex: 1;
+}
+
+.saved-patches-tree {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 2px 0;
+}
+
+.saved-patches-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  min-height: 48px;
+  padding: 12px;
+  color: var(--ig-fg-dim);
+  text-align: center;
+}
+
+.saved-patches-empty.error {
+  color: var(--ig-del);
+}
+
+.saved-patches-actions {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 8px;
+  padding: 7px 10px;
+  border-top: 1px solid var(--ig-border-soft);
+}
+
+.saved-patches-help {
+  color: var(--ig-fg-dim);
+  cursor: help;
+}
+
+/* AllIcons.Nodes.Module: a folder with a blue square. */
+.module-node-icon {
+  position: relative;
+}
+
+.module-node-icon::after {
+  content: "";
+  position: absolute;
+  right: -1px;
+  bottom: 0;
+  width: 6px;
+  height: 6px;
+  border: 1px solid var(--ig-bg);
+  border-radius: 1px;
+  background: #3574f0;
+}
+
+.saved-work-panel.shelf-drop-active {
+  outline: 1px dashed var(--ig-accent);
+  outline-offset: -2px;
+}
+
+/* ── Several Git roots (RepositoryChangesBrowserNode) ───────────── */
+/* RepositoryColors.NEW_UI_REPOSITORY_COLORS: light / dark values. */
+body {
+  --repo-color-0: #ff6285; --repo-color-1: #89c398; --repo-color-2: #6d5ff3; --repo-color-3: #f2b181;
+  --repo-color-4: #32e0d9; --repo-color-5: #fed277; --repo-color-6: #f95cff; --repo-color-7: #be906d;
+  --repo-color-8: #4ff2b7; --repo-color-9: #a177f4; --repo-color-10: #3fb3b8; --repo-color-11: #b979b9;
+  --repo-color-12: #ecca88; --repo-color-13: #c9ccd6;
+  /* BranchPresentation background and Non-Project Files color. */
+  --repo-branch-bg: #ebebeb;
+  --outside-project-bg: #fff9eb;
+}
+body.vscode-dark,
+body.vscode-high-contrast:not(.vscode-high-contrast-light) {
+  --repo-color-0: #865762; --repo-color-1: #436946; --repo-color-2: #5b53af; --repo-color-3: #825845;
+  --repo-color-4: #389895; --repo-color-5: #826a41; --repo-color-6: #88458a; --repo-color-7: #947259;
+  --repo-color-8: #178e63; --repo-color-9: #583d7a; --repo-color-10: #227985; --repo-color-11: #875887;
+  --repo-color-12: #8c7b58; --repo-color-13: #5a5d6b;
+  --repo-branch-bg: rgba(255, 255, 255, 0.1);
+  --outside-project-bg: rgba(226, 184, 107, 0.1);
+}
+.repo-color-box {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  margin-right: 6px;
+  border-radius: 2px;
+}
+.repo-color-0 { background: var(--repo-color-0); }
+.repo-color-1 { background: var(--repo-color-1); }
+.repo-color-2 { background: var(--repo-color-2); }
+.repo-color-3 { background: var(--repo-color-3); }
+.repo-color-4 { background: var(--repo-color-4); }
+.repo-color-5 { background: var(--repo-color-5); }
+.repo-color-6 { background: var(--repo-color-6); }
+.repo-color-7 { background: var(--repo-color-7); }
+.repo-color-8 { background: var(--repo-color-8); }
+.repo-color-9 { background: var(--repo-color-9); }
+.repo-color-10 { background: var(--repo-color-10); }
+.repo-color-11 { background: var(--repo-color-11); }
+.repo-color-12 { background: var(--repo-color-12); }
+.repo-color-13 { background: var(--repo-color-13); }
+.repo-include-check {
+  flex: none;
+  margin: 0 5px 0 0;
+}
+.repo-branch-label {
+  flex: none;
+  margin-left: 6px;
+  padding: 0 4px;
+  border-radius: 2px;
+  background: var(--repo-branch-bg);
+  color: var(--ig-fg);
+  white-space: nowrap;
+}
+.outside-project-group .tree-node-row:not(.selected) {
+  background: var(--outside-project-bg);
+}
+
+/* CommitProgressPanel.FailuresPanel: General.Warning icon, the problems in the label color with "details" links. */
+.commit-area .commit-validation-row.warning {
+  align-items: flex-start;
+  flex: 0 1 auto;
+  /* CommitProgressPanel keeps the failures in a scroll pane under the message. */
+  min-height: 16px;
+  max-height: 50px;
+  overflow-y: auto;
+  color: var(--ig-fg);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.commit-area .commit-validation-row.warning > .codicon-warning {
+  color: var(--ig-warn);
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.commit-check-problems {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  white-space: pre-line;
+}
+
+.commit-check-details {
+  color: var(--ig-accent);
+  text-decoration: none;
+}
+
+.commit-check-details:hover {
+  text-decoration: underline;
+}
+
+/* The message keeps two lines while commit check failures are shown. */
+.commit-area:has(.commit-validation-row.warning) .commit-message-wrapper {
+  min-height: 44px;
+}
+
+/* ShelvedChangeListChangesBrowserNode: recycled / deleted lists GRAYED_BOLD. */
+.saved-patch-row.saved-patch-grayed .saved-patch-name {
+  color: var(--ig-fg-muted);
+  font-weight: 600;
+}
+
+.saved-patch-row.selected.saved-patch-grayed .saved-patch-name {
+  color: inherit;
+}
+
+.saved-patch-row.saved-patch-nested {
+  padding-left: 32px;
+}
+
+/* ShelfProvider "Recently Deleted": TagWithCounterChangesBrowserNode. */
+.saved-patch-group-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 10px 0 8px;
+  cursor: default;
+  user-select: none;
+  font-weight: 600;
+}
+
+.saved-patch-group-row:hover {
+  background: var(--ig-hover);
+}
+
+.saved-patch-group-row .stage-root-count {
+  font-weight: normal;
+}
+
+/* ApplyPatchDifferentiatedDialog / Unshelve Changes. */
+.cp-dialog.patch-dialog {
+  width: min(560px, calc(100vw - 24px));
+}
+
+.patch-dialog-file {
+  display: flex;
+  gap: 4px;
+}
+
+.patch-dialog-toolbar {
+  display: flex;
+  gap: 2px;
+}
+
+.patch-dialog-tree {
+  height: 200px;
+  overflow: auto;
+  border: 1px solid var(--ig-border);
+  border-radius: 3px;
+  padding: 2px 0;
+}
+
+.patch-dialog-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 6px;
+  white-space: nowrap;
+  user-select: none;
+  outline: none;
+}
+
+.patch-dialog-row.selected {
+  color: var(--ig-sel-fg);
+  background: var(--ig-sel-bg);
+}
+
+.patch-dialog-row input {
+  margin: 0;
+}
+
+.patch-dialog-missing {
+  color: var(--ig-del);
+}
+
+.patch-dialog-legend {
+  display: flex;
+  gap: 12px;
+  min-height: 16px;
+}
+
+.patch-dialog-legend .status-modified { color: var(--ig-info); }
+.patch-dialog-legend .status-added { color: var(--ig-add); }
+.patch-dialog-legend .status-deleted { color: var(--ig-del); }
+
+.patch-dialog-error {
+  color: var(--ig-del);
+}
+
+/* CommitActionsPanel: not the default button while the view has no focus. */
+#commit-tab-panel:not(.commit-panel-focused) .commit-main-button.btn-primary {
+  background: transparent;
+  color: var(--ig-fg);
+  border-color: var(--ig-border);
+  filter: none;
+}
+
+/* StatusText of an empty tree: centered lines, the help link below. */
+.stage-empty-state.stage-empty-centered {
+  flex-direction: column;
+  height: 100%;
+  box-sizing: border-box;
+}
+
+.stage-help-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--vscode-textLink-foreground, var(--ig-accent));
+  font: inherit;
+  cursor: pointer;
+}
+
+.stage-help-link:hover {
+  text-decoration: underline;
+}
+
+/* AllIcons.General.BalloonError of commit validation: a solid red circle with a white "!". */
+.commit-area .commit-validation-row.error > .codicon-error {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--ig-status-conflict);
+}
+
+.commit-area .commit-validation-row.error > .codicon-error::before {
+  content: "!";
+  font: bold 10px/1 var(--ig-font-ui, sans-serif);
+  color: #ffffff;
+}
+
+/* ChangesListView: the active changelist is bold; inclusion check boxes. */
+.stage-root-name.changelist-active {
+  font-weight: 700;
+}
+
+.cl-include-check {
+  margin: 0 4px 0 0;
+  flex-shrink: 0;
+}
+
+.changelist-chooser {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* ChangeListChooserPanel: the "New" tag of a name that is not a changelist yet. */
+.changelist-new-tag {
+  padding: 0 4px;
+  border-radius: 2px;
+  background: var(--ig-accent);
+  color: #ffffff;
+  font-size: 10px;
+  line-height: 14px;
+}
+
+.changes-toolbar .icon-btn[hidden],
+.saved-patches-toolbar .icon-btn[hidden] {
+  display: none;
+}
+
+.cp-form-field {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+/* Apply Patch: a file whose directory paths were changed (patch.apply.stripped.description). */
+.patch-dialog-desc {
+  margin-left: 6px;
+  color: var(--vscode-descriptionForeground);
+}
+
+.patch-dialog-paths .codicon-chevron-down {
+  font-size: 10px;
+}
+
+/* ── Shelf tab (ShelvedChangesViewManager: toolbar over the ShelfTree) ── */
+.shelf-view .shelf-tree {
+  flex: 1;
+}
+
+.shelf-tree-row.shelf-list-row .saved-patch-name {
+  flex: 0 1 auto;
+}
+
+/* ShelvedListNode: ", <date>" after the counter, both greyed. */
+.shelf-node-info {
+  flex-shrink: 0;
+  margin-left: 6px;
+  color: var(--ig-fg-dim);
+  white-space: nowrap;
+}
+
+.shelf-node-info .stage-root-count {
+  margin-left: 0;
+}
+
+/* Recycled / deleted lists: GRAYED_BOLD. */
+.shelf-tree-row .saved-patch-name.shelf-grayed {
+  color: var(--ig-fg-muted);
+  font-weight: 600;
+}
+
+.shelf-tree-row.selected .saved-patch-name.shelf-grayed,
+.shelf-tree-row.selected .shelf-node-info {
+  color: inherit;
 }

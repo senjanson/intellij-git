@@ -4,6 +4,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { GitService } from "../git/GitService";
+import { verbatim } from "../git/contentFidelity";
 import { IterativeMergeSession, decodeMergeContents } from "../merge/IterativeMergeSession";
 import { SIDE_LEFT, SIDE_RIGHT } from "../merge/MergeModel";
 
@@ -171,7 +172,7 @@ describe("Conflicts that are not plain text files", () => {
       expect(revisions.special).toBe(true);
       expect(decodeMergeContents("link", revisions, revisions.conflictType).texts).toBeNull();
 
-      await service.markConflictResolvedWithContent("link", Buffer.from("merged\n"));
+      await service.markConflictResolvedWithContent("link", verbatim(Buffer.from("merged\n")));
       expect(fs.readFileSync(path.join(outside, "secret.txt"), "utf8")).toBe("untouched\n");
       expect(fs.lstatSync(path.join(repo, "link")).isSymbolicLink()).toBe(false);
     } finally {
@@ -242,7 +243,7 @@ describe("Writing a merge result under Git's index lock", () => {
       return (writeFile as any)(...args);
     });
     try {
-      await service.markConflictResolvedWithContent("f.txt", Buffer.from("merged\n"), stamp);
+      await service.markConflictResolvedWithContent("f.txt", verbatim(Buffer.from("merged\n")), stamp);
     } finally {
       spy.mockRestore();
     }
@@ -258,7 +259,7 @@ describe("Writing a merge result under Git's index lock", () => {
     const { stamp } = await service.loadMergeRevisions("f.txt");
     git("merge", "--abort");
     gitAllowFailure("merge", "feature");
-    await expect(service.markConflictResolvedWithContent("f.txt", Buffer.from("stale\n"), stamp)).rejects.toThrow(/no longer in the conflict/);
+    await expect(service.markConflictResolvedWithContent("f.txt", verbatim(Buffer.from("stale\n")), stamp)).rejects.toThrow(/no longer in the conflict/);
     expect(fs.readFileSync(path.join(repo, "f.txt"), "utf8")).toContain("<<<<<<<");
   });
 
@@ -268,7 +269,7 @@ describe("Writing a merge result under Git's index lock", () => {
     const { stamp } = await service.loadMergeRevisions("f.txt");
     fs.writeFileSync(path.join(repo, ".git", "index.lock"), "");
     try {
-      await expect(service.markConflictResolvedWithContent("f.txt", Buffer.from("x\n"), stamp)).rejects.toThrow(/index\.lock exists/);
+      await expect(service.markConflictResolvedWithContent("f.txt", verbatim(Buffer.from("x\n")), stamp)).rejects.toThrow(/^Unable to create '.*index\.lock': File exists\./); // D25: Git's own refusal
     } finally {
       fs.rmSync(path.join(repo, ".git", "index.lock"));
     }
@@ -288,7 +289,7 @@ describe("Replacing the index", () => {
       return (readFile as any)(file, ...rest);
     });
     try {
-      await expect(service.markConflictResolvedWithContent("f.txt", Buffer.from("merged\n"), stamp)).rejects.toThrow(/EIO/);
+      await expect(service.markConflictResolvedWithContent("f.txt", verbatim(Buffer.from("merged\n")), stamp)).rejects.toThrow(/EIO/);
     } finally {
       spy.mockRestore();
     }

@@ -8,6 +8,7 @@ import {
   Decoration,
   EditorView,
   GutterMarker,
+  WidgetType,
   drawSelection,
   gutter,
   gutterLineClass,
@@ -37,8 +38,13 @@ import { compareInner, type MergeChangeType, type MergeInnerDifferences } from "
 import type { CompareContentsMode, MergeResultKind, MergeViewerInit, MergeViewerSettings } from "../../merge/protocol";
 import { closeMessageDialogs, closePopup, el, escapeHtml, post, showMessageDialog, showPopup, type PopupItem } from "./common";
 import { AsyncInputGate, savingLock } from "./resultGuard";
+import { applyModification, compareActionText, compareShortcut, minimalChange } from "./compareSides";
+import { CompareSaveState, type CompareSide } from "./compareSave";
+import { paneTitlesHtml } from "./titles";
 
 const isMac = navigator.platform.toLowerCase().includes("mac");
+/** HEAD | Staged | Local: a version up to this size (chars) is sent with each edit; a larger one at most ~50 ms later. */
+const COMPARE_SEND_NOW = 256 * 1024;
 
 // ── Icons (IntelliJ AllIcons.Diff.*) ──
 
@@ -74,8 +80,32 @@ interface EditorDecorations {
   marks: DecorationSet;
   gutterLines: RangeSet<GutterMarker>;
   ops: RangeSet<GutterMarker>;
+  /** FoldingModelSupport: the collapsed unchanged lines. */
+  folds: DecorationSet;
 }
-const emptyDecorations: EditorDecorations = { lines: Decoration.none, marks: Decoration.none, gutterLines: RangeSet.empty, ops: RangeSet.empty };
+const emptyDecorations: EditorDecorations = { lines: Decoration.none, marks: Decoration.none, gutterLines: RangeSet.empty, ops: RangeSet.empty, folds: Decoration.none };
+
+/** FoldingModelSupport's folded region: the count of hidden lines; a click expands the region in every editor. */
+class UnchangedFoldWidget extends WidgetType {
+  constructor(private readonly lines: number, private readonly index: number, private readonly expand: (index: number) => void) {
+    super();
+  }
+  eq(other: WidgetType): boolean {
+    return other instanceof UnchangedFoldWidget && other.lines === this.lines && other.index === this.index;
+  }
+  toDOM(): HTMLElement {
+    const element = el("div", "mv-fold");
+    element.title = `${this.lines} unchanged lines`;
+    element.addEventListener("mousedown", (event) => {
+      event.preventDefault();
+      this.expand(this.index);
+    });
+    return element;
+  }
+  ignoreEvent(): boolean {
+    return false;
+  }
+}
 const setDecorations = StateEffect.define<EditorDecorations>();
 const decorationsField = StateField.define<EditorDecorations>({
   create: () => emptyDecorations,
@@ -87,9 +117,11 @@ const decorationsField = StateField.define<EditorDecorations>({
       marks: value.marks.map(tr.changes),
       gutterLines: value.gutterLines.map(tr.changes),
       ops: value.ops.map(tr.changes),
+      folds: value.folds.map(tr.changes),
     };
   },
   provide: (field) => [
+    EditorView.decorations.from(field, (value) => value.folds),
     EditorView.decorations.from(field, (value) => value.lines),
     EditorView.decorations.from(field, (value) => value.marks),
     gutterLineClass.from(field, (value) => value.gutterLines),
@@ -233,13 +265,15 @@ interface Highlight {
 let viewer: MergeViewer | null = null;
 
 class MergeViewer {
-  private readonly model: MergeConflictModel;
+  private model: MergeConflictModel;
   private readonly views: [EditorView, EditorView, EditorView];
   private readonly dividers: [HTMLCanvasElement, HTMLCanvasElement];
   private readonly languageCompartment = new Compartment();
   private readonly highlightCompartment = new Compartment();
   /** The result is read-only while the extension saves it. */
   private readonly savingCompartment = new Compartment();
+  /** HEAD | Staged | Local: the local version too (both edited versions are saved on Finish). */
+  private readonly localSavingCompartment = new Compartment();
   /** Input that answers later (Paste): dropped once the result is sent to be saved, or the editor goes away. */
   private readonly inputGate = new AsyncInputGate();
   private readonly inner = new Map<number, MergeInnerDifferences | null>();
@@ -252,26 +286,31 @@ class MergeViewer {
   private finished = false;
   private disposed = false;
   private lastFocused: ThreeSide = BASE;
+  /** HEAD | Staged | Local: what of the edited sides is sent and saved, and the pending timers. */
+  private readonly compareSave = new CompareSaveState();
+  private compareRediffTimer: number | undefined;
+  private compareSaveTimer: number | undefined;
+  /** A send of the edits is queued for the end of the current task. */
+  private compareSendQueued = false;
+  /** Outside versions that came while Finish was being saved: shown if the window stays open. */
+  private readonly deferredUpdates = new Map<CompareSide, { text: string; revision: number; force: boolean }>();
+  /** Changes of every rediff are new objects: gutter markers of older ones must not stay. */
+  private compareGeneration = 0;
 
   constructor(private readonly root: HTMLElement, private readonly init: MergeViewerInit) {
     this.settings = { ...init.settings };
     this.model = new MergeConflictModel(init.texts!, init.conflictType);
+    if (init.compare) this.model.leftToRight = true;
     // The result continues with the policy its changes were computed with.
     if (init.snapshot?.policy) this.settings.ignorePolicy = init.snapshot.policy;
     this.model.rediff(this.settings.ignorePolicy);
     if (init.snapshot) this.model.restoreSnapshot(init.snapshot);
-    const autoApply = !init.snapshot && this.settings.autoApplyNonConflicted && this.model.hasNonConflictedChanges(BASE);
+    const autoApply = !init.compare && !init.snapshot && this.settings.autoApplyNonConflicted && this.model.hasNonConflictedChanges(BASE);
 
     root.innerHTML = `
       <div class="mv-root">
         <div class="mv-toolbar"></div>
-        <div class="mv-titles">
-          <div class="mv-title" title="${escapeHtml(init.titles[0])}">${escapeHtml(init.titles[0])}</div>
-          <div class="mv-title-gap"></div>
-          <div class="mv-title" title="${escapeHtml(init.titles[1])}">${escapeHtml(init.titles[1])}</div>
-          <div class="mv-title-gap"></div>
-          <div class="mv-title" title="${escapeHtml(init.titles[2])}">${escapeHtml(init.titles[2])}</div>
-        </div>
+        ${paneTitlesHtml(init, true, init.compare ? [true, false, false] : undefined)}
         <div class="mv-editors">
           <div class="mv-pane mv-pane-left"></div>
           <canvas class="mv-divider"></canvas>
@@ -322,6 +361,7 @@ class MergeViewer {
         doc: this.model.output.text,
         extensions: [
           ...common(BASE),
+          // HEAD | Staged | Local: the staged version is editable (GitIndexVirtualFile document).
           this.savingCompartment.of([]),
           lineNumberGutter("before"),
           operationsGutter("before"),
@@ -347,7 +387,20 @@ class MergeViewer {
       parent: panes[2],
       state: EditorState.create({
         doc: init.texts![2],
-        extensions: [...common(RIGHT), EditorState.readOnly.of(true), operationsGutter("before"), lineNumberGutter("before"), keymap.of([...defaultKeymap, ...searchKeymap])],
+        // HEAD | Staged | Local: the local version is the editable file (ij/c12-ij-three.png: "8 «").
+        extensions: init.compare
+          ? [
+            ...common(RIGHT),
+            this.localSavingCompartment.of([]),
+            lineNumberGutter("before"),
+            operationsGutter("before"),
+            history(),
+            EditorView.updateListener.of((update) => {
+              if (update.transactions.some((tr) => tr.docChanged && !tr.annotation(fromModel))) this.onCompareEdited(RIGHT);
+            }),
+            keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap, indentWithTab]),
+          ]
+          : [...common(RIGHT), EditorState.readOnly.of(true), operationsGutter("before"), lineNumberGutter("before"), keymap.of([...defaultKeymap, ...searchKeymap])],
       }),
     });
     this.views = [left, center, right];
@@ -355,6 +408,10 @@ class MergeViewer {
     this.model.addListener({ onBulkUpdateFinished: () => this.scheduleRefresh(), onChangeUpdated: () => this.scheduleRefresh() });
     this.renderToolbar();
     this.renderButtons();
+    root.querySelectorAll<HTMLElement>(".mv-title-details").forEach((link) => link.addEventListener("click", (event) => {
+      event.preventDefault();
+      post({ type: "viewer-show-details", side: link.dataset.details === "2" ? 2 : 0 });
+    }));
     void this.loadLanguage();
     new ResizeObserver(() => this.drawDividers()).observe(root.querySelector(".mv-editors")!);
     new MutationObserver(() => this.onThemeChanged()).observe(document.body, { attributes: true, attributeFilter: ["class"] });
@@ -371,7 +428,9 @@ class MergeViewer {
   }
 
   dispose(): void {
+    this.flushCompareSave();
     this.disposed = true;
+    window.clearTimeout(this.compareRediffTimer);
     this.inputGate.cancelPending();
     window.clearTimeout(this.innerTimer);
     this.views.forEach((view) => view.destroy());
@@ -383,6 +442,10 @@ class MergeViewer {
   /** A transaction of the result editor (typing, undo/redo): replay it on the model. */
   private onCenterTransaction(tr: Transaction): void {
     if (tr.annotation(fromModel)) return;
+    if (this.init.compare) {
+      if (tr.docChanged) this.onCompareEdited(BASE);
+      return;
+    }
     if (tr.docChanged) {
       this.model.undoOrRedoInProgress = tr.isUserEvent("undo") || tr.isUserEvent("redo");
       try {
@@ -440,6 +503,128 @@ class MergeViewer {
     this.refresh();
   }
 
+  // ── HEAD | Staged | Local (SimpleThreesideDiffViewer with GitStageDiffUtil.compareThreeVersions) ──
+
+  /**
+   * The staged or local version was edited: rediff (scheduleRediff) and write it back (index / file).
+   * IntelliJ edits the documents themselves, so nothing typed can be lost; here the text goes to the
+   * extension with the edit (once per task: the transactions of one input event are one send), so
+   * that closing the tab right after typing — with the mouse, which takes no focus from the webview —
+   * finds it sent. A large text (over COMPARE_SEND_NOW chars) goes at most ~50 ms after the edit (not
+   * reset by further typing). The window being hidden or closed sends right away (flushCompareSave
+   * from initMergeViewer).
+   */
+  private onCompareEdited(side: ThreeSide): void {
+    this.compareSave.edited(side as CompareSide);
+    window.clearTimeout(this.compareRediffTimer);
+    this.compareRediffTimer = window.setTimeout(() => this.rediffCompare(), 100);
+    if (this.views[side].state.doc.length <= COMPARE_SEND_NOW) {
+      if (this.compareSendQueued) return;
+      this.compareSendQueued = true;
+      queueMicrotask(() => {
+        this.compareSendQueued = false;
+        this.flushCompareSave();
+      });
+      return;
+    }
+    this.compareSaveTimer ??= window.setTimeout(() => this.flushCompareSave(), 50);
+  }
+
+  /** Sends the edits not sent yet (and the sides whose save failed) with a new version. */
+  flushCompareSave(): void {
+    window.clearTimeout(this.compareSaveTimer);
+    this.compareSaveTimer = undefined;
+    if (!this.init.compare || this.disposed) return;
+    const edit = this.compareSave.take((side) => this.views[side].state.doc.toString());
+    if (edit) post({ type: "viewer-compare-edit", sessionId: this.init.sessionId, ...edit });
+  }
+
+  /** The changes of the current three texts. */
+  rediffCompare(): void {
+    window.clearTimeout(this.compareRediffTimer);
+    if (this.disposed) return;
+    const previous = this.model;
+    this.model = new MergeConflictModel(this.views.map((view) => view.state.doc.toString()) as [string, string, string], "DEFAULT");
+    this.model.leftToRight = true;
+    this.model.rediff(this.settings.ignorePolicy);
+    this.compareGeneration++;
+    previous.dispose();
+    this.rebuildInner();
+  }
+
+  /** The extension wrote (and saved) these sides as sent in `version`. */
+  compareSaved(sessionId: number, version: number, sides: CompareSide[]): void {
+    if (sessionId !== this.init.sessionId || this.disposed) return;
+    this.compareSave.confirmed(version, sides);
+  }
+
+  /** Writing the edited sides failed: they stay modified, and the next send writes them again. */
+  compareSaveFailed(sessionId: number, version: number, sides: CompareSide[]): void {
+    if (sessionId !== this.init.sessionId || this.disposed) return;
+    this.compareSave.failed(version, sides);
+  }
+
+  /**
+   * The staged or local version changed outside the window (the index or the file). A side with
+   * edits not confirmed saved keeps them (GitIndexFileSystemRefresher.reloadDocuments skips unsaved
+   * documents): the extension then finds the version changed since what they were made from, and
+   * does not write them over it (a memory / disk conflict, resolved by the user). A side that takes
+   * the version makes its next edits from `revision`. `force` (Load File System Changes) replaces
+   * the side whatever it holds.
+   */
+  updateCompareSide(sessionId: number, side: CompareSide, text: string, revision = 0, force = false): void {
+    if (sessionId !== this.init.sessionId || this.disposed) return;
+    text = text.replace(/\r\n?/g, "\n");
+    if (this.finished) {
+      const deferred = this.deferredUpdates.get(side);
+      this.deferredUpdates.set(side, { text, revision, force: force || !!deferred?.force });
+      return;
+    }
+    const view = this.views[side];
+    if (force) this.compareSave.reset(side, revision);
+    else if (this.compareSave.acceptsUpdate(side)) this.compareSave.updated(side, revision);
+    else return;
+    if (view.state.doc.toString() === text) return;
+    view.dispatch({ changes: minimalChange(view.state.doc.toString(), text), annotations: [fromModel.of(true), Transaction.addToHistory.of(false)] });
+    this.rediffCompare();
+  }
+
+  /** SimpleThreesideDiffViewer.replaceChange → DiffUtil.applyModification. */
+  private replaceCompareChange(change: TextMergeChange, source: ThreeSide, target: ThreeSide): void {
+    this.replaceCompareChanges([change], source, target);
+  }
+
+  /** ReplaceSelectedChangesAction: the changes of the current diff, bottom-up in one edit. */
+  private replaceCompareChanges(changes: TextMergeChange[], source: ThreeSide, target: ThreeSide): void {
+    const current = new Set(this.model.getAllChanges());
+    const targetView = this.views[target];
+    const before = targetView.state.doc.toString();
+    const sourceText = this.views[source].state.doc.toString();
+    let after = before;
+    for (const change of [...changes].filter((candidate) => current.has(candidate)).sort((a, b) => b.getStartLine(target) - a.getStartLine(target))) {
+      after = applyModification(after, change.getStartLine(target), change.getEndLine(target), sourceText, change.getStartLine(source), change.getEndLine(source));
+    }
+    if (after === before) return;
+    // message.replace.change.command: one undoable edit of the modified side.
+    targetView.dispatch({ changes: minimalChange(before, after), annotations: [isolateHistory.of("full"), Transaction.userEvent.of("input.diff")] });
+    if (target === RIGHT) this.onCompareEdited(RIGHT);
+    this.rediffCompare();
+  }
+
+  /** SimpleDiffViewerHighlighters.installOperations with the VCS_DIFF_ACCEPT_* texts of compareThreeVersions. */
+  private compareOperations(change: TextMergeChange, side: ThreeSide): Operation[] {
+    const operation = (source: ThreeSide, target: ThreeSide): Operation => ({
+      key: `compare:${this.compareGeneration}:${source}>${target}:${change.index}`,
+      icon: source === LEFT || target === RIGHT ? ICONS.arrowRight : ICONS.arrowLeft,
+      tooltip: compareActionText(source, target),
+      run: () => this.replaceCompareChange(change, source, target),
+    });
+    // HEAD is read-only: BASE → LEFT never shows.
+    if (side === LEFT) return change.isChange(LEFT) ? [operation(LEFT, BASE)] : [];
+    if (side === RIGHT) return change.isChange(RIGHT) ? [operation(RIGHT, BASE)] : [];
+    return change.isChange(RIGHT) ? [operation(BASE, RIGHT)] : [];
+  }
+
   /**
    * The state reaches the extension right after each change (coalesced per
    * task): a tab closed right after an edit must not lose it.
@@ -449,7 +634,7 @@ class MergeViewer {
     this.statePosted = false;
     queueMicrotask(() => {
       this.statePosted = true;
-      if (!this.finished && !this.disposed) post({ type: "viewer-state", sessionId: this.init.sessionId, snapshot: this.model.snapshot() });
+      if (!this.finished && !this.disposed && !this.init.compare) post({ type: "viewer-state", sessionId: this.init.sessionId, snapshot: this.model.snapshot() });
     });
   }
 
@@ -458,11 +643,15 @@ class MergeViewer {
     if (sessionId !== this.init.sessionId) return;
     this.finished = false;
     this.setSaving(false);
+    const updates = [...this.deferredUpdates];
+    this.deferredUpdates.clear();
+    for (const [side, { text, revision, force }] of updates) this.updateCompareSide(sessionId, side, text, revision, force);
   }
 
   private setSaving(saving: boolean): void {
     this.root.classList.toggle("mv-saving", saving);
     this.views[BASE]?.dispatch({ effects: this.savingCompartment.reconfigure(savingLock(saving)) });
+    if (this.init.compare) this.views[RIGHT]?.dispatch({ effects: this.localSavingCompartment.reconfigure(savingLock(saving)) });
   }
 
   // ── Rendering ──
@@ -549,11 +738,45 @@ class MergeViewer {
         .sort((a, b) => a[0] - b[0])
         .map(([line, operations]) => new OperationsMarker(operations, `${line}:${operations.map((operation) => operation.key).join("|")}`).range(lineStart(line))),
     );
-    return { lines, marks, gutterLines, ops };
+    return { lines, marks, gutterLines, ops, folds: this.buildFolds(side, highlight.changes) };
+  }
+
+  /** Folds of the unchanged lines expanded by an "N unchanged lines" click (until the setting changes). */
+  private readonly expandedFolds = new Set<number>();
+
+  /**
+   * FoldingModelSupport.install with getContextRange() = 4: the unchanged lines more than four lines
+   * away from every change fold. The regions are the same in all editors (counted in order).
+   */
+  private buildFolds(side: ThreeSide, changes: TextMergeChange[]): DecorationSet {
+    if (!this.settings.collapseUnchanged) return Decoration.none;
+    const CONTEXT = 4;
+    const doc = this.views[side].state.doc;
+    const ranges: Array<[number, number]> = [];
+    let from = 0;
+    const sorted = [...changes].sort((a, b) => a.getStartLine(side) - b.getStartLine(side));
+    for (const change of sorted) {
+      ranges.push([from, change.getStartLine(side) - CONTEXT]);
+      from = Math.max(from, change.getEndLine(side) + CONTEXT);
+    }
+    ranges.push([from, doc.lines]);
+    const folds: Array<ReturnType<Decoration["range"]>> = [];
+    ranges.forEach(([start, end], index) => {
+      // A region keeps the change's context lines; a too small one stays (DiffDrawUtil folds 2+ lines).
+      if (end - start < 2 || this.expandedFolds.has(index)) return;
+      const fromPos = doc.line(start + 1).from;
+      const toPos = doc.line(Math.min(end, doc.lines)).to;
+      folds.push(Decoration.replace({ block: true, widget: new UnchangedFoldWidget(end - start, index, (fold) => {
+        this.expandedFolds.add(fold);
+        this.refresh();
+      }) }).range(fromPos, toPos));
+    });
+    return Decoration.set(folds, true);
   }
 
   /** ThreesideMergeHighlighters.installOperations. */
   private operationsFor(change: TextMergeChange, side: ThreeSide): Operation[] {
+    if (this.init.compare) return this.compareOperations(change, side);
     const operations: Operation[] = [];
     const ctrlHint = change.isConflict ? `\n${isMac ? "Cmd" : "Ctrl"}+click to resolve conflict` : "";
     if (side === BASE) {
@@ -757,9 +980,22 @@ class MergeViewer {
       { key: "Shift-F7", run: () => (this.navigate(false), true) },
       { key: "Mod-Alt-ArrowDown", run: () => (this.navigate(true), true) },
       { key: "Mod-Alt-ArrowUp", run: () => (this.navigate(false), true) },
-      { key: "Mod-Enter", run: () => (void this.finishWith("RESOLVED"), true) },
-      { key: "Mod-z", run: (view: EditorView) => undo(this.views[BASE]) || view === this.views[BASE] },
-      { key: "Mod-Shift-z", run: (view: EditorView) => redo(this.views[BASE]) || view === this.views[BASE] },
+      { key: "Mod-Enter", run: () => (!this.init.compare && void this.finishWith("RESOLVED"), true) },
+      // ReplaceSelectedChangesAction copies Diff.ApplyLeftSide / Diff.ApplyRightSide (getReplaceActionId):
+      // Unstage (Left → Middle) and Stage (Right → Middle).
+      ...([[LEFT, BASE], [RIGHT, BASE]] as Array<[ThreeSide, ThreeSide]>).map(([source, target]) => ({
+        key: compareShortcut(source, target, isMac)!.key,
+        run: (view: EditorView) => {
+          if (!this.init.compare) return false;
+          const side = this.views.indexOf(view) as ThreeSide;
+          if (source === LEFT ? side === RIGHT : side !== RIGHT) return true;
+          const changes = this.selectedChanges(side, (change) => change.isChange(source === LEFT ? LEFT : RIGHT));
+          if (changes.length > 0) this.replaceCompareChanges(changes, source, target);
+          return true;
+        },
+      })),
+      { key: "Mod-z", run: (view: EditorView) => (this.init.compare && view !== this.views[LEFT] ? undo(view) : undo(this.views[BASE]) || view === this.views[BASE]) },
+      { key: "Mod-Shift-z", run: (view: EditorView) => (this.init.compare && view !== this.views[LEFT] ? redo(view) : redo(this.views[BASE]) || view === this.views[BASE]) },
     ];
   }
 
@@ -767,16 +1003,31 @@ class MergeViewer {
 
   private renderToolbar(): void {
     const toolbar = this.root.querySelector<HTMLElement>(".mv-toolbar")!;
-    toolbar.innerHTML = `
+    // SimpleThreesideDiffViewer: navigation, the differences status and settings; nothing to apply.
+    if (this.init.compare) toolbar.innerHTML = `
       <button class="ig-icon-button" data-action="prev" title="Previous Difference (Shift+F7)"><span class="codicon codicon-arrow-up"></span></button>
       <button class="ig-icon-button" data-action="next" title="Next Difference (F7)"><span class="codicon codicon-arrow-down"></span></button>
       <button class="ig-icon-button mv-dropdown" data-action="compare" title="Compare Contents"><span class="codicon codicon-diff"></span><span class="codicon codicon-chevron-down mv-dropdown-arrow"></span></button>
       <span class="mv-toolbar-separator"></span>
-      <button class="ig-text-button" data-action="apply-left" title="Apply Non-Conflicting Changes from the Left Side"><span class="mv-tb-icon">${ICONS.arrowRight}</span>Left</button>
-      <button class="ig-text-button" data-action="apply-all" title="Apply All Non-Conflicting Changes"><span class="mv-tb-icon mv-tb-both">${ICONS.arrowRight}${ICONS.arrowLeft}</span>All</button>
-      <button class="ig-text-button" data-action="apply-right" title="Apply Non-Conflicting Changes from the Right Side"><span class="mv-tb-icon">${ICONS.arrowLeft}</span>Right</button>
+      <button class="ig-icon-button" data-action="collapse" title="Collapse Unchanged Fragments" aria-pressed="false"><span class="codicon codicon-collapse-all"></span></button>
+      <button class="ig-icon-button" data-action="sync" title="Synchronize Scrolling" aria-pressed="false"><span class="codicon codicon-arrow-swap mv-sync-icon"></span></button>
+      <span class="mv-spacer"></span>
+      <span class="mv-status"></span>
+      <button class="ig-icon-button" data-action="settings" title="Settings"><span class="codicon codicon-settings-gear"></span></button>`;
+    else toolbar.innerHTML = `
+      <button class="ig-icon-button" data-action="prev" title="Previous Difference (Shift+F7)"><span class="codicon codicon-arrow-up"></span></button>
+      <button class="ig-icon-button" data-action="next" title="Next Difference (F7)"><span class="codicon codicon-arrow-down"></span></button>
+      <button class="ig-icon-button mv-dropdown" data-action="compare" title="Compare Contents"><span class="codicon codicon-diff"></span><span class="codicon codicon-chevron-down mv-dropdown-arrow"></span></button>
+      <span class="mv-toolbar-separator"></span>
+      <span class="mv-toolbar-label">Apply non-conflicting changes:</span>
+      <button class="ig-icon-button" data-action="apply-left" title="Apply Non-Conflicting Changes from the Left Side"><span class="mv-tb-icon">${ICONS.arrowRight}</span></button>
+      <button class="ig-icon-button" data-action="apply-all" title="Apply All Non-Conflicting Changes"><span class="mv-tb-icon mv-tb-both">${ICONS.arrowRight}${ICONS.arrowLeft}</span></button>
+      <button class="ig-icon-button" data-action="apply-right" title="Apply Non-Conflicting Changes from the Right Side"><span class="mv-tb-icon">${ICONS.arrowLeft}</span></button>
       <button class="ig-icon-button" data-action="magic" title="Resolve Simple Conflicts"><span class="mv-tb-icon">${ICONS.magic}</span></button>
       <button class="ig-icon-button" data-action="revert" title="Revert Conflict Resolution"><span class="codicon codicon-discard"></span></button>
+      <span class="mv-toolbar-separator"></span>
+      <button class="ig-icon-button" data-action="collapse" title="Collapse Unchanged Fragments" aria-pressed="false"><span class="codicon codicon-collapse-all"></span></button>
+      <button class="ig-icon-button" data-action="sync" title="Synchronize Scrolling" aria-pressed="false"><span class="codicon codicon-arrow-swap mv-sync-icon"></span></button>
       <span class="mv-spacer"></span>
       <span class="mv-status"></span>
       <button class="ig-icon-button" data-action="settings" title="Settings"><span class="codicon codicon-settings-gear"></span></button>`;
@@ -812,6 +1063,16 @@ class MergeViewer {
         case "settings":
           this.showSettingsPopup(rect.right, rect.bottom + 2);
           break;
+        case "sync":
+          // MyToggleAutoScrollAction in the toolbar (also in Settings).
+          this.updateSettings({ syncScroll: !this.settings.syncScroll });
+          this.updateToolbar();
+          break;
+        case "collapse":
+          this.expandedFolds.clear();
+          this.updateSettings({ collapseUnchanged: !this.settings.collapseUnchanged });
+          this.refresh();
+          break;
       }
     });
   }
@@ -823,6 +1084,12 @@ class MergeViewer {
       const button = toolbar.querySelector<HTMLButtonElement>(`button[data-action="${action}"]`);
       if (button) button.disabled = !enabled;
     };
+    const sync = toolbar.querySelector<HTMLButtonElement>('button[data-action="sync"]');
+    sync?.classList.toggle("mv-toggled", this.settings.syncScroll);
+    sync?.setAttribute("aria-pressed", String(this.settings.syncScroll));
+    const collapse = toolbar.querySelector<HTMLButtonElement>('button[data-action="collapse"]');
+    collapse?.classList.toggle("mv-toggled", !!this.settings.collapseUnchanged);
+    collapse?.setAttribute("aria-pressed", String(!!this.settings.collapseUnchanged));
     enable("apply-left", this.model.hasNonConflictedChanges(LEFT));
     enable("apply-all", this.model.hasNonConflictedChanges(BASE));
     enable("apply-right", this.model.hasNonConflictedChanges(RIGHT));
@@ -837,22 +1104,38 @@ class MergeViewer {
     const status = toolbar.querySelector<HTMLElement>(".mv-status")!;
     const changesText = changes === 0 ? "No changes" : changes === 1 ? "1 change" : `${changes} changes`;
     const conflictsText = conflicts === 0 ? "No conflicts" : conflicts === 1 ? "1 conflict" : `${conflicts} conflicts`;
-    const done = changes === 0 && conflicts === 0;
+    // ThreesideTextDiffViewerEx uses the same text, without the "resolved" icon.
+    const done = !this.init.compare && changes === 0 && conflicts === 0;
     status.classList.toggle("mv-status-done", done);
-    status.innerHTML = `${done ? '<span class="codicon codicon-pass-filled"></span>' : ""}${escapeHtml(`${changesText}, ${conflictsText}`)}`;
+    // ij/c12-ij-three.png, ij/c12-ij-merge-window.png: "2 changes. No conflicts." / "No changes. 1 conflict."
+    const statusText = `${changesText}. ${conflictsText}.`;
+    status.innerHTML = `${done ? '<span class="codicon codicon-pass-filled"></span>' : ""}${escapeHtml(statusText)}`;
   }
 
   /** TextShowPartialDiffAction / ShowDiffWithBaseAction. */
   private showComparePopup(x: number, y: number): void {
+    if (this.init.compare) {
+      // SimpleThreesideDiffViewer.createToolbarActions: MIDDLE_LEFT, MIDDLE_RIGHT, LEFT_RIGHT (action.Diff.ComparePartial.Generic).
+      const texts = this.views.map((view) => view.state.doc.toString()) as [string, string, string];
+      const sides = (first: ThreeSide, second: ThreeSide) => () => post({ type: "viewer-compare-sides", sides: [first, second], texts });
+      showPopup(x, y, [
+        { label: "Compare Contents", disabled: true },
+        { label: "Middle and Left", action: sides(BASE, LEFT) },
+        { label: "Middle and Right", action: sides(BASE, RIGHT) },
+        { label: "Left and Right", action: sides(LEFT, RIGHT) },
+      ]);
+      return;
+    }
     const compare = (mode: CompareContentsMode) => post({ type: "viewer-compare", mode, result: this.views[BASE].state.doc.toString() });
+    // ij/editor-ij-m07-compare-popup.png: the popup is titled "Compare Contents", no separator.
     showPopup(x, y, [
-      { label: "Compare Left and Middle", action: () => compare("LEFT_MIDDLE") },
-      { label: "Compare Middle and Right", action: () => compare("RIGHT_MIDDLE") },
-      { label: "Compare Left and Right", action: () => compare("LEFT_RIGHT") },
-      { label: "", separator: true },
-      { label: "Show Diff Between Left and Base", action: () => compare("BASE_LEFT") },
-      { label: "Show Diff Between Result and Base", action: () => compare("BASE_RESULT") },
-      { label: "Show Diff Between Right and Base", action: () => compare("BASE_RIGHT") },
+      { label: "Compare Contents", disabled: true },
+      { label: "Left and Middle", action: () => compare("LEFT_MIDDLE") },
+      { label: "Right and Middle", action: () => compare("RIGHT_MIDDLE") },
+      { label: "Left and Right", action: () => compare("LEFT_RIGHT") },
+      { label: "Base and Left", action: () => compare("BASE_LEFT") },
+      { label: "Base and Middle", action: () => compare("BASE_RESULT") },
+      { label: "Base and Right", action: () => compare("BASE_RIGHT") },
     ]);
   }
 
@@ -970,6 +1253,32 @@ class MergeViewer {
   /** createEditorPopupActions. */
   private showEditorMenu(side: ThreeSide, x: number, y: number): void {
     const items: PopupItem[] = [];
+    if (this.init.compare) {
+      const view = this.views[side];
+      const selection = view.state.selection.main;
+      // SimpleThreesideDiffViewer.createEditorPopupActions: ReplaceSelectedChangesAction(LEFT→BASE, RIGHT→BASE, BASE→RIGHT),
+      // shown in the source editor (and in the modified one when the source is read-only).
+      const replace = (source: ThreeSide, target: ThreeSide, enabled: (change: TextMergeChange) => boolean): PopupItem => {
+        const changes = this.selectedChanges(side, enabled);
+        const kbd = compareShortcut(source, target, isMac);
+        return {
+          label: compareActionText(source, target),
+          disabled: changes.length === 0,
+          ...(kbd ? { kbd: kbd.label } : {}),
+          action: () => this.replaceCompareChanges(changes, source, target),
+        };
+      };
+      const compareItems: PopupItem[] = [];
+      if (side === LEFT || side === BASE) compareItems.push(replace(LEFT, BASE, (change) => change.isChange(LEFT)));
+      if (side === RIGHT) compareItems.push(replace(RIGHT, BASE, (change) => change.isChange(RIGHT)));
+      if (side === BASE) compareItems.push(replace(BASE, RIGHT, (change) => change.isChange(RIGHT)));
+      showPopup(x, y, [
+        ...compareItems,
+        { label: "", separator: true },
+        { label: "Copy", disabled: selection.empty, action: () => void navigator.clipboard.writeText(view.state.sliceDoc(selection.from, selection.to)) },
+      ]);
+      return;
+    }
     const add = (label: string, enabled: (change: TextMergeChange) => boolean, apply: (changes: TextMergeChange[]) => void, icon?: string) => {
       const changes = this.selectedChanges(side, enabled);
       items.push({ label, icon, disabled: changes.length === 0, action: () => this.runCommand(() => apply(changes)) });
@@ -1050,6 +1359,11 @@ class MergeViewer {
 
   private renderButtons(): void {
     const buttons = this.root.querySelector<HTMLElement>(".mv-buttons")!;
+    // A diff window has no bottom buttons.
+    if (this.init.compare) {
+      buttons.remove();
+      return;
+    }
     const cancelLabel = this.init.iterative ? "Save and Close" : "Cancel";
     const right = isMac
       ? `<button class="ig-button" data-result="CANCEL">${cancelLabel}</button><button class="ig-button ig-button-default" data-result="RESOLVED">Apply Changes</button>`
@@ -1120,6 +1434,7 @@ class MergeViewer {
 
   private doFinishMerge(result: MergeResultKind): void {
     if (this.finished) return;
+    this.flushCompareSave();
     this.finished = true;
     // What is shown now is what is saved: input still on its way is dropped.
     this.inputGate.cancelPending();
@@ -1174,17 +1489,21 @@ function unprocessedMessage(changes: number, conflicts: number): string {
 // ── Binary content (BinaryMergeTool) ──
 
 function showBinaryMerge(root: HTMLElement, init: MergeViewerInit): void {
+  // ij/editor-ij-m06-img-bin.png: the toolbar stays (Compare Contents, Settings), each side says
+  // DiffBundle "error.cant.show.diff.unknown.file.type".
+  const label = '<div class="mv-binary-label">Cannot show diff for an unknown file type</div>';
   root.innerHTML = `
     <div class="mv-root">
-      <div class="mv-titles">
-        <div class="mv-title">${escapeHtml(init.titles[0])}</div><div class="mv-title-gap"></div>
-        <div class="mv-title">${escapeHtml(init.titles[1])}</div><div class="mv-title-gap"></div>
-        <div class="mv-title">${escapeHtml(init.titles[2])}</div>
+      <div class="mv-toolbar">
+        <button class="ig-icon-button mv-dropdown" title="Compare Contents" disabled><span class="codicon codicon-diff"></span><span class="codicon codicon-chevron-down mv-dropdown-arrow"></span></button>
+        <span class="mv-toolbar-separator"></span>
+        <button class="ig-icon-button" title="Settings" disabled><span class="codicon codicon-settings-gear"></span></button>
       </div>
+      ${paneTitlesHtml(init, false)}
       <div class="mv-editors mv-binary">
-        <div class="mv-pane"><div class="mv-binary-label">Binary content</div></div><div class="mv-title-gap"></div>
-        <div class="mv-pane"><div class="mv-binary-label">Binary content</div></div><div class="mv-title-gap"></div>
-        <div class="mv-pane"><div class="mv-binary-label">Binary content</div></div>
+        <div class="mv-pane">${label}</div><div class="mv-title-gap"></div>
+        <div class="mv-pane">${label}</div><div class="mv-title-gap"></div>
+        <div class="mv-pane">${label}</div>
       </div>
       <div class="mv-buttons">
         <button class="ig-button" data-result="LEFT">Accept Left</button>
@@ -1200,8 +1519,32 @@ function showBinaryMerge(root: HTMLElement, init: MergeViewerInit): void {
 }
 
 let container: HTMLElement;
+/** HEAD | Staged | Local still loading (the window it belongs to), until its viewer-init. */
+let loadingSession: number | undefined;
+
+/**
+ * CacheDiffRequestProcessor shows LoadingDiffRequest ("Loading...") while the request is loaded;
+ * here the window also says what it waits for, and can be cancelled (closing it).
+ */
+function showLoading(sessionId: number, message: string, detail: string, button = "Cancel", error = false): void {
+  if (viewer) return;
+  loadingSession = sessionId;
+  container.innerHTML = `
+    <div class="mv-loading${error ? " mv-loading-error" : ""}" role="${error ? "alert" : "status"}">
+      <div class="mv-loading-message">${escapeHtml(message)}</div>
+      ${detail ? `<div class="mv-loading-detail">${escapeHtml(detail)}</div>` : ""}
+      <button class="ig-button mv-loading-cancel" type="button">${escapeHtml(button)}</button>
+    </div>`;
+  container.querySelector(".mv-loading-cancel")!.addEventListener("click", cancelLoading);
+}
+
+function cancelLoading(): void {
+  if (loadingSession === undefined || viewer) return;
+  post({ type: "viewer-cancel", sessionId: loadingSession });
+}
 
 function restartViewer(init: MergeViewerInit): void {
+  loadingSession = undefined;
   closePopup();
   closeMessageDialogs();
   viewer?.dispose();
@@ -1220,12 +1563,32 @@ export function initMergeViewer(root: HTMLElement): void {
   window.addEventListener("message", (event) => {
     const message = event.data;
     if (message?.type === "viewer-init") restartViewer(message.init);
+    else if (message?.type === "viewer-loading") showLoading(message.sessionId, message.message, message.detail);
+    else if (message?.type === "viewer-error") showLoading(message.sessionId, message.message, message.detail, "Close", true);
     else if (message?.type === "viewer-finish-failed") viewer?.finishFailed(message.sessionId);
+    else if (message?.type === "viewer-compare-update") viewer?.updateCompareSide(message.sessionId, message.side, message.text, message.revision, message.force);
+    else if (message?.type === "viewer-compare-saved") viewer?.compareSaved(message.sessionId, message.version, message.sides);
+    else if (message?.type === "viewer-compare-save-failed") viewer?.compareSaveFailed(message.sessionId, message.version, message.sides);
   });
+  // HEAD | Staged | Local: edits not sent yet (a large text's, see onCompareEdited) go out right away
+  // when the window may be about to close — hidden, unloaded, left for the tab bar, or a shortcut
+  // such as ⌘W / Ctrl+F4 pressed in it (the webview sees the key before the workbench closes the tab).
+  const flush = () => viewer?.flushCompareSave();
+  window.addEventListener("pagehide", flush);
+  window.addEventListener("blur", flush);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") flush();
+  });
+  window.addEventListener("keydown", (event) => {
+    if (event.metaKey || event.ctrlKey || event.altKey) flush();
+  }, true);
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && !document.querySelector(".ig-modal-overlay, .ig-popup") && viewer) {
       event.preventDefault();
       void viewer.finishWith("CANCEL");
+    } else if (event.key === "Escape" && !viewer && loadingSession !== undefined) {
+      event.preventDefault();
+      cancelLoading();
     }
   });
 }

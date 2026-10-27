@@ -263,6 +263,13 @@ body {
   cursor: default;
 }
 
+/* The shortcut of a popup action, right-aligned in gray (ActionMenuItem accelerator). */
+.ig-popup-kbd {
+  margin-left: auto;
+  padding-left: 24px;
+  color: var(--ig-fg-dim);
+}
+
 .ig-popup-icon {
   width: 18px;
   display: inline-flex;
@@ -335,9 +342,7 @@ body {
   overflow: hidden;
 }
 
-.cd-table:focus-visible {
-  border-color: var(--ig-accent);
-}
+/* The IntelliJ tree table shows the focus by its selection color only, no focus border. */
 
 .cd-table.disabled::after {
   content: "";
@@ -570,6 +575,29 @@ body {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  /* DiffUtil.getDiffContentForeground: titles in the text color, the file name after "Result" in gray. */
+  color: var(--ig-fg);
+}
+
+.mv-title b {
+  font-weight: 600;
+}
+
+.mv-title-lock {
+  font-size: 12px;
+  margin-right: 3px;
+  vertical-align: -2px;
+  color: var(--ig-fg-muted);
+}
+
+.mv-title-file {
+  margin-left: 8px;
+  color: var(--ig-fg-muted);
+}
+
+.mv-toolbar-label {
+  padding: 0 4px 0 2px;
+  white-space: nowrap;
 }
 
 .mv-title-gap {
@@ -781,6 +809,38 @@ body {
 
 .mv-binary-label {
   color: var(--ig-fg-muted);
+  text-align: center;
+  padding: 0 12px;
+}
+
+/* HEAD | Staged | Local not loaded yet (LoadingDiffRequest: DiffUtil.createMessagePanel "Loading..."). */
+.mv-loading {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background: var(--ig-panel);
+  padding: 0 16px;
+  text-align: center;
+}
+
+.mv-loading-message {
+  color: var(--ig-fg-muted);
+}
+
+.mv-loading-detail {
+  color: var(--ig-fg-muted);
+  max-width: 520px;
+}
+
+.mv-loading-cancel {
+  margin-top: 4px;
+}
+
+.mv-loading-error .mv-loading-message {
+  color: var(--ig-fg);
 }
 
 .cd-group .cd-col-name,
@@ -813,4 +873,43 @@ body {
 .mv-saving .mv-buttons,
 .mv-saving .mv-op {
   pointer-events: none;
+}
+
+/* GitDefaultMergeDialogCustomizer.getTitleWithShowDetailsAction: "Show Details" at the right of the title. */
+.mv-title .mv-title-details {
+  margin-left: auto;
+  padding-left: 8px;
+  color: var(--vscode-textLink-foreground);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.mv-title .mv-title-details:hover {
+  text-decoration: underline;
+}
+
+.mv-title .mv-title-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mv-title:has(.mv-title-details) {
+  display: flex;
+  align-items: center;
+}
+
+/* FoldingModelSupport: a collapsed run of unchanged lines, a wavy line (ij/c12-ij-merge-collapsed.png). */
+.mv-fold {
+  height: 12px;
+  background: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='16' height='12'><path d='M0 6 Q4 2 8 6 T16 6' fill='none' stroke='%23b4b8bf' stroke-width='1'/></svg>") repeat-x center;
+  cursor: pointer;
+  user-select: none;
+}
+
+.ig-icon-button.mv-toggled {
+  background: var(--vscode-toolbar-activeBackground, rgba(128, 128, 128, 0.2));
+}
+
+.mv-sync-icon {
+  transform: rotate(90deg);
 }

@@ -36,8 +36,9 @@ describe("Git Log webview regressions", () => {
     expect(menu).toContain('label: "Show Diff"');
     expect(menu).toContain('label: "Compare with Local"');
     expect(menu).toContain('type: "copy-to-clipboard"');
-    expect(menu).toContain("selectCommit(hash)");
-    expect(menu).toContain("openCommitFirstDiff(hash)");
+    // D20: the row's repository goes with the hash (two clones list the same hash).
+    expect(menu).toContain("selectCommitRow(hash, commit.root");
+    expect(menu).toContain("openCommitFirstDiff(hash, commit.root");
     expect(menu).toContain('type: "compare-with-local"');
 
     for (const mainLogOnlyAction of [
@@ -79,10 +80,6 @@ describe("Git Log webview regressions", () => {
     );
     const clearConflict = sourceBetween(
       "function clearConflictPresentation(",
-      "function showConflictFiles(",
-    );
-    const showConflicts = sourceBetween(
-      "function showConflictFiles(",
       "// ── New Helper Functions ──",
     );
 
@@ -95,9 +92,9 @@ describe("Git Log webview regressions", () => {
     expect(clearConflict).toContain("state.conflictFiles = []");
     expect(clearConflict).toContain("state.showingConflicts = false");
     expect(clearConflict).toContain("renderCommitDetail()");
-    expect(showConflicts).toMatch(
-      /files\.length === 0[\s\S]*clearConflictPresentation\(\)/,
-    );
+    // IntelliJ's Log has no Conflict Files panel: the Commit view and Resolve Conflicts… are the way in (E-14).
+    expect(webviewSource).not.toContain("function showConflictFiles(");
+    expect(webviewSource).not.toContain("⚠ Conflict Files");
   });
 
   it("stash row keyboard handler does not intercept focused action buttons", () => {
@@ -149,31 +146,40 @@ describe("Git Log webview regressions", () => {
     expect(branchTree).toContain("selectBranchTreeLabel(labels[next])");
   });
 
-  it("compact filter trigger exposes and tracks its dialog state", () => {
-    const filtersDialog = sourceBetween(
-      "function showLogFiltersDialog(",
-      "function renderCommitList(",
-    );
-
-    expect(webviewSource).toMatch(
-      /id="btn-compact-filters"[^>]*aria-haspopup="dialog"[^>]*aria-expanded="false"/,
-    );
-    expect(filtersDialog).toContain(
-      'trigger?.setAttribute("aria-expanded", "true")',
-    );
-    expect(filtersDialog).toContain(
-      'trigger?.setAttribute("aria-expanded", "false")',
-    );
+  it("filters that do not fit move into the toolbar's \">\" popup instead of a custom dialog", () => {
+    const toolbar = sourceBetween("function renderFilterToolbar(", "/** The file whose history is shown");
+    expect(toolbar).toMatch(/id="btn-filter-overflow"[^>]*aria-haspopup="menu"[^>]*hidden/);
+    expect(toolbar).not.toContain("btn-compact-filters");
+    // IntelliJ's Log toolbar has no Hide Git Branches / More Actions buttons.
+    expect(toolbar).not.toContain("btn-toggle-refs");
+    expect(toolbar).not.toContain("btn-more-actions");
+    const layout = sourceBetween("function layoutFilterStrip(", "function showFilterOverflowMenu(");
+    expect(layout).toContain("more.hidden = false");
+    expect(layout).toContain("items[i].hidden = true");
   });
 
-  it("Git Console lines read like GitVcsConsoleWriter: \"HH:mm:ss.SSS: git …\"", () => {
+  it("Git Console lines read like GitVcsConsoleWriter: \"HH:mm:ss.SSS: [root] git …\"", () => {
     const consoleTab = sourceBetween(
       "function renderConsoleTab(",
       "// ── Feature 3: Column Resize",
     );
 
-    expect(consoleTab).toContain('${formatConsoleTime(e.timestamp)}:</span>');
-    expect(consoleTab).toContain('<span class="console-cmd">${escapeHtml(e.command)}</span>');
-    expect(consoleTab).not.toContain('$ ${escapeHtml(e.command)}');
+    expect(consoleTab).toContain('`${formatConsoleTime(entry.timestamp)}: [${entry.root}] ${entry.command}`');
+    // ConsoleView toolbar: Soft-Wrap, Scroll to the End, Clear All (no Refresh, no "Back to Log").
+    expect(consoleTab).toContain('title="Soft-Wrap"');
+    expect(consoleTab).toContain('title="Scroll to the End"');
+    expect(consoleTab).toContain('title="Clear All"');
+    expect(consoleTab).toContain('{ type: "clear-console-log" }');
+    expect(webviewSource).not.toContain('id="btn-back-log"');
+  });
+
+  it("Console is a closable tab next to Log that a new console line reopens (VcsConsoleTabService.addMessage)", () => {
+    const tabs = sourceBetween("function renderToolWindowTabs(", "function renderConsoleTab(");
+    expect(tabs).toContain('data-view-tab="${escapeHtml(tab.id)}"');
+    expect(tabs).toContain('id="tw-tab-console-close"');
+    expect(tabs).toMatch(/tw-tab-console-close[\s\S]*state\.consoleTabOpen = false/);
+    const consoleCase = sourceBetween('case "console-output": {', 'case "reword-dialog":');
+    expect(consoleCase).toMatch(/newest > state\.consoleSeenId && !state\.consoleTabOpen/);
+    expect(consoleCase).toContain("state.consoleTabOpen = true");
   });
 });

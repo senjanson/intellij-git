@@ -54,11 +54,12 @@ describe("GitServiceManager", () => {
   });
 
   it("GitFileContentProvider 根据 URI 中的 root 参数选择正确仓库", async () => {
-    const getFileAtRevision = vi.fn().mockResolvedValue("repo-b content");
+    // D22-B: Git's bytes of the version, decoded as the file is.
+    const getFileBytes = vi.fn().mockResolvedValue(Buffer.from("repo-b content"));
     const manager = {
       getGitServiceByRoot: vi.fn().mockReturnValue({
-        getFileAtRevision,
-        getFileFromIndex: vi.fn(),
+        workspaceRoot: "/repo-b",
+        getFileBytes,
       }),
       getGitService: vi.fn(),
     } as any;
@@ -74,7 +75,7 @@ describe("GitServiceManager", () => {
     } as any);
 
     expect(manager.getGitServiceByRoot).toHaveBeenCalledWith("/repo-b");
-    expect(getFileAtRevision).toHaveBeenCalledWith("HEAD", "src/file.ts");
+    expect(getFileBytes).toHaveBeenCalledWith("HEAD:src/file.ts");
     expect(content).toBe("repo-b content");
   });
 

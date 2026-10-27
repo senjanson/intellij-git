@@ -1,13 +1,20 @@
 import * as vscode from "vscode";
 import * as path from "path";
+import { AsyncLocalStorage } from "async_hooks";
 import { GitService } from "../git/GitService";
-import { GitFileContentProvider } from "./GitFileContentProvider";
+import { GitFileContentProvider, executeDiff } from "./GitFileContentProvider";
 import { getFromRevision } from "./getFromRevision";
 import { getNonce } from "../utils/nonce";
+import { joinRootLogs } from "../git/projectRoots";
+import { ambiguousCommit, hasCommitObject, messageCommitHashes, notOfThisLog } from "../git/commitMessageHashes";
 import {
+  CommitInfo,
   ExtensionToWebviewMessage,
   WebviewToExtensionMessage,
 } from "../types";
+
+/** Where a message of the panel acts: a compared repository, or refused (with the reason shown). */
+type Route = { service?: GitService; refused?: string };
 
 /**
  * Editor-area webview panel that mirrors IntelliJ's "Compare with 'X'" view —
@@ -18,10 +25,22 @@ import {
 export class CompareBranchesPanel {
   private static readonly _viewType = "intellijGit.compareBranches";
   private static readonly _panels = new Map<string, CompareBranchesPanel>();
+  /** The Git Log's handler for the Log actions of the panes (Cherry-Pick), set by GitLogPanelProvider. */
+  static logActionHandler: ((msg: WebviewToExtensionMessage, service: GitService) => Promise<void>) | undefined;
 
   private readonly _panel: vscode.WebviewPanel;
   private readonly _disposables: vscode.Disposable[] = [];
-  private readonly _workspaceRoot: string;
+  /** The repository a message acts in: the root of its commit with several repositories. */
+  private readonly _serviceContext = new AsyncLocalStorage<GitService>();
+  /**
+   * Several repositories (GitCompareBranchesUi with all the repositories of the branch): the roots
+   * of each hash — clones share commits, so one hash can be a commit of several of them.
+   */
+  private readonly _hashRoots = new Map<string, GitService[]>();
+  /** The repository of the commit whose details were loaded last (file actions of an older webview). */
+  private _detailService?: GitService;
+  /** The Git lookups of commits that route messages, pending (_route). */
+  private _lookups?: Promise<Route>;
   private _disposed = false;
   private _compareGeneration = 0;
   /** Paths filter of each pane (VcsLogClassicFilterUi structure filter). */
@@ -32,14 +51,16 @@ export class CompareBranchesPanel {
   /** The webview's number of the latest Paths request per pane. */
   private readonly _webviewRequestIds: { top?: number; bottom?: number } = {};
 
+  /** @param services several repositories: one comparison of all of them (GitBranchesUIHandler.compare(repositories, …)). */
   static show(
     extensionUri: vscode.Uri,
     gitService: GitService,
     branch: string,
     otherBranch: string,
+    services: GitService[] = [gitService],
   ): void {
     const key = CompareBranchesPanel._key(
-      gitService.workspaceRoot,
+      services.map((service) => service.workspaceRoot).join("\n"),
       branch,
       otherBranch,
     );
@@ -49,7 +70,7 @@ export class CompareBranchesPanel {
       void existing._loadCompareData();
       return;
     }
-    new CompareBranchesPanel(extensionUri, gitService, branch, otherBranch);
+    new CompareBranchesPanel(extensionUri, gitService, branch, otherBranch, services);
   }
 
   /** GitCompareBranchesUi.getEditorTabName: "Compare: <branch> and <other>". */
@@ -67,11 +88,11 @@ export class CompareBranchesPanel {
 
   private constructor(
     private readonly _extensionUri: vscode.Uri,
-    private readonly _gitService: GitService,
+    private readonly _primaryService: GitService,
     private readonly _branch: string,
     private readonly _otherBranch: string,
+    private readonly _services: GitService[] = [_primaryService],
   ) {
-    this._workspaceRoot = _gitService.workspaceRoot;
     this._panel = vscode.window.createWebviewPanel(
       CompareBranchesPanel._viewType,
       CompareBranchesPanel._title(_branch, _otherBranch),
@@ -88,27 +109,133 @@ export class CompareBranchesPanel {
 
     this._panel.onDidDispose(() => this._dispose(), null, this._disposables);
 
-    CompareBranchesPanel._panels.set(
-      CompareBranchesPanel._key(
-        this._workspaceRoot,
-        this._branch,
-        this._otherBranch,
-      ),
-      this,
-    );
+    CompareBranchesPanel._panels.set(this._panelKey(), this);
+  }
+
+  private _panelKey(): string {
+    return CompareBranchesPanel._key(this._services.map((service) => service.workspaceRoot).join("\n"), this._branch, this._otherBranch);
+  }
+
+  /** The repository of the running message (see _serviceFor). */
+  private get _gitService(): GitService {
+    return this._serviceContext.getStore() ?? this._primaryService;
+  }
+
+  private get _workspaceRoot(): string {
+    return this._gitService.workspaceRoot;
+  }
+
+  /**
+   * A message about a commit acts in the commit's repository — the one of the row it came from
+   * (`repositoryRoot`, VcsLogUtil.getRoot), which must be one of this comparison's; without it,
+   * the one repository that has the commits it names. A commit of several repositories without
+   * the row's, or a repository not compared here, is refused rather than run in a guessed one.
+   * Messages naming no commit (a file of the shown details from an older webview) act in the
+   * repository of the details loaded last.
+   */
+  private _route(msg: WebviewToExtensionMessage): Route | Promise<Route> {
+    const route = this._lookups ? this._lookups.then(() => this._routeMessage(msg)) : this._routeMessage(msg);
+    if (!(route instanceof Promise)) return route;
+    // A Git lookup: the messages after it wait for it, in the order they came.
+    const tracked = route.catch((error: unknown): Route => ({ refused: `Cannot run the action: ${error instanceof Error ? error.message : String(error)}` }));
+    this._lookups = tracked;
+    void tracked.then(() => {
+      if (this._lookups === tracked) this._lookups = undefined;
+    });
+    return tracked;
+  }
+
+  private _routeMessage(msg: WebviewToExtensionMessage): Route | Promise<Route> {
+    if (msg.repositoryRoot) {
+      const own = this._services.find((service) => service.workspaceRoot === msg.repositoryRoot);
+      return own ? { service: own } : { refused: notOfThisLog(msg.repositoryRoot) };
+    }
+    const hashes = messageCommitHashes(msg);
+    const fallback = this._detailService ?? this._primaryService;
+    if (this._services.length === 1) return { service: this._primaryService };
+    const known = hashes.map((hash) => this._knownServicesOfCommit(hash));
+    const byServices = (services: GitService[][]): Route => {
+      const all = [...new Set(services.flat())];
+      if (all.length > 1) {
+        return { refused: ambiguousCommit(hashes.find((_, index) => services[index].length > 1), all.map((service) => service.workspaceRoot)) };
+      }
+      return { service: all[0] ?? fallback };
+    };
+    if (known.every((services) => services.length > 0)) return byServices(known);
+    // A commit the panes do not list: each compared repository is asked.
+    return Promise.all(hashes.map((hash, index) => known[index].length > 0 ? known[index] : this._lookUpServicesOfCommit(hash))).then(byServices);
+  }
+
+  /** The compared repositories whose rows (shown so far) list the commit. */
+  private _knownServicesOfCommit(hash: string): GitService[] {
+    const known = new Set<GitService>();
+    for (const [commit, services] of this._hashRoots) if (commit.startsWith(hash)) for (const service of services) known.add(service);
+    return [...known];
+  }
+
+  /** The compared repositories that have the commit, asking each one. */
+  private async _lookUpServicesOfCommit(hash: string): Promise<GitService[]> {
+    const found = await Promise.all(this._services.map((service) =>
+      hasCommitObject(service, hash).then((found) => (found ? service : undefined), () => undefined)));
+    return found.filter((service): service is GitService => !!service);
+  }
+
+  /** The answers name the repository of a comparison of several (the rows carry it too). */
+  private _rowRoot(): { root?: string } {
+    return this._services.length > 1 ? { root: this._gitService.workspaceRoot } : {};
+  }
+
+  /** A refused message: the error, and the answer a request waits for. */
+  private _refuse(msg: WebviewToExtensionMessage, reason: string): void {
+    if (msg.type === "fetch-commit-detail") {
+      this._post({ type: "commit-detail-error", hash: msg.hash, requestId: msg.requestId, message: reason });
+    } else if (msg.type === "fetch-branches-containing") {
+      this._post({ type: "branches-containing-loaded", hash: msg.hash, branches: [] });
+    } else {
+      void vscode.window.showErrorMessage(reason);
+    }
   }
 
   private _wireMessages(): void {
     this._disposables.push(
       this._panel.webview.onDidReceiveMessage(
         async (msg: WebviewToExtensionMessage) => {
+          let route = this._route(msg);
+          if (route instanceof Promise) route = await route;
+          if (this._disposed) return;
+          if (route.refused) {
+            this._refuse(msg, route.refused);
+            return;
+          }
+          return this._serviceContext.run(route.service ?? this._primaryService, async () => {
           if (this._disposed) return;
           try {
           switch (msg.type) {
-          case "webview-ready":
+          case "webview-ready": {
+            await this._loadCompareData();
+            // "me" of the panes' User filter.
+            const ident = await Promise.resolve().then(() => this._gitService.getCurrentUserIdent()).catch(() => "");
+            if (ident && !this._disposed) {
+              const match = ident.match(/^(.*?)\s*<([^>]*)>$/);
+              this._post({ type: "log-current-user", name: match?.[1] ?? ident, email: match?.[2] ?? "" });
+            }
+            break;
+          }
+          case "cherry-pick":
+            // VcsCherryPickAction of a pane runs as in the Log, then the panes reload.
+            await CompareBranchesPanel.logActionHandler?.(msg, this._gitService);
             await this._loadCompareData();
             break;
+          // The changes browser of the details has the Log's file actions (VcsLogChangesBrowser):
+          // they run as in the Log, in the repository of the commit they name.
+          case "apply-selected-changes":
+          case "open-diff-in-new-tab":
+          case "diff-before-with-local":
+          case "edit-source":
+            await CompareBranchesPanel.logActionHandler?.(msg, this._gitService);
+            break;
           case "fetch-commit-detail":
+            this._detailService = this._gitService;
             try {
               const { commits } = await this._gitService.getCommitDetail(
                 msg.hash,
@@ -121,6 +248,7 @@ export class CompareBranchesPanel {
                 commit,
                 files,
                 requestId: msg.requestId,
+                ...this._rowRoot(),
               });
             } catch (e: any) {
               this._post({
@@ -128,6 +256,7 @@ export class CompareBranchesPanel {
                 hash: msg.hash,
                 requestId: msg.requestId,
                 message: `Failed to load commit: ${e.message}`,
+                ...this._rowRoot(),
               });
 
             }
@@ -140,12 +269,14 @@ export class CompareBranchesPanel {
                 type: "branches-containing-loaded",
                 hash: msg.hash,
                 branches,
+                ...this._rowRoot(),
               });
             } catch {
               this._post({
                 type: "branches-containing-loaded",
                 hash: msg.hash,
                 branches: [],
+                ...this._rowRoot(),
               });
             }
             break;
@@ -179,9 +310,7 @@ export class CompareBranchesPanel {
             const title =
               msg.title ||
               `${msg.filePath} (${leftRef === "__empty__" ? "Initial" : leftRef.substring(0, 8)} ↔ ${rightRef.substring(0, 8)})`;
-            await vscode.commands.executeCommand(
-              "vscode.diff",
-              leftUri,
+            await executeDiff(leftUri,
               rightUri,
               title,
             );
@@ -199,6 +328,7 @@ export class CompareBranchesPanel {
               hash1: msg.hash,
               hash2: "__working__",
               files,
+              ...this._rowRoot(),
             });
             break;
           }
@@ -223,7 +353,7 @@ export class CompareBranchesPanel {
               !this._disposed && generation === this._compareGeneration && request === this._pathRequests[msg.pane];
             let result: Awaited<ReturnType<GitService["compareRangeCommits"]>>;
             try {
-              result = await this._gitService.compareRangeCommits(range, requestedPath || undefined);
+              result = await this._rangeCommits(range, requestedPath || undefined);
             } catch (error: any) {
               if (!current()) return;
               const message = `Compare failed: ${error?.message ?? error}`;
@@ -266,9 +396,7 @@ export class CompareBranchesPanel {
             const absPath = path.join(this._workspaceRoot, msg.filePath);
             const rightUri = vscode.Uri.file(absPath);
             const title = `${msg.filePath} (${msg.hash.substring(0, 8)} ↔ Local)`;
-            await vscode.commands.executeCommand(
-              "vscode.diff",
-              leftUri,
+            await executeDiff(leftUri,
               rightUri,
               title,
             );
@@ -307,6 +435,7 @@ export class CompareBranchesPanel {
             this._post({ type: "error", message: `Operation failed: ${error.message}` });
             vscode.window.showErrorMessage(`Operation failed: ${error.message}`);
           }
+          });
         },
       ),
     );
@@ -318,8 +447,17 @@ export class CompareBranchesPanel {
     const pathRequests = { ...this._pathRequests };
     this._post({ type: "loading", loading: true });
     try {
-      const { onlyInBranch, onlyInOther, truncatedBranch, truncatedOther } =
-        this._paths.top || this._paths.bottom
+      const { onlyInBranch, onlyInOther, truncatedBranch, truncatedOther } = this._services.length > 1
+        ? await Promise.all([
+          this._rangeCommits(`${this._otherBranch}..${this._branch}`, this._paths.top || undefined),
+          this._rangeCommits(`${this._branch}..${this._otherBranch}`, this._paths.bottom || undefined),
+        ]).then(([top, bottom]) => ({
+          onlyInBranch: top.commits,
+          onlyInOther: bottom.commits,
+          truncatedBranch: top.truncated || undefined,
+          truncatedOther: bottom.truncated || undefined,
+        }))
+        : this._paths.top || this._paths.bottom
           ? await this._gitService.compareBranchCommits(this._branch, this._otherBranch, 5000, {
               branch: this._paths.top || undefined,
               other: this._paths.bottom || undefined,
@@ -341,6 +479,8 @@ export class CompareBranchesPanel {
         ...(truncatedOther ? { truncatedOther } : {}),
         topPath: this._paths.top,
         bottomPath: this._paths.bottom,
+        currentBranch: await Promise.resolve().then(() => this._gitService.getCurrentBranch()).catch(() => undefined),
+        ...(this._services.length > 1 ? { roots: this._services.map((service) => service.workspaceRoot).sort() } : {}),
       });
       this._shownPaths.top = this._paths.top;
       this._shownPaths.bottom = this._paths.bottom;
@@ -359,6 +499,27 @@ export class CompareBranchesPanel {
   }
 
   /**
+   * One pane's commits: `git log <range>` of each repository having both branches, newest first
+   * (the log of several roots), each commit with its root.
+   */
+  private async _rangeCommits(range: string, filePath?: string): Promise<{ commits: CommitInfo[]; truncated: boolean }> {
+    if (this._services.length === 1) return this._primaryService.compareRangeCommits(range, filePath);
+    const results = await Promise.all(this._services.map(async (service) => {
+      const result = await service.compareRangeCommits(range, filePath).catch(() => ({ commits: [] as CommitInfo[], truncated: false }));
+      for (const commit of result.commits) {
+        const roots = this._hashRoots.get(commit.hash) ?? [];
+        if (!roots.includes(service)) this._hashRoots.set(commit.hash, [...roots, service]);
+      }
+      return { ...result, commits: result.commits.map((commit) => ({ ...commit, root: service.workspaceRoot })) };
+    }));
+    return {
+      // VcsLogMultiRepoJoiner: by commit time, each root keeping its order.
+      commits: joinRootLogs(results.map((result, index) => ({ root: this._services[index].workspaceRoot, commits: result.commits }))),
+      truncated: results.some((result) => result.truncated),
+    };
+  }
+
+  /**
    * The pane keeps the commits it shows: later reloads use their path again,
    * and the webview may retry the failed path.
    */
@@ -374,13 +535,7 @@ export class CompareBranchesPanel {
 
   private _dispose(): void {
     this._disposed = true;
-    CompareBranchesPanel._panels.delete(
-      CompareBranchesPanel._key(
-        this._workspaceRoot,
-        this._branch,
-        this._otherBranch,
-      ),
-    );
+    CompareBranchesPanel._panels.delete(this._panelKey());
     while (this._disposables.length) {
       this._disposables.pop()?.dispose();
     }

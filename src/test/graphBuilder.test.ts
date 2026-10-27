@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { GraphBuilder, graphColor, javaHashCode } from "../git/GraphBuilder";
+import { GraphBuilder, collapseLinearBranches, graphColor, javaHashCode } from "../git/GraphBuilder";
 import { CommitInfo, GraphLine, RefTag } from "../types";
 
 function makeCommit(hash: string, parents: string[], refs: RefTag[] = []): CommitInfo {
@@ -35,7 +35,8 @@ describe("GraphBuilder (IntelliJ PrintElementGenerator layout)", () => {
 
   it("a root commit is a lone node without edges", () => {
     const [root] = GraphBuilder.buildGraph([makeCommit("aaa", [])]);
-    expect(root.graphRow).toEqual({ node: 0, color: javaHashCode("aaa"), width: 1, lines: [] });
+    // GraphColorManagerImpl.DEFAULT_COLOR for a head without references.
+    expect(root.graphRow).toEqual({ node: 0, color: 0, width: 1, lines: [] });
     expect(root.graphLane).toBe(0);
   });
 
@@ -106,7 +107,7 @@ describe("GraphBuilder (IntelliJ PrintElementGenerator layout)", () => {
     expect(onlyLocal.graphRow!.color).toBe(javaHashCode("main"));
   });
 
-  it("the merged branch keeps its own color on the merge edge, the main line keeps the main color", () => {
+  it("the merged branch is colored by its layout index on the merge edge, the main line keeps the main color", () => {
     const [merge, feature, base] = GraphBuilder.buildGraph([
       makeCommit("M", ["A", "F"], [{ name: "main", type: "local" }]),
       makeCommit("F", ["A"]),
@@ -115,17 +116,62 @@ describe("GraphBuilder (IntelliJ PrintElementGenerator layout)", () => {
     const main = javaHashCode("main");
     expect(merge.graphRow!.color).toBe(main);
     expect(base.graphRow!.color).toBe(main);
-    expect(feature.graphRow!.color).toBe(javaHashCode("F"));
+    // GraphLayoutBuilder: M → A is walk path 1, F is path 2 of the same head.
+    expect(feature.graphRow!.color).toBe(2);
     const down = merge.graphRow!.lines.filter((l) => l.dir === 1);
     expect(down.find((l) => l.to === 0)!.color).toBe(main);
-    expect(down.find((l) => l.to === 1)!.color).toBe(javaHashCode("F"));
+    expect(down.find((l) => l.to === 1)!.color).toBe(2);
+  });
+
+  it("the trunk takes origin/main's color even below a branch with an earlier tip (GitBranchLayoutComparator)", () => {
+    // fix (bugfix) and top (main) are above origin/main's tip; all share the trunk.
+    const commits = GraphBuilder.buildGraph([
+      makeCommit("fix", ["t1"], [{ name: "bugfix/crash", type: "local" }]),
+      makeCommit("top", ["om"], [{ name: "HEAD", type: "head" }, { name: "main", type: "local" }]),
+      makeCommit("om", ["t1"], [{ name: "origin/main", type: "remote", remote: "origin" }]),
+      makeCommit("t1", ["t0"]),
+      makeCommit("t0", []),
+    ]);
+    const [fix, top, om, t1, t0] = commits;
+    const originMain = javaHashCode("origin/main");
+    expect([om, t1, t0].map((c) => c.graphRow!.color)).toEqual([originMain, originMain, originMain]);
+    expect(top.graphRow!.color).toBe(javaHashCode("main"));
+    expect(fix.graphRow!.color).toBe(javaHashCode("bugfix/crash"));
+    // An edge takes the color of its end with the larger layout index.
+    expect(top.graphRow!.lines.find((l) => l.dir === 1)!.color).toBe(javaHashCode("main"));
+  });
+
+  it("Collapse Linear Branches hides linear runs behind one dotted edge and keeps branch heads", () => {
+    const commits = [
+      makeCommit("M", ["a1", "b1"], [{ name: "main", type: "local" }]),
+      makeCommit("b1", ["b2"]),
+      makeCommit("a1", ["a2"]),
+      makeCommit("b2", ["base"]),
+      makeCommit("a2", ["base"]),
+      makeCommit("base", ["r1"]),
+      makeCommit("r1", ["r2"]),
+      makeCommit("r2", ["r3"], [{ name: "feature", type: "local" }]),
+      makeCommit("r3", []),
+    ];
+    const collapsed = collapseLinearBranches(commits);
+    // The merge fragment M…base extends down the linear run until the branch head r2.
+    expect([...collapsed.hidden].sort()).toEqual(["a1", "a2", "b1", "b2", "base", "r1"]);
+    expect(collapsed.dotted.get("M")).toEqual(["r2"]);
+    const rows = GraphBuilder.buildGraph(commits, { collapsed });
+    expect(rows.map((c) => c.hash)).toEqual(["M", "r2", "r3"]);
+    expect(rows[0].graphRow!.lines).toEqual([expect.objectContaining({ dir: 1, from: 0, to: 0, dotted: true })]);
+    // r2 → r3 is a single edge: not collapsed.
+    expect(rows[1].graphRow!.lines.find((l) => l.dir === 1)!.dotted).toBeUndefined();
+    // Colors stay those of the uncollapsed graph.
+    expect(rows[2].graphRow!.color).toBe(javaHashCode("main"));
   });
 
   it("collapses edges of 30+ rows to one row at each end with arrows (Long Edges off)", () => {
     const commits = GraphBuilder.buildGraph([
       makeCommit("M", ["m0", "F"]),
-      ...chain("m", 40, "F"),
-      makeCommit("F", []),
+      ...chain("m", 40, "R"),
+      makeCommit("F", ["R"]),
+      makeCommit("R", []),
     ]);
     // M → F spans 41 rows: visible below M and above F only.
     const first = commits[1];
@@ -141,14 +187,31 @@ describe("GraphBuilder (IntelliJ PrintElementGenerator layout)", () => {
   it("keeps long edges with arrows near both ends when Long Edges is on", () => {
     const commits = GraphBuilder.buildGraph([
       makeCommit("M", ["m0", "F"]),
-      ...chain("m", 40, "F"),
-      makeCommit("F", []),
+      ...chain("m", 40, "R"),
+      makeCommit("F", ["R"]),
+      makeCommit("R", []),
     ], { showLongEdges: true });
     const middle = commits[20];
     expect(line(middle, (l) => l.from === 1 && !l.terminal)).toHaveLength(2);
     expect(commits[1].graphRow!.lines).toContainEqual(expect.objectContaining({ from: 1, dir: 1, arrow: true }));
     expect(commits[1].graphRow!.lines.some((l) => l.terminal)).toBe(false);
     expect(commits[40].graphRow!.lines).toContainEqual(expect.objectContaining({ from: 1, dir: -1, arrow: true }));
+  });
+
+  it("orders a row's elements by layout index (GraphElementComparatorByLayoutIndex), not by lanes", () => {
+    // origin/main is laid out first, so main's edge to the merge passes to the right of 'Fix b'.
+    const commits = GraphBuilder.buildGraph([
+      makeCommit("L", ["M"], [{ name: "main", type: "local" }]),
+      makeCommit("P", ["M"], [{ name: "origin/main", type: "remote" }]),
+      makeCommit("B", ["M"], [{ name: "origin/bugfix", type: "remote" }]),
+      makeCommit("M", ["A", "F"]),
+      makeCommit("F", ["A"], [{ name: "feature", type: "local" }]),
+      makeCommit("A", []),
+    ]);
+    expect(commits.map((c) => c.graphRow!.node)).toEqual([0, 0, 1, 0, 1, 0]);
+    // L → M runs at position 1 beside P and at position 2 beside B.
+    expect(commits[1].graphRow!.lines).toContainEqual(expect.objectContaining({ from: 1, dir: 1, to: 2 }));
+    expect(commits[2].graphRow!.lines).toContainEqual(expect.objectContaining({ from: 2, dir: 1, to: 0 }));
   });
 
   it("an edge to a parent that is not loaded yet ends in a down arrow below the child", () => {
@@ -181,5 +244,53 @@ describe("GraphBuilder (IntelliJ PrintElementGenerator layout)", () => {
       expect(c.graphLane).toBe(c.graphRow!.node);
       expect(c.graphColor).toBe(c.graphRow!.color);
     });
+  });
+});
+
+describe("a log of several roots sharing history (CommitId = hash + root)", () => {
+  const inRoot = (root: string, commit: CommitInfo): CommitInfo => ({ ...commit, root });
+  // Two clones with base → second → third, each with its own newer commit; joined newest first.
+  const joined = () => [
+    inRoot("/w/b", makeCommit("bnew", ["third"])),
+    inRoot("/w/a", makeCommit("anew", ["third"])),
+    inRoot("/w/a", makeCommit("third", ["second"])),
+    inRoot("/w/b", makeCommit("third", ["second"])),
+    inRoot("/w/a", makeCommit("second", ["base"])),
+    inRoot("/w/b", makeCommit("second", ["base"])),
+    inRoot("/w/a", makeCommit("base", [])),
+    inRoot("/w/b", makeCommit("base", [])),
+  ];
+  const rootOf = (rows: CommitInfo[], index: number) => rows[index].root;
+
+  it("each root's commits connect only to their own parents: no edge crosses to the other clone", () => {
+    const rows = GraphBuilder.buildGraph(joined());
+    // Two linear histories side by side: never more than two lanes.
+    expect(Math.max(...rows.map((row) => row.graphRow!.width))).toBe(2);
+    expect(Math.max(...rows.map((row) => row.graphRow!.node))).toBeLessThanOrEqual(1);
+    // a's third (row 2) is reached from anew right above it; b's third from bnew.
+    const incoming = (index: number) => line(rows[index], (l) => l.dir === -1 && l.from === rows[index].graphRow!.node);
+    for (const index of [2, 3, 4, 5, 6, 7]) expect(incoming(index), `row ${index} (${rootOf(rows, index)})`).toHaveLength(1);
+    // Same lanes as each root alone: every root's rows keep one lane.
+    const lanes = (root: string) => new Set(rows.filter((row) => row.root === root).map((row) => row.graphRow!.node));
+    const alone = (root: string) => new Set(GraphBuilder.buildGraph(joined().filter((row) => row.root === root)).map((row) => row.graphRow!.node));
+    expect(lanes("/w/a").size).toBe(alone("/w/a").size);
+    expect(lanes("/w/b").size).toBe(alone("/w/b").size);
+  });
+
+  it("a single repository (no root) keeps hash keys", () => {
+    const rows = GraphBuilder.buildGraph([makeCommit("c2", ["c1"]), makeCommit("c1", [])]);
+    expect(line(rows[1], (l) => l.dir === -1)).toHaveLength(1);
+  });
+
+  it("collapsed linear branches hide each root's own commits, with fragment and jump keys naming the root", () => {
+    const commits = [
+      ...Array.from({ length: 14 }, (_, i) => inRoot("/w/a b>c", makeCommit(`h${i}`, i === 13 ? [] : [`h${i + 1}`], i === 0 ? [{ name: "main", type: "local" } as RefTag] : []))),
+    ];
+    const collapsed = collapseLinearBranches(commits);
+    for (const key of collapsed.hidden) expect(key).toMatch(/^h\d+@%2Fw%2Fa%20b%3Ec$/);
+    const shown = GraphBuilder.buildGraph(commits, { collapsed });
+    const fragments = shown.flatMap((row) => row.graphRow!.lines).map((l) => l.fragment).filter(Boolean);
+    expect(fragments.length).toBeGreaterThan(0);
+    expect(fragments[0]!.split(">")).toHaveLength(2);
   });
 });

@@ -5,7 +5,10 @@ import {
   OperationState,
   Changelist,
 } from "../shared/types";
-import type { WebviewToExtensionMessage } from "../../types";
+import type { CommitRootInfo, PatchDialogFile, WebviewToExtensionMessage } from "../../types";
+import type { StashChangeGroup } from "../../git/GitService";
+import { DEFAULT_COMMIT_MESSAGE_INSPECTIONS, reformatCommitMessage } from "../../git/commitMessageReformat";
+import { ownEntry, pathRecord } from "../../utils/pathRecord";
 
 const vscodeApi = acquireVsCodeApi();
 const vscode = {
@@ -68,6 +71,10 @@ let state = {
   // Error of the last Commit attempt (GitStageCommitProgressPanel.buildErrorText);
   // cleared when the message or the staged set changes.
   commitCheckError: null as string | null,
+  /** CommitProgressPanel failures of the last commit checks (Git commit warnings). */
+  commitCheckProblems: [] as Array<{ text: string; detailsLink?: string; detailsUrl?: string }>,
+  /** RecentCommitChecks.EARLY_FAILED: the next commit skips the checks ("Commit Anyway"). */
+  skipCommitChecks: false,
   shelves: [] as ShelfEntry[],
   shelfExpanded: true,
   stashes: [] as StashEntry[],
@@ -84,12 +91,35 @@ let state = {
   hunkError: null as string | null,
   // Feature state
   changelists: [] as Changelist[],
+  /** ChangeListManagerState.Frozen: why the local changes are not available now (an operation runs). */
+  frozenReason: null as string | null,
   changelistCollapsed: {} as Record<string, boolean>, // id -> collapsed
   selectedLines: new Set<string>(), // for line-level staging
   hunkVisibleLines: {} as Record<string, number>,
   // View options: IntelliJ groups changes by directory by default
   // (ChangesTree.DEFAULT_GROUPING_KEYS).
   groupByDir: true,
+  // Group By ▸ Repository (on by default; available with several roots).
+  groupByRepository: true,
+  // ChangesGroupingSupport "module": on by default with "directory".
+  groupByModule: true,
+  // GIT_STAGE_ACTION_INVOKED_PROPERTY: hides the staging area help link.
+  stagingActionInvoked: false,
+  // Git.Stage.Disable: changelists instead of the staging area (from the extension).
+  changelistMode: false,
+  // commit-view-settings: Show on Double-Click, Preview Diff (Commit / Stash), commit message inspections.
+  showDiffOnDoubleClick: true,
+  previewDiff: true,
+  stashPreviewDiff: true,
+  messageInspections: { ...DEFAULT_COMMIT_MESSAGE_INSPECTIONS },
+  // PartialCommitInclusionModel overrides; by default the active list's changes are included.
+  // By path, without a prototype (pathRecord): a file named "constructor" or "__proto__" is a file like any other.
+  clInclusion: pathRecord<boolean>(),
+  // The Git roots and workspace folders of the status (see staged-files-updated).
+  repoRoots: [] as CommitRootInfo[],
+  scopes: [] as string[],
+  // GitStageRootInclusionModel: staged roots unchecked in the tree.
+  excludedRoots: [] as string[],
   treeStateVersion: 2,
   showIgnored: false,
   ignoredFiles: [] as string[],
@@ -113,6 +143,23 @@ let state = {
   directoryCollapsed: {} as Record<string, boolean>,
   hunkPanelHeight: 240,
   expandedShelfIds: [] as string[],
+  // Stash / Shelf tabs (SavedPatchesUi): the selected entry, its files and
+  // the changes browser's selection, collapsed nodes and grouping.
+  selectedStashHash: null as string | null,
+  selectedShelfId: null as string | null,
+  stashChanges: null as { hash: string; requestId: number; loading: boolean; groups: StashChangeGroup[]; error?: string } | null,
+  savedSelection: { stash: [] as string[], shelf: [] as string[] },
+  savedCollapsed: {} as Record<string, boolean>,
+  savedGroupByDir: true,
+  savedGroupByModule: true,
+  // ShelfTree's own Group By (none by default).
+  shelfGroupByDir: false,
+  shelfGroupByModule: false,
+  // ShelveChangesManager isShowRecycled ("Already Unshelved") and
+  // isRemoveFilesFromShelf (the Unshelve Changes dialog checkbox).
+  showRecycledShelves: false,
+  removeFilesFromShelf: false,
+  recentlyDeletedExpanded: false,
 };
 
 let commitWatchdog: number | null = null;
@@ -124,6 +171,8 @@ let nextRequestId = 0;
 // MERGE_MSG put into the draft for an operation; replaced or cleared with it
 // unless the user has edited the message since.
 let prefilledOperationMessage: string | null = null;
+// The draft MERGE_MSG replaced (DelayedMessageProvidersSupport.saveCurrentCommitMessage), restored after it.
+let draftBeforeOperationMessage: string | null = null;
 let ignoredRequestId: number | null = null;
 let ignoredRefreshPending = false;
 const stagingRequests = new Map<number, { paths: string[]; shouldStage?: boolean }>();
@@ -174,6 +223,24 @@ if (saved) {
 if (!Array.isArray(state.selectedFileKeys)) state.selectedFileKeys = [];
 if (!Array.isArray(state.pendingPaths)) state.pendingPaths = [];
 if (!Array.isArray(state.expandedShelfIds)) state.expandedShelfIds = [];
+if (typeof state.savedCollapsed !== "object" || !state.savedCollapsed) state.savedCollapsed = {};
+if (typeof state.savedGroupByDir !== "boolean") state.savedGroupByDir = true;
+if (typeof state.savedGroupByModule !== "boolean") state.savedGroupByModule = true;
+if (typeof state.shelfGroupByDir !== "boolean") state.shelfGroupByDir = false;
+if (typeof state.shelfGroupByModule !== "boolean") state.shelfGroupByModule = false;
+if (typeof state.showRecycledShelves !== "boolean") state.showRecycledShelves = false;
+if (typeof state.removeFilesFromShelf !== "boolean") state.removeFilesFromShelf = false;
+if (typeof state.recentlyDeletedExpanded !== "boolean") state.recentlyDeletedExpanded = false;
+if (typeof state.groupByRepository !== "boolean") state.groupByRepository = true;
+if (typeof state.groupByModule !== "boolean") state.groupByModule = true;
+if (typeof state.stagingActionInvoked !== "boolean") state.stagingActionInvoked = false;
+state.changelistMode = false;
+state.clInclusion = pathRecord(typeof state.clInclusion === "object" && state.clInclusion ? state.clInclusion : undefined);
+state.repoRoots = [];
+state.scopes = [];
+state.excludedRoots = [];
+state.savedSelection = { stash: [], shelf: [] };
+state.stashChanges = null;
 if (typeof state.author !== "string") state.author = "";
 if (!Array.isArray(state.messageHistory)) state.messageHistory = [];
 state.messageHistory = state.messageHistory.slice(0, MAX_STORED_MESSAGES);
@@ -204,7 +271,10 @@ document.addEventListener("DOMContentLoaded", () => {
   setupFocusTracking();
   document.addEventListener("keydown", handleGlobalKeydown);
   vscode.postMessage({ type: "webview-ready" });
+  vscode.postMessage({ type: "commit-all-changed", enabled: state.commitAllEnabled });
   vscode.postMessage({ type: "fetch-shelves" });
+  // VcsConfiguration recent messages are shared with the commit dialogs.
+  vscode.postMessage({ type: "message-history-changed", history: state.messageHistory });
   vscode.postMessage({ type: "fetch-commit-message-template" });
   vscode.postMessage({ type: "fetch-stash-list" });
   vscode.postMessage({ type: "fetch-operation-state" });
@@ -243,9 +313,16 @@ window.addEventListener("message", (event) => {
       state.pendingPaths = [];
       state.staged = [];
       state.unstaged = [];
+      state.repoRoots = [];
+      state.scopes = [];
+      state.excludedRoots = [];
       state.changelists = [];
       state.shelves = [];
       state.stashes = [];
+      state.selectedStashHash = null;
+      state.selectedShelfId = null;
+      state.stashChanges = null;
+      state.savedSelection = { stash: [], shelf: [] };
       state.recentCommits = [];
       state.amend = false;
       state.amendTargetHash = "HEAD";
@@ -282,15 +359,35 @@ window.addEventListener("message", (event) => {
       vscode.postMessage({ type: "fetch-operation-state" });
       vscode.postMessage({ type: "fetch-commit-options-info" });
       break;
+    case "select-toolwindow-tab":
+      selectToolWindowTab(msg.tab);
+      if (msg.tab === "stash" && msg.root !== undefined) showFirstStashUnder(msg.root);
+      break;
+    case "set-commit-all":
+      setCommitAllEnabled(msg.enabled);
+      vscode.postMessage({ type: "commit-all-changed", enabled: state.commitAllEnabled });
+      break;
+    case "run-commit-and-push":
+      doCommitAndPush();
+      break;
     case "staged-files-updated": {
       // CommitProgressPanel clears its error when the inclusion changes.
       const stagedSignature = (files: FileChange[]) =>
         files.map((file) => `${file.status}:${file.path}`).sort().join("\n");
       if (stagedSignature(state.staged) !== stagedSignature(msg.staged)) {
         state.commitCheckError = null;
+        // The checked changes changed (VFS_CHANGES / inclusion): run the checks again.
+        resetCommitChecksResult();
       }
       state.staged = msg.staged;
       state.unstaged = msg.unstaged;
+      state.repoRoots = Array.isArray(msg.roots) ? msg.roots : [];
+      state.scopes = Array.isArray(msg.scopes) ? msg.scopes : [];
+      {
+        // GitStageRootInclusionModel.updateInclusion: a root staged again is included again.
+        const stagedRoots = new Set(stagedRootPaths());
+        state.excludedRoots = state.excludedRoots.filter((root) => stagedRoots.has(root));
+      }
       state.statusLoaded = true;
       state.statusLoading = false;
       state.statusError = null;
@@ -347,9 +444,8 @@ window.addEventListener("message", (event) => {
         state.hunkError = msg.error ?? "Unable to refresh the diff. Please retry.";
         state.requestedHunkDiff = null;
       }
-      if (msg.error) {
-        state.statusError = msg.error;
-      } else if (state.statusLoaded && request.shouldStage !== undefined) {
+      // A failure is reported by the extension's notification.
+      if (!msg.error && state.statusLoaded && request.shouldStage !== undefined) {
         moveSelectionStage(request.paths, request.shouldStage);
       }
       reconcileFileSelection();
@@ -381,6 +477,7 @@ window.addEventListener("message", (event) => {
       // An answer to an older request may describe an older HEAD: it must not
       // change the list, the amend target or the message.
       if (msg.requestId !== undefined && msg.requestId < recentCommitsRequest) break;
+      recentCommitsAnswered = msg.requestId ?? recentCommitsRequest;
       if (msg.failed) {
         if (amendSession) amendSession.pendingTarget = null;
         refreshAmendTargetPopup?.();
@@ -444,6 +541,8 @@ window.addEventListener("message", (event) => {
         // and the commit checks ("Run Git hooks") start checked again.
         state.author = "";
         state.noVerify = false;
+        // The inclusion goes back to the active changelist's changes.
+        state.clInclusion = pathRecord();
         state.commitCheckError = null;
         state.historyIndex = -1;
         submittedCommit = null;
@@ -456,6 +555,37 @@ window.addEventListener("message", (event) => {
       saveState();
       render();
       break;
+    case "commit-checks-failed":
+      // NonModalCommitWorkflowHandler.reportCommitCheckFailure + EARLY_FAILED.
+      submittedCommit = null;
+      setCommitInProgress(false);
+      state.commitCheckProblems = msg.problems;
+      state.skipCommitChecks = true;
+      updateCommitStatusRow();
+      break;
+    case "include-only-in-commit": {
+      // CommitChangeListDialog / ChangesViewCommitWorkflowHandler.activate(changes): the files, under them for a folder.
+      const all = [...new Set([...state.staged, ...state.unstaged].map((file) => file.path))];
+      const chosen = new Set(all.filter((filePath) => msg.paths.some((target: string) => filePath === target || filePath.startsWith(`${target}/`))));
+      setIncludedInCommit(all.filter((filePath) => !chosen.has(filePath)), false);
+      setIncludedInCommit([...chosen], true);
+      (document.getElementById("commit-message") as HTMLTextAreaElement | null)?.focus();
+      break;
+    }
+    case "message-history":
+      state.messageHistory = msg.history.slice(0, MAX_STORED_MESSAGES);
+      saveState();
+      updateCommitStatusRow();
+      break;
+    case "show-rollback-dialog":
+      showRollbackChangesDialog([...new Set([...state.staged, ...state.unstaged].map((file) => file.path))], null);
+      break;
+    case "focus-commit-message": {
+      // ChangesViewCommitPanel.activate: commitMessage.requestFocusInMessage()
+      const textarea = document.getElementById("commit-message") as HTMLTextAreaElement | null;
+      textarea?.focus();
+      break;
+    }
     case "commit-error":
       submittedCommit = null;
       setCommitInProgress(false);
@@ -477,10 +607,33 @@ window.addEventListener("message", (event) => {
       break;
     case "shelves-loaded":
       state.shelves = msg.shelves;
+      reconcileSavedSelection();
       renderSavedWorkArea();
       break;
+    case "apply-patch-dialog":
+      showApplyPatchDialog(msg.title, msg.files, msg.patchPath, msg.error);
+      break;
+    case "show-unshelve-dialog": {
+      const shelf = state.shelves.find((entry) => entry.id === msg.id);
+      if (shelf) showUnshelveDialog(shelf, msg.filePaths);
+      break;
+    }
+    case "select-file-in-tree": {
+      const container = document.getElementById("file-lists");
+      const row = container && [...container.querySelectorAll<HTMLElement>(".file-item")].find((candidate) => candidate.dataset.path === msg.path);
+      if (container && row) selectFileRow(container, row, msg.path, row.dataset.staged === "true");
+      break;
+    }
+    case "local-patch-settings":
+      showLocalPatchSettingsDialog(msg);
+      break;
+    case "patch-path-picked": {
+      const input = document.querySelector<HTMLInputElement>(msg.kind === "file" ? "#cp-patch-file" : "#cp-patch-base");
+      if (input) input.value = msg.path;
+      break;
+    }
     case "commit-message-template":
-      if (msg.template && !state.commitMessage) {
+      if (msg.template && (!state.commitMessage || msg.replace)) {
         state.commitMessage = msg.template;
         const ta = document.getElementById(
           "commit-message",
@@ -494,20 +647,40 @@ window.addEventListener("message", (event) => {
       break;
     case "stash-list-loaded":
       state.stashes = msg.entries;
+      reconcileSavedSelection();
       renderSavedWorkArea();
+      break;
+    case "stash-changes-loaded":
+      if (state.stashChanges?.requestId !== msg.requestId) break;
+      state.stashChanges = { hash: msg.hash, requestId: msg.requestId, loading: false, groups: msg.groups, error: msg.error };
+      renderStashArea();
+      // The stash's split diff preview shows its first change until a file is selected.
+      if (state.savedWorkTab === "stash" && state.stashPreviewDiff && isHorizontalView() && state.savedSelection.stash.length === 0) {
+        const first = savedSelectedFiles("stash", true)[0];
+        if (first) openSavedDiff("stash", [first], { preview: true });
+      }
+      break;
+    case "stash-dialog-info":
+      stashDialogInfo?.(msg);
       break;
     case "operation-state": {
       state.operationState = msg.state;
-      // IntelliJ fills the commit message with Git's prepared MERGE_MSG while
-      // a merge, cherry-pick or revert waits for its commit.
-      const prepared = msg.state.message;
-      const untouched = !state.commitMessage.trim() || state.commitMessage === prefilledOperationMessage;
-      if (prepared && untouched && state.commitMessage !== prepared) {
+      // GitMergeCommitMessagePolicy (a DefaultCommitMessagePolicy, enabled with a single Git
+      // repository) gives Git's prepared MERGE_MSG to both GitStageCommitMessagePolicy and the
+      // changelist policies (AbstractCommitMessagePolicy.getCommitMessageFromProvider); the
+      // DelayedMessageController saves the draft it replaces and restores it afterwards.
+      const prepared = state.repoRoots.length <= 1 ? msg.state.message : undefined;
+      if (prepared && state.commitMessage !== prepared && prefilledOperationMessage !== prepared) {
+        if (prefilledOperationMessage === null || state.commitMessage !== prefilledOperationMessage) {
+          draftBeforeOperationMessage = state.commitMessage;
+        }
         setCommitMessageDraft(prepared);
         prefilledOperationMessage = prepared;
-      } else if (!prepared && prefilledOperationMessage && state.commitMessage === prefilledOperationMessage) {
-        setCommitMessageDraft("");
+      } else if (!prepared && prefilledOperationMessage) {
+        // tryRestoreCommitMessage: only while the message is still the disposable one.
+        if (state.commitMessage === prefilledOperationMessage) setCommitMessageDraft(draftBeforeOperationMessage ?? "");
         prefilledOperationMessage = null;
+        draftBeforeOperationMessage = null;
       }
       renderOperationBanner();
       updateCommitStatusRow();
@@ -540,6 +713,33 @@ window.addEventListener("message", (event) => {
     case "changelists-loaded":
       state.changelists = msg.changelists;
       renderFileLists();
+      if (state.changelistMode) updateCommitStatusRow();
+      break;
+    case "changes-frozen":
+      state.frozenReason = msg.reason ?? null;
+      renderFileLists();
+      break;
+    case "show-move-lines-dialog":
+      showMoveToChangelistDialog([msg.filePath], {
+        lines: { ranges: msg.ranges, affected: msg.affected, sameFile: msg.sameFile },
+      });
+      break;
+    case "commit-view-settings":
+      state.showDiffOnDoubleClick = msg.showDiffOnDoubleClick;
+      state.previewDiff = msg.previewDiff;
+      state.stashPreviewDiff = msg.stashPreviewDiff;
+      state.messageInspections = msg.messageInspections;
+      updatePreviewDiffButtons();
+      break;
+    case "local-changes-mode":
+      if (state.changelistMode === msg.changelists) break;
+      state.changelistMode = msg.changelists;
+      state.selectedFileKeys = [];
+      state.selectedFile = null;
+      state.selectedNodeKey = null;
+      renderFileLists();
+      updateChangesToolbarState();
+      updateCommitStatusRow();
       break;
     case "ignored-files-loaded":
       if (!state.showIgnored || msg.requestId !== ignoredRequestId) break;
@@ -555,7 +755,20 @@ window.addEventListener("message", (event) => {
 
 window.addEventListener("resize", () => {
   applyCommitPanelHeight();
+  updatePreviewDiffButtons();
 });
+
+/** ReformatCommitMessageAction on the message editor; the caret stays at its offset. */
+function reformatCommitMessageDraft(textarea: HTMLTextAreaElement): void {
+  const reformatted = reformatCommitMessage(textarea.value, state.messageInspections);
+  if (reformatted === textarea.value) return;
+  const caret = textarea.selectionStart;
+  // execCommand keeps the edit undoable (⌘Z) like IntelliJ's command.
+  textarea.select();
+  if (!document.execCommand?.("insertText", false, reformatted)) textarea.value = reformatted;
+  textarea.setSelectionRange(Math.min(caret, reformatted.length), Math.min(caret, reformatted.length));
+  setCommitMessageDraft(reformatted);
+}
 
 function setCommitMessageDraft(message: string): void {
   state.commitMessage = message;
@@ -580,13 +793,19 @@ function render(): void {
       <div class="commit-panel" id="commit-tab-panel" role="tabpanel" aria-labelledby="tab-commit">
         <div id="operation-banner" role="status" aria-live="polite"></div>
         <div class="changes-toolbar" id="changes-toolbar" role="toolbar" aria-label="Local changes actions">
-          <button class="icon-btn" id="btn-toolbar-diff" title="Show Diff (${shortcutText("diff")})"><span class="codicon codicon-diff"></span></button>
-          <button class="icon-btn" id="btn-toolbar-refresh" title="Refresh"><span class="codicon codicon-refresh"></span></button>
+          <button class="icon-btn" id="btn-toolbar-refresh" title="Refresh"><span class="codicon codicon-sync"></span></button>
           <button class="icon-btn" id="btn-toolbar-stage-all" title="Stage All Tracked"><span class="codicon codicon-add"></span></button>
           <button class="icon-btn" id="btn-toolbar-stash" title="Stash Silently"><span class="codicon codicon-git-stash"></span></button>
-          <button class="icon-btn" id="btn-toolbar-view-options" title="View Options" aria-haspopup="menu" aria-expanded="false"><span class="codicon codicon-group-by-ref-type"></span></button>
-          <button class="icon-btn" id="btn-toolbar-expand-all" title="Expand All"><span class="codicon codicon-expand-all"></span></button>
-          <button class="icon-btn" id="btn-toolbar-collapse-all" title="Collapse All"><span class="codicon codicon-collapse-all"></span></button>
+          <button class="icon-btn" id="btn-toolbar-rollback" title="Rollback… (${shortcutText("unstage")})" hidden><span class="codicon codicon-discard"></span></button>
+          <button class="icon-btn" id="btn-toolbar-diff" title="Show Diff (${shortcutText("diff")})" hidden><span class="codicon codicon-diff"></span></button>
+          <button class="icon-btn" id="btn-toolbar-changelists" title="Changelists" aria-haspopup="menu" hidden><span class="codicon codicon-list-unordered"></span></button>
+          <button class="icon-btn" id="btn-toolbar-shelve" title="Shelve Silently (${IS_MAC ? "⇧⌃H" : "Ctrl+Shift+H"})" hidden><span class="codicon codicon-archive"></span></button>
+          <button class="icon-btn" id="btn-toolbar-view-options" title="View Options" aria-haspopup="menu" aria-expanded="false"><span class="codicon codicon-eye"></span></button>
+          <button class="icon-btn" id="btn-toolbar-select-file" title="Select Opened File" hidden><span class="codicon codicon-target"></span></button>
+          <button class="icon-btn" id="btn-toolbar-expand-all" title="Expand All"><span class="codicon codicon-unfold"></span></button>
+          <button class="icon-btn" id="btn-toolbar-collapse-all" title="Collapse All"><span class="codicon codicon-fold"></span></button>
+          <span class="toolbar-separator" id="preview-diff-separator" hidden></span>
+          <button class="icon-btn" id="btn-toolbar-preview-diff" title="Preview Diff" aria-pressed="false" hidden><span class="codicon codicon-open-preview"></span></button>
         </div>
         <div class="tree-progress-stripe" id="tree-progress-stripe" hidden></div>
         <div class="file-lists" id="file-lists" role="tree" aria-label="Local changes" aria-multiselectable="true"></div>
@@ -620,7 +839,7 @@ function render(): void {
             <button class="btn btn-primary commit-main-button" id="btn-commit" title="${shortcutText("commit")}">${escapeHtml(commitActionName())}</button>
             <button class="btn btn-secondary commit-push-button" id="btn-commit-push" title="${shortcutText("commitAndPush")}">${escapeHtml(commitAndPushActionName())}</button>
             <span class="commit-action-spacer"></span>
-            <button class="icon-btn commit-options-button" id="btn-commit-options" title="Show Commit Options" aria-haspopup="menu" aria-expanded="false"><span class="codicon codicon-settings-gear"></span></button>
+            <button class="icon-btn commit-options-button" id="btn-commit-options" title="Show Commit Options (${shortcutText("options")})" aria-haspopup="menu" aria-expanded="false"><span class="codicon codicon-settings-gear"></span></button>
           </div>
         </div>
       </div>
@@ -637,11 +856,12 @@ function render(): void {
   updateAmendControls();
   updateCommitStatusRow();
   setupEventHandlers();
+  updatePreviewDiffButtons();
 }
 
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || "");
 
-type ShortcutId = "diff" | "stage" | "unstage" | "jumpToSource" | "delete" | "history" | "amend" | "commit" | "commitAndPush";
+type ShortcutId = "diff" | "stage" | "unstage" | "jumpToSource" | "delete" | "history" | "amend" | "commit" | "commitAndPush" | "options" | "checkin" | "reformat";
 
 /**
  * IntelliJ default keymaps ($default / Mac OS X 10.5+). Shortcuts the host
@@ -650,12 +870,14 @@ type ShortcutId = "diff" | "stage" | "unstage" | "jumpToSource" | "delete" | "hi
  */
 function shortcutText(id: ShortcutId): string {
   const mac: Record<ShortcutId, string> = {
-    diff: "⌘D", stage: "⌥⌘A", unstage: "⌥⌘Z", jumpToSource: "⌘↓", delete: "⌫",
-    history: "⌃M", amend: "⌃⌥M", commit: "⌘⏎", commitAndPush: "⌥⌘K",
+    diff: "⌘D", stage: "⌥⌘A", unstage: "⌥⌘Z", jumpToSource: "⌘↓", delete: "⌦",
+    history: "⌃M", amend: "⌃⌥M", commit: "⌘⏎", commitAndPush: "⌥⌘K", options: "⌃O", checkin: "⌘K", reformat: "⌥⌘L",
   };
   const other: Record<ShortcutId, string> = {
     diff: "Ctrl+D", stage: "Ctrl+Alt+A", unstage: "Ctrl+Alt+Z", jumpToSource: "F4", delete: "Delete",
-    history: "", amend: "Alt+M", commit: "Ctrl+Enter", commitAndPush: "Ctrl+Alt+K",
+    // $default.xml: Vcs.ShowMessageHistory "control M", ChangesView.ShowCommitOptions "control O".
+    history: "Ctrl+M", amend: "Alt+M", commit: "Ctrl+Enter", commitAndPush: "Ctrl+Alt+K", options: "Ctrl+O", checkin: "Ctrl+K",
+    reformat: "Ctrl+Alt+L",
   };
   return (IS_MAC ? mac : other)[id];
 }
@@ -676,12 +898,16 @@ function matchesShortcut(event: KeyboardEvent, id: ShortcutId): boolean {
         ? event.metaKey && !event.altKey && !event.shiftKey && key === "ArrowDown"
         : key === "F4" && !event.ctrlKey && !event.altKey && !event.shiftKey;
     case "delete":
-      // $Delete: Delete, plus ⌫ and ⌘⌫ on macOS.
+      // $Delete: Delete (⌦, fn+⌫ on a Mac keyboard), plus ⌫ and ⌘⌫ in the macOS keymap; menus show the first, ⌦.
       if (event.altKey || event.shiftKey || event.ctrlKey) return false;
       if (key === "Delete") return !event.metaKey;
       return IS_MAC && key === "Backspace";
     case "history":
-      return IS_MAC && event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && (code === "KeyM" || key === "m");
+      return event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && (code === "KeyM" || key === "m");
+    case "options":
+      return event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey && (code === "KeyO" || key === "o");
+    case "checkin":
+      return primary && !event.altKey && !event.shiftKey && !(IS_MAC && event.ctrlKey) && (code === "KeyK" || key === "k");
     case "amend":
       return IS_MAC
         ? event.ctrlKey && event.altKey && !event.metaKey && !event.shiftKey && code === "KeyM"
@@ -691,28 +917,89 @@ function matchesShortcut(event: KeyboardEvent, id: ShortcutId): boolean {
       return key === "Enter" && !event.altKey && !event.shiftKey && (event.ctrlKey || (IS_MAC && event.metaKey));
     case "commitAndPush":
       return primary && event.altKey && !event.shiftKey && (code === "KeyK" || key === "k");
+    case "reformat":
+      // Vcs.ReformatCommitMessage uses the ReformatCode shortcut: ⌥⌘L / Ctrl+Alt+L.
+      return primary && event.altKey && !event.shiftKey && (code === "KeyL" || key === "l");
   }
 }
 
 function commitActionName(): string {
-  if (state.amend) return "Amend Commit";
-  return isCommitAllActive() ? "Commit All" : "Commit";
+  // AbstractCommitWorkflowHandler.getDefaultCommitActionName: "Amend Anyway" / "{0} Anyway".
+  if (state.amend) return state.skipCommitChecks ? "Amend Anyway" : "Amend Commit";
+  const name = isCommitAllActive() ? "Commit All" : "Commit";
+  return state.skipCommitChecks ? `${name} Anyway` : name;
+}
+
+/** NonModalCommitWorkflowHandler.resetCommitChecksResult */
+function resetCommitChecksResult(): void {
+  state.commitCheckProblems = [];
+  state.skipCommitChecks = false;
 }
 
 function commitAndPushActionName(): string {
   return state.amend ? "Amend Commit and Push…" : "Commit and Push…";
 }
 
+/** RepositoryColors.NEW_UI_REPOSITORY_COLORS (index.css --repo-color-N). */
+const REPOSITORY_COLOR_COUNT = 14;
+
+/** Group By ▸ Repository: available only when the view has several roots. */
+function isRepositoryGrouping(): boolean {
+  return state.repoRoots.length > 1 && state.groupByRepository;
+}
+
+/** The innermost root holding the file; a submodule's own change (its gitlink) stays with the parent. */
+function rootOfFile(filePath: string): CommitRootInfo | undefined {
+  let best: CommitRootInfo | undefined;
+  for (const root of state.repoRoots) {
+    if ((root.path === "" || filePath.startsWith(`${root.path}/`)) && (!best || root.path.length > best.path.length)) {
+      best = root;
+    }
+  }
+  return best;
+}
+
+function rootRelativePath(filePath: string, root?: CommitRootInfo): string {
+  return root?.path ? filePath.slice(root.path.length + 1) : filePath;
+}
+
+/** Inside a workspace folder of the view (not a non-project file). */
+function isInScope(filePath: string): boolean {
+  return state.scopes.length === 0 ||
+    state.scopes.some((scope) => scope === "" || filePath === scope || filePath.startsWith(`${scope}/`));
+}
+
+/** GitStageTracker.State.stagedRoots (as CommitRootInfo.path). */
+function stagedRootPaths(): string[] {
+  if (state.repoRoots.length < 2) return [];
+  const roots = new Set<string>();
+  for (const file of state.staged) {
+    if (file.status === "conflicted") continue;
+    const root = rootOfFile(file.path);
+    if (root) roots.add(root.path);
+  }
+  return [...roots];
+}
+
+/** GitStageTree.isInclusionEnabled: several roots, several of them staged, grouped by repository. */
+function isRootInclusionEnabled(): boolean {
+  return isRepositoryGrouping() && stagedRootPaths().length > 1;
+}
+
 /** GitStageCommitPanel.InclusionState.isCommitAll: nothing staged, tracked changes exist. */
+/**
+ * GitStageCommitPanel: isCommitAll = isCommitAllEnabled && stagedRoots.isEmpty() && changedRoots.isNotEmpty(),
+ * where unmerged files count as changed (GitStageTracker.hasChangedFiles: any tracked status).
+ */
 function isCommitAllActive(): boolean {
-  return state.commitAllEnabled && !state.amend && !isMergeCommitPending() &&
+  return !state.changelistMode && state.commitAllEnabled && !state.amend &&
     !state.staged.some((file) => file.status !== "conflicted") &&
-    state.unstaged.some(isTrackedUnstagedChange);
+    [...state.staged, ...state.unstaged].some((file) => file.status !== "untracked");
 }
 
 /** NonModalCommitWorkflowHandler.isReady: Commit stays enabled unless busy. */
 function isCommitReady(): boolean {
-  return state.statusLoaded && !state.statusLoading && !state.committing &&
+  return state.statusLoaded && !state.committing &&
     state.operationRequestId === null && state.pendingPaths.length === 0 && !isAmendLoading();
 }
 
@@ -720,6 +1007,7 @@ function addToMessageHistory(message: string): void {
   if (!message.trim()) return;
   state.messageHistory = [message, ...state.messageHistory.filter((entry) => entry !== message)]
     .slice(0, MAX_STORED_MESSAGES);
+  vscode.postMessage({ type: "message-history-changed", history: state.messageHistory });
 }
 
 function fileSelectionKey(filePath: string, staged: boolean): string {
@@ -787,6 +1075,10 @@ function reconcileFileSelection(): void {
 
 function requestStaging(paths: string[], shouldStage: boolean): void {
   if (!state.statusLoaded || state.statusLoading || state.committing || state.operationRequestId !== null) return;
+  if (!state.stagingActionInvoked) {
+    state.stagingActionInvoked = true;
+    saveState();
+  }
   const source = shouldStage ? state.unstaged : state.staged;
   const available = new Set(
     source.filter((file) => file.status !== "conflicted").map((file) => file.path),
@@ -829,7 +1121,12 @@ function moveSelectionStage(paths: string[], shouldStage: boolean): void {
   }
 }
 
-type StagingFile = FileChange & { __staged: boolean; __stageable?: boolean };
+type StagingFile = FileChange & {
+  __staged: boolean;
+  __stageable?: boolean;
+  /** Partial changelists: the inclusion key of a file shown in a changelist that holds some of its lines. */
+  __inclusionKey?: string;
+};
 type TreeEntry = { path: string; staged: boolean };
 
 // Status files under every Staged / Unstaged / directory node of the last
@@ -863,10 +1160,10 @@ function baseNameOf(filePath: string): string {
 }
 
 /** DirectoryChangesGroupingPolicy: one node per directory of the changed files. */
-function buildDirTree<T extends { path: string }>(items: T[]): DirTreeNode<T> {
+function buildDirTree<T extends { path: string }>(items: T[], pathOf: (item: T) => string = (item) => item.path): DirTreeNode<T> {
   const root: DirTreeNode<T> = { name: "", path: "", dirs: new Map(), items: [] };
   for (const item of items) {
-    const parent = parentPathOf(item.path);
+    const parent = parentPathOf(pathOf(item));
     let node = root;
     for (const part of parent ? parent.split("/") : []) {
       let child = node.dirs.get(part);
@@ -989,22 +1286,131 @@ function renderFileLists(): void {
   treeDirectoryKeys = [];
 
   const renderStatusChildren = (files: StagingFile[], groupId: string, depth: number): string => {
+    if (!isRepositoryGrouping()) return renderScopedFiles(files, groupId, depth, groupId);
+    // RepositoryChangesGroupingPolicy: one node per root, by name.
+    const byRoot = new Map<CommitRootInfo, StagingFile[]>();
+    const rootless: StagingFile[] = [];
+    for (const file of files) {
+      const root = rootOfFile(file.path);
+      if (root) byRoot.set(root, [...(byRoot.get(root) ?? []), file]);
+      else rootless.push(file);
+    }
+    return [...byRoot.entries()]
+      .sort(([left], [right]) => left.name.localeCompare(right.name))
+      .map(([root, rootFiles]) => renderRepositoryNode(root, rootFiles, groupId, depth))
+      .join("") + (rootless.length ? renderScopedFiles(rootless, groupId, depth, groupId) : "");
+  };
+
+  /** RepositoryChangesBrowserNode: color box, name, file count and current branch. */
+  const renderRepositoryNode = (root: CommitRootInfo, files: StagingFile[], groupId: string, depth: number): string => {
+    const key = `${groupId}:repo:${root.path}`;
+    const nodeKey = `dir:${key}`;
+    treeDirectoryKeys.push(key);
+    treeNodeFiles.set(nodeKey, files.map(toTreeEntry));
+    const collapsed = !!state.directoryCollapsed[key];
+    const selected = state.selectedNodeKey === nodeKey;
+    const stagePaths = files.filter((file) => file.__stageable !== false).map((file) => file.path);
+    // GitStageTree.isInclusionEnabled: staged roots get a check box when several are staged.
+    const inclusion = groupId === "__staged__" && isRootInclusionEnabled();
+    const included = !state.excludedRoots.includes(root.path);
+    return `
+      <div class="dir-group repo-group">
+        <div class="dir-group-header tree-node-row repo-node-row${selected ? " selected" : ""}" data-directory-key="${escapeHtml(key)}" data-node-key="${escapeHtml(nodeKey)}" role="treeitem" aria-level="${depth}" aria-expanded="${!collapsed}" aria-selected="${selected}" tabindex="-1" style="${treeRowStyle(depth)}">
+          ${treeExpander(true, collapsed)}
+          ${inclusion ? `<input type="checkbox" class="repo-include-check" data-root-path="${escapeHtml(root.path)}" ${included ? "checked" : ""} aria-label="${escapeHtml(`Commit ${root.name}`)}" tabindex="-1">` : ""}
+          <span class="repo-color-box repo-color-${root.color % REPOSITORY_COLOR_COUNT}"></span>
+          <span class="dir-group-name repo-node-name" title="${escapeHtml(root.path || root.name)}">${escapeHtml(root.name)}</span>
+          <span class="stage-root-count">${formatNodeCount(files.length)}</span>
+          ${root.branch ? `<span class="repo-branch-label">${escapeHtml(root.branch)}</span>` : ""}
+          ${stagePaths.length > 0 ? renderStageOpButton(groupId, stagePaths, `files in ${root.name}`) : ""}
+        </div>
+        ${collapsed ? "" : `<div class="dir-group-files" role="group">${renderScopedFiles(files, groupId, depth + 1, `${groupId}:${root.path}`, root)}</div>`}
+      </div>
+    `;
+  };
+
+  /**
+   * Files inside the workspace folders, then the ones outside them in their own
+   * node with the Non-Project Files background (VfsPresentationUtil.getFileBackgroundColor).
+   */
+  const renderScopedFiles = (files: StagingFile[], groupId: string, depth: number, keyId: string, root?: CommitRootInfo): string => {
+    const pathOf = (file: StagingFile) => rootRelativePath(file.path, root);
+    const outside = state.scopes.length > 0 ? files.filter((file) => !isInScope(file.path)) : [];
+    if (outside.length === 0) return renderModule(files, groupId, depth, keyId, pathOf, root);
+    const inside = files.filter((file) => isInScope(file.path));
+    const key = `${keyId}:__outside__`;
+    const nodeKey = `dir:${key}`;
+    treeDirectoryKeys.push(key);
+    treeNodeFiles.set(nodeKey, outside.map(toTreeEntry));
+    const collapsed = !!state.directoryCollapsed[key];
+    const selected = state.selectedNodeKey === nodeKey;
+    const name = root?.name ?? baseNameOf(state.workspaceRoot ?? "");
+    const stagePaths = outside.filter((file) => file.__stageable !== false).map((file) => file.path);
+    return renderModule(inside, groupId, depth, keyId, pathOf, root) + `
+      <div class="dir-group outside-project-group">
+        <div class="dir-group-header tree-node-row${selected ? " selected" : ""}" data-directory-key="${escapeHtml(key)}" data-node-key="${escapeHtml(nodeKey)}" role="treeitem" aria-level="${depth}" aria-expanded="${!collapsed}" aria-selected="${selected}" tabindex="-1" style="${treeRowStyle(depth)}">
+          ${treeExpander(true, collapsed)}
+          <span class="codicon codicon-folder tree-node-icon"></span>
+          <span class="dir-group-name">${escapeHtml(name)}</span>
+          <span class="stage-root-count">${formatNodeCount(outside.length)}</span>
+          ${stagePaths.length > 0 ? renderStageOpButton(groupId, stagePaths, `files in ${name}`) : ""}
+        </div>
+        ${collapsed ? "" : `<div class="dir-group-files" role="group">${renderPlainFiles(outside, groupId, depth + 1, key, pathOf)}</div>`}
+      </div>
+    `;
+  };
+
+  /**
+   * ModuleChangesGroupingPolicy: the project files under their module node
+   * (the root's / workspace folder's name, AllIcons.Nodes.Module), with a
+   * counter and the stage button like a directory.
+   */
+  const renderModule = (
+    files: StagingFile[], groupId: string, depth: number, keyId: string, pathOf: (file: StagingFile) => string, root?: CommitRootInfo,
+  ): string => {
+    if (!state.groupByModule || files.length === 0) return renderPlainFiles(files, groupId, depth, keyId, pathOf);
+    const name = root?.name ?? (baseNameOf(state.workspaceRoot ?? "") || "Project");
+    const key = `${keyId}:__module__`;
+    const nodeKey = `dir:${key}`;
+    treeDirectoryKeys.push(key);
+    treeNodeFiles.set(nodeKey, files.map(toTreeEntry));
+    const collapsed = !!state.directoryCollapsed[key];
+    const selected = state.selectedNodeKey === nodeKey;
+    const stagePaths = files.filter((file) => file.__stageable !== false).map((file) => file.path);
+    return `
+      <div class="dir-group module-group">
+        <div class="dir-group-header tree-node-row${selected ? " selected" : ""}" data-directory-key="${escapeHtml(key)}" data-node-key="${escapeHtml(nodeKey)}" role="treeitem" aria-level="${depth}" aria-expanded="${!collapsed}" aria-selected="${selected}" tabindex="-1" style="${treeRowStyle(depth)}">
+          ${treeExpander(true, collapsed)}
+          <span class="codicon codicon-folder tree-node-icon module-node-icon"></span>
+          <span class="dir-group-name" title="${escapeHtml(root?.path || state.workspaceRoot || name)}">${escapeHtml(name)}</span>
+          <span class="stage-root-count">${formatNodeCount(files.length)}</span>
+          ${stagePaths.length > 0 ? renderStageOpButton(groupId, stagePaths, `files in ${name}`) : ""}
+        </div>
+        ${collapsed ? "" : `<div class="dir-group-files" role="group">${renderPlainFiles(files, groupId, depth + 1, key, pathOf)}</div>`}
+      </div>
+    `;
+  };
+
+  const renderPlainFiles = (
+    files: StagingFile[], groupId: string, depth: number, keyId: string, pathOf: (file: StagingFile) => string,
+  ): string => {
     if (!state.groupByDir) {
-      return files
+      return [...files]
+        .sort((left, right) => pathOf(left).localeCompare(pathOf(right)))
         .map((file) => renderFileItem(file, file.__staged, {
-          stageable: file.__stageable !== false, depth, showParentPath: true,
+          stageable: file.__stageable !== false, depth, showParentPath: true, changelist: state.changelistMode && groupId.startsWith("cl:") ? groupId.slice(3) : undefined,
         }))
         .join("");
     }
-    return renderStatusDirectory(buildDirTree(files), groupId, depth);
+    return renderStatusDirectory(buildDirTree(files, pathOf), groupId, depth, keyId);
   };
 
-  const renderStatusDirectory = (node: DirTreeNode<StagingFile>, groupId: string, depth: number): string => {
+  const renderStatusDirectory = (node: DirTreeNode<StagingFile>, groupId: string, depth: number, keyId = groupId): string => {
     const directories = [...node.dirs.values()]
       .sort((left, right) => left.name.localeCompare(right.name))
       .map((child) => {
         const { node: directory, label } = compactDirectory(child);
-        const key = `${groupId}:${directory.path}`;
+        const key = `${keyId}:${directory.path}`;
         const nodeKey = `dir:${key}`;
         const files = dirTreeItems(directory);
         treeDirectoryKeys.push(key);
@@ -1021,7 +1427,7 @@ function renderFileLists(): void {
               <span class="stage-root-count">${formatNodeCount(files.length)}</span>
               ${stagePaths.length > 0 ? renderStageOpButton(groupId, stagePaths, `files in ${directory.path}`) : ""}
             </div>
-            ${collapsed ? "" : `<div class="dir-group-files" role="group">${renderStatusDirectory(directory, groupId, depth + 1)}</div>`}
+            ${collapsed ? "" : `<div class="dir-group-files" role="group">${renderStatusDirectory(directory, groupId, depth + 1, keyId)}</div>`}
           </div>
         `;
       })
@@ -1029,7 +1435,7 @@ function renderFileLists(): void {
     const files = [...node.items]
       .sort((left, right) => baseNameOf(left.path).localeCompare(baseNameOf(right.path)))
       .map((file) => renderFileItem(file, file.__staged, {
-        stageable: file.__stageable !== false, depth, showParentPath: false,
+        stageable: file.__stageable !== false, depth, showParentPath: false, changelist: state.changelistMode && groupId.startsWith("cl:") ? groupId.slice(3) : undefined,
       }))
       .join("");
     return directories + files;
@@ -1069,8 +1475,50 @@ function renderFileLists(): void {
     `;
   };
 
+  /**
+   * ChangesListView: one node per changelist (the active one bold, its
+   * comment as tooltip, a check box for its changes) and "Unversioned Files";
+   * conflicts under "Merge Conflicts" with Resolve.
+   */
+  const renderChangelistNode = (id: string, name: string, files: StagingFile[], options: { active?: boolean; title?: string; frozen?: string | null } = {}): string => {
+    const nodeKey = `group:${id}`;
+    treeNodeFiles.set(nodeKey, files.map(toTreeEntry));
+    const collapsed = !!state.changelistCollapsed[id];
+    const expandable = files.length > 0;
+    const selected = state.selectedNodeKey === nodeKey;
+    const count = formatNodeCount(files.length);
+    return `
+      <div class="stage-root-group" data-changelist-target="${escapeHtml(id)}">
+        <div class="stage-root-header tree-node-row${selected ? " selected" : ""}" data-group-id="${escapeHtml(id)}" data-node-key="${escapeHtml(nodeKey)}" role="treeitem" aria-level="1"${expandable ? ` aria-expanded="${!collapsed}"` : ""} aria-selected="${selected}" tabindex="-1" style="${treeRowStyle(1)}"${options.title ? ` title="${escapeHtml(options.title)}"` : ""}>
+          ${treeExpander(expandable, collapsed)}
+          ${files.length > 0 ? renderInclusionCheck(files.map((file) => file.__inclusionKey ?? file.path)) : ""}
+          <span class="stage-root-name${options.active ? " changelist-active" : ""}">${escapeHtml(name || "<empty name>")}</span>
+          ${count ? `<span class="stage-root-count">${count}</span>` : ""}
+          ${options.frozen ? `<span class="changelist-frozen">${escapeHtml(options.frozen)}</span>` : ""}
+        </div>
+        ${!expandable || collapsed ? "" : `<div class="file-list stage-file-list" role="group">${renderStatusChildren(files, id, 2)}</div>`}
+      </div>
+    `;
+  };
+
+  const changelistRoots = (): string[] => {
+    const { lists, unversioned, conflicted } = changelistGroups();
+    const asFiles = (files: FileChange[]): StagingFile[] =>
+      [...files].sort(byPath).map((file) => ({ ...file, __staged: false, __stageable: false }));
+    return [
+      renderKindNode({ id: "__conflicted__", name: "Merge Conflicts", files: asFiles(conflicted), stageable: false, resolve: true }),
+      ...lists.map(({ list, files }) => renderChangelistNode(`cl:${list.id}`, list.name, asFiles(files).map((file) =>
+        list.partial?.includes(file.path) ? { ...file, __inclusionKey: partialInclusionKey(file.path, list.id) } : file),
+      // ChangesBrowserChangeListNode: a frozen ChangeListManager's reason after each changelist's name.
+      { active: list.isDefault, title: list.comment, frozen: state.frozenReason })),
+      unversioned.length > 0 ? renderChangelistNode("__unversioned__", "Unversioned Files", asFiles(unversioned)) : "",
+      renderIgnoredNode(),
+      renderAmendNode(),
+    ];
+  };
+
   const hasAnyChanges = conflicts.length + staged.length + unstaged.length + untracked.length > 0;
-  const roots = [
+  const roots = state.changelistMode ? changelistRoots() : [
     renderKindNode({ id: "__conflicted__", name: "Unmerged", files: conflicts, stageable: false, resolve: true }),
     renderKindNode({ id: "__staged__", name: "Staged", files: staged, showEmpty: hasAnyChanges }),
     renderKindNode({ id: "__unstaged__", name: "Unstaged", files: unstaged, showEmpty: hasAnyChanges }),
@@ -1082,12 +1530,68 @@ function renderFileLists(): void {
   ];
 
   const rootsHtml = roots.filter(Boolean).join("");
-  // GitStagePanel.setDefaultEmptyText (stage.default.status).
+  // GitStagePanel.setDefaultEmptyText (stage.default.status), centered, with
+  // stage.default.status.help until a staging action was used.
   container.innerHTML = rootsHtml || `
-    <div class="stage-empty-state">
+    <div class="stage-empty-state stage-empty-centered">
       <span>Nothing to commit, working tree is clean</span>
+      ${state.stagingActionInvoked ? "" : '<button class="stage-help-link" id="btn-staging-help" type="button"><span class="codicon codicon-question"></span>Getting started with staging area</button>'}
     </div>
   `;
+  container.querySelector("#btn-staging-help")?.addEventListener("click", () => vscode.postMessage({ type: "open-staging-area-help" }));
+
+  // Changelists: inclusion check boxes (tri-state on nodes) and moving files by drag and drop.
+  container.querySelectorAll<HTMLInputElement>(".cl-include-check").forEach((check) => {
+    const paths = JSON.parse(check.dataset.paths ?? "[]") as string[];
+    const included = paths.filter(isIncludedInCommit).length;
+    check.checked = paths.length > 0 && included === paths.length;
+    check.indeterminate = included > 0 && included < paths.length;
+    const stop = (event: Event) => event.stopPropagation();
+    check.addEventListener("mousedown", stop);
+    check.addEventListener("click", stop);
+    check.addEventListener("dblclick", stop);
+    check.addEventListener("change", () => setIncludedInCommit(paths, check.checked));
+  });
+  container.querySelectorAll<HTMLElement>(".stage-root-group[data-changelist-target]").forEach((group) => {
+    const target = group.dataset.changelistTarget ?? "";
+    if (!target.startsWith("cl:")) return;
+    group.addEventListener("dragover", (event) => {
+      if (!(event as DragEvent).dataTransfer?.types.includes("application/x-intellij-git-files")) return;
+      event.preventDefault();
+      group.classList.add("stage-drop-active");
+    });
+    group.addEventListener("dragleave", (event) => {
+      if (!group.contains((event as DragEvent).relatedTarget as Node | null)) group.classList.remove("stage-drop-active");
+    });
+    group.addEventListener("drop", (event) => {
+      event.preventDefault();
+      group.classList.remove("stage-drop-active");
+      let dragged: Array<{ path?: string; changelists?: string[] }> = [];
+      try {
+        dragged = JSON.parse((event as DragEvent).dataTransfer?.getData("application/x-intellij-git-files") || "[]");
+      } catch {
+        return;
+      }
+      const filePaths = [...new Set(dragged.map((entry) => entry.path).filter((value): value is string => !!value))];
+      const changelists = draggedChangelists(dragged);
+      if (filePaths.length > 0) vscode.postMessage({ type: "changelist-move-files", filePaths, changelistId: target.slice(3), ...(changelists ? { changelists } : {}) });
+    });
+  });
+
+  // The inclusion check box of a staged root (GitStageRootInclusionModel).
+  container.querySelectorAll<HTMLInputElement>(".repo-include-check").forEach((check) => {
+    const stop = (event: Event) => event.stopPropagation();
+    check.addEventListener("mousedown", stop);
+    check.addEventListener("click", stop);
+    check.addEventListener("change", () => {
+      const root = check.dataset.rootPath ?? "";
+      state.excludedRoots = check.checked
+        ? state.excludedRoots.filter((excluded) => excluded !== root)
+        : [...state.excludedRoots, root];
+      state.commitCheckError = null;
+      updateCommitStatusRow();
+    });
+  });
 
   container.querySelectorAll<HTMLElement>(".stage-root-group[data-stage-target]").forEach((group) => {
     group.addEventListener("dragover", (event) => {
@@ -1267,10 +1771,31 @@ function renderAmendNode(): string {
       .join("");
     return directories + leaves;
   };
-  const children = state.groupByDir
-    ? renderAmendFiles(buildDirTree(files), 2)
+  const renderAmendPlain = (depth: number) => state.groupByDir
+    ? renderAmendFiles(buildDirTree(files), depth)
     : [...files].sort((left, right) => left.path.localeCompare(right.path))
-      .map((file) => renderAmendFileItem(file, 2, true)).join("");
+      .map((file) => renderAmendFileItem(file, depth, true)).join("");
+  // ModuleChangesGroupingPolicy applies under the amended commit's node too.
+  const renderAmendModule = (): string => {
+    const name = baseNameOf(state.workspaceRoot ?? "") || "Project";
+    const key = "__amend__:__module__";
+    const childKey = `dir:${key}`;
+    treeDirectoryKeys.push(key);
+    const moduleCollapsed = !!state.directoryCollapsed[key];
+    const moduleSelected = state.selectedNodeKey === childKey;
+    return `
+      <div class="dir-group module-group">
+        <div class="dir-group-header tree-node-row${moduleSelected ? " selected" : ""}" data-directory-key="${escapeHtml(key)}" data-node-key="${escapeHtml(childKey)}" role="treeitem" aria-level="2" aria-expanded="${!moduleCollapsed}" aria-selected="${moduleSelected}" tabindex="-1" style="${treeRowStyle(2)}">
+          ${treeExpander(true, moduleCollapsed)}
+          <span class="codicon codicon-folder tree-node-icon module-node-icon"></span>
+          <span class="dir-group-name" title="${escapeHtml(state.workspaceRoot || name)}">${escapeHtml(name)}</span>
+          <span class="stage-root-count">${formatNodeCount(files.length)}</span>
+        </div>
+        ${moduleCollapsed ? "" : `<div class="dir-group-files" role="group">${renderAmendPlain(3)}</div>`}
+      </div>
+    `;
+  };
+  const children = state.groupByModule && files.length > 0 ? renderAmendModule() : renderAmendPlain(2);
   return `
     <div class="stage-root-group amend-root-group">
       <div class="stage-root-header tree-node-row${selected ? " selected" : ""}" data-group-id="__amend__" data-node-key="${nodeKey}" role="treeitem" aria-level="1"${expandable ? ` aria-expanded="${!collapsed}"` : ""} aria-selected="${selected}" tabindex="-1" style="${treeRowStyle(1)}" title="${escapeHtml(target.hash)}">
@@ -1432,7 +1957,7 @@ function classifyTreeEntries(entries: TreeEntry[]): {
 }
 
 /** Double-click / Enter: Merge for a conflict (performMergeAction), otherwise the diff. */
-function activateFileRow(filePath: string, isStaged: boolean): void {
+function activateFileRow(filePath: string, isStaged: boolean, doubleClick = false): void {
   const conflicted = [...state.staged, ...state.unstaged].some(
     (file) => file.path === filePath && file.status === "conflicted",
   );
@@ -1440,7 +1965,47 @@ function activateFileRow(filePath: string, isStaged: boolean): void {
     vscode.postMessage({ type: "merge-conflict", path: filePath });
     return;
   }
+  // CommitView.ShowOnDoubleClick ▸ Source: OpenSourceUtil.openSourcesFrom (a deleted file has no source).
+  if (doubleClick && !state.showDiffOnDoubleClick) {
+    const deleted = [...state.staged, ...state.unstaged].some((file) => file.path === filePath && file.status === "deleted");
+    if (!deleted) vscode.postMessage({ type: "open-files-in-editor", paths: [filePath] });
+    return;
+  }
   vscode.postMessage(buildCommitPanelDiffMessage(filePath, isStaged));
+}
+
+/**
+ * The split diff preview is there while the view is horizontal
+ * (ChangesViewContentManager.shouldHaveSplitterDiffPreview: not a vertical tool window).
+ */
+function isHorizontalView(): boolean {
+  return window.innerWidth > window.innerHeight;
+}
+
+/** Preview Diff (ChangesView.SingleClickPreview / GitStagePanel.MyToggleDetailsAction) of the Commit and Stash tabs. */
+function updatePreviewDiffButtons(): void {
+  const horizontal = isHorizontalView();
+  const button = document.getElementById("btn-toolbar-preview-diff");
+  const separator = document.getElementById("preview-diff-separator");
+  if (button) {
+    button.hidden = !horizontal;
+    button.classList.toggle("active", state.previewDiff);
+    button.setAttribute("aria-pressed", String(state.previewDiff));
+  }
+  if (separator) separator.hidden = !horizontal;
+  document.querySelectorAll<HTMLElement>('[data-saved-action="preview-diff"]').forEach((stashButton) => {
+    stashButton.hidden = !horizontal;
+    stashButton.classList.toggle("active", state.stashPreviewDiff);
+    stashButton.setAttribute("aria-pressed", String(state.stashPreviewDiff));
+  });
+}
+
+/** The diff preview follows the selected change (DiffPreview), keeping the focus in the tree. */
+function previewSelectedChange(filePath: string, isStaged: boolean): void {
+  if (!state.previewDiff || !isHorizontalView() || state.selectedFileKeys.length !== 1) return;
+  const conflicted = [...state.staged, ...state.unstaged].some((file) => file.path === filePath && file.status === "conflicted");
+  if (conflicted) return;
+  vscode.postMessage({ ...buildCommitPanelDiffMessage(filePath, isStaged), preview: true });
 }
 
 function openAmendFileDiff(row: HTMLElement): void {
@@ -1466,6 +2031,10 @@ function stageTreeSelection(): void {
 
 /** ChangesView.Revert shortcut: GitIndexActionPromoter prefers Unstage, then Rollback. */
 function unstageOrRollbackTreeSelection(): void {
+  if (state.changelistMode) {
+    showRollbackChangesDialog(currentTreeEntries().map((entry) => entry.path));
+    return;
+  }
   const { staged, unstaged } = classifyTreeEntries(currentTreeEntries());
   if (staged.length > 0) {
     requestStaging(staged, false);
@@ -1475,10 +2044,8 @@ function unstageOrRollbackTreeSelection(): void {
 }
 
 function jumpToSourceFromTree(): void {
-  const entries = currentTreeEntries();
-  const primary = state.selectedFile ?? entries[0];
-  if (!primary || entries.length > 1) return;
-  vscode.postMessage({ type: "open-file-in-editor", path: primary.path });
+  const paths = [...new Set(currentTreeEntries().map((entry) => entry.path))];
+  if (paths.length > 0) vscode.postMessage({ type: "open-files-in-editor", paths });
 }
 
 function deleteTreeSelection(): void {
@@ -1496,6 +2063,39 @@ function handleTreeKeydown(event: KeyboardEvent): void {
 
   // Panel-wide commit shortcuts are handled by handleGlobalKeydown.
   if ((["commit", "commitAndPush", "amend", "history"] as ShortcutId[]).some((id) => matchesShortcut(event, id))) {
+    return;
+  }
+  if (state.changelistMode) {
+    const paths = currentTreeEntries().map((entry) => entry.path);
+    // ChangesTree: Space toggles the inclusion of the selection.
+    if (event.key === " " && paths.length > 0) {
+      event.preventDefault();
+      setIncludedInCommit(paths, !paths.every(isIncludedInCommit));
+      return;
+    }
+    // ChangesView.Move ⇧⌘M (Alt+Shift+M).
+    if (event.key.toLowerCase() === "m" && event.shiftKey && (IS_MAC ? event.metaKey : event.altKey) && paths.length > 0) {
+      event.preventDefault();
+      showMoveToChangelistDialog(paths);
+      return;
+    }
+    // ChangesView.Rename F2 on a changelist.
+    const listId = row.dataset.nodeKey?.startsWith("group:cl:") ? row.dataset.nodeKey.slice("group:cl:".length) : undefined;
+    if (event.key === "F2" && listId) {
+      event.preventDefault();
+      showChangelistDialog(state.changelists.find((list) => list.id === listId));
+      return;
+    }
+  }
+  // ChangesView.GroupBy.Directory / .Module of the tree: ⌃P / ⌃M (Mac OS X 10.5+), Ctrl+Alt+P /
+  // Ctrl+Alt+M ($default.xml, where Ctrl+M is Vcs.ShowMessageHistory).
+  const groupKey = event.code === "KeyP" || event.key === "p" ? "p" : event.code === "KeyM" || event.key === "m" ? "m" : undefined;
+  if (groupKey && event.ctrlKey && !event.metaKey && event.altKey === !IS_MAC && !event.shiftKey) {
+    event.preventDefault();
+    if (groupKey === "p") state.groupByDir = !state.groupByDir;
+    else state.groupByModule = !state.groupByModule;
+    saveState();
+    renderFileLists();
     return;
   }
   if (matchesShortcut(event, "diff")) {
@@ -1539,8 +2139,8 @@ function handleTreeKeydown(event: KeyboardEvent): void {
         activateFileRow(filePath, isStaged);
       } else if (row.classList.contains("amend-file-item")) {
         openAmendFileDiff(row);
-      } else if (row.classList.contains("ignored-file-item")) {
-        vscode.postMessage({ type: "open-exclude-file" });
+      } else if (row.classList.contains("ignored-file-item") && filePath) {
+        vscode.postMessage({ type: "open-files-in-editor", paths: [filePath] });
       } else if (expandable) {
         toggleTreeNode(row);
       }
@@ -1625,6 +2225,7 @@ function setupTreeEventHandlers(container: HTMLElement): void {
         additive: event.ctrlKey || event.metaKey,
         range: event.shiftKey,
       });
+      if (!event.ctrlKey && !event.metaKey && !event.shiftKey) previewSelectedChange(filePath, row.dataset.staged === "true");
       return;
     }
     // A click on the expand handle toggles; elsewhere it selects the node.
@@ -1645,11 +2246,11 @@ function setupTreeEventHandlers(container: HTMLElement): void {
     if (row.classList.contains("file-item") && filePath) {
       const isStaged = row.dataset.staged === "true";
       selectFileRow(container, row, filePath, isStaged);
-      activateFileRow(filePath, isStaged);
+      activateFileRow(filePath, isStaged, true);
     } else if (row.classList.contains("amend-file-item")) {
       openAmendFileDiff(row);
-    } else if (row.classList.contains("ignored-file-item")) {
-      vscode.postMessage({ type: "open-exclude-file" });
+    } else if (row.classList.contains("ignored-file-item") && filePath) {
+      vscode.postMessage({ type: "open-files-in-editor", paths: [filePath] });
     } else {
       // GitStageTree.getToggleClickCount() == 2.
       toggleTreeNode(row);
@@ -1671,18 +2272,33 @@ function setupTreeEventHandlers(container: HTMLElement): void {
         state.selectedFile = { path: filePath, staged: isStaged };
       }
       row.focus({ preventScroll: true });
-      showFileContextMenu(event as MouseEvent, filePath, isStaged);
+      if (state.changelistMode) showChangelistContextMenu(event as MouseEvent, currentTreeEntries().map((entry) => entry.path));
+      else showFileContextMenu(event as MouseEvent, filePath, isStaged);
       return;
     }
-    if (row.classList.contains("ignored-file-item")) {
+    if (state.changelistMode && row.dataset.nodeKey?.startsWith("group:")) {
+      const id = row.dataset.nodeKey.slice("group:".length);
+      if (id.startsWith("cl:") || id === "__unversioned__" || id === "__conflicted__") {
+        selectNodeRow(container, row);
+        const files = (treeNodeFiles.get(row.dataset.nodeKey) ?? []).map((entry) => entry.path);
+        showChangelistContextMenu(event as MouseEvent, files, id.startsWith("cl:") ? id.slice(3) : undefined);
+        return;
+      }
+    }
+    if (row.classList.contains("ignored-file-item") && filePath) {
+      // Git.Stage.Tree.Menu: of its actions only Delete and Jump to Source
+      // apply to an ignored file.
       selectNodeRow(container, row);
-      showContextMenu(event.clientX, event.clientY, [
-        {
-          label: "Edit Ignored Files…",
-          icon: "✎",
-          action: () => vscode.postMessage({ type: "open-exclude-file" }),
-        },
-      ]);
+      showIgnoredContextMenu(event as MouseEvent, [filePath], filePath);
+      return;
+    }
+    // The Ignored Files node: the same menu for every ignored file.
+    if (row.dataset.nodeKey === "group:__ignored__" || row.dataset.nodeKey?.startsWith("__ignored__:")) {
+      const prefix = row.dataset.nodeKey.startsWith("__ignored__:") ? `${row.dataset.nodeKey.slice("__ignored__:".length)}/` : "";
+      const files = state.ignoredFiles.filter((file) => file.startsWith(prefix));
+      if (files.length === 0) return;
+      selectNodeRow(container, row);
+      showIgnoredContextMenu(event as MouseEvent, files);
       return;
     }
     // A Staged / Unstaged / directory node stands for every file under it.
@@ -1705,9 +2321,14 @@ function setupTreeEventHandlers(container: HTMLElement): void {
     if (!state.selectedFileKeys.includes(fileSelectionKey(filePath, isStaged))) {
       selectFileRow(container, row, filePath, isStaged, false);
     }
+    const rowList = state.changelistMode ? rowChangelist(row) : undefined;
+    if (rowList && !(selectedRowChangelists.get(fileSelectionKey(filePath, isStaged))?.has(rowList) ?? true)) {
+      selectFileRow(container, row, filePath, isStaged, false);
+    }
     const dragged = state.selectedFileKeys
       .map(parseFileSelectionKey)
-      .filter((entry): entry is { path: string; staged: boolean } => !!entry);
+      .filter((entry): entry is { path: string; staged: boolean } => !!entry)
+      .map((entry) => ({ ...entry, changelists: [...(selectedRowChangelists.get(fileSelectionKey(entry.path, entry.staged)) ?? [])] }));
     dragEvent.dataTransfer?.setData("text/plain", filePath);
     dragEvent.dataTransfer?.setData(
       "application/x-intellij-git-files",
@@ -1732,6 +2353,7 @@ function selectFileRow(
 ): void {
   const key = fileSelectionKey(filePath, isStaged);
   const rows = getVisibleFileRows(container);
+  const rowList = state.changelistMode ? rowChangelist(row) : undefined;
   // Node rows (headers, ignored and amended-commit files) lose the selection
   // and the roving tab stop to the file rows.
   state.selectedNodeKey = null;
@@ -1765,22 +2387,39 @@ function selectFileRow(
       state.selectedFileKeys = modifiers.additive
         ? Array.from(new Set([...state.selectedFileKeys, ...rangeKeys]))
         : rangeKeys;
+      if (!modifiers.additive) selectedRowChangelists.clear();
+      for (const candidate of rows.slice(start, end + 1)) {
+        const list = state.changelistMode ? rowChangelist(candidate) : undefined;
+        const candidateKey = fileSelectionKey(candidate.dataset.path || "", candidate.dataset.staged === "true");
+        if (list) selectedRowChangelists.set(candidateKey, new Set([...(selectedRowChangelists.get(candidateKey) ?? []), list]));
+      }
     } else {
       state.selectedFileKeys = [key];
       state.selectionAnchorKey = key;
+      selectedRowChangelists.clear();
+      if (rowList) selectedRowChangelists.set(key, new Set([rowList]));
     }
   } else if (modifiers.additive) {
-    if (state.selectedFileKeys.includes(key)) {
-      state.selectedFileKeys = state.selectedFileKeys.filter(
-        (selectedKey) => selectedKey !== key,
-      );
+    const lists = selectedRowChangelists.get(key);
+    if (state.selectedFileKeys.includes(key) && (!rowList || !lists || lists.has(rowList))) {
+      // The row itself is deselected (the file stays selected by its rows under other changelists).
+      lists?.delete(rowList ?? "");
+      if (!lists || lists.size === 0) {
+        selectedRowChangelists.delete(key);
+        state.selectedFileKeys = state.selectedFileKeys.filter(
+          (selectedKey) => selectedKey !== key,
+        );
+      }
     } else {
-      state.selectedFileKeys = [...state.selectedFileKeys, key];
+      if (!state.selectedFileKeys.includes(key)) state.selectedFileKeys = [...state.selectedFileKeys, key];
+      if (rowList) selectedRowChangelists.set(key, new Set([...(lists ?? []), rowList]));
     }
     state.selectionAnchorKey = key;
   } else {
     state.selectedFileKeys = [key];
     state.selectionAnchorKey = key;
+    selectedRowChangelists.clear();
+    if (rowList) selectedRowChangelists.set(key, new Set([rowList]));
   }
 
   if (state.selectedFileKeys.includes(key)) {
@@ -1801,7 +2440,10 @@ function selectFileRow(
       candidate.dataset.path || "",
       candidate.dataset.staged === "true",
     );
-    const selected = state.selectedFileKeys.includes(candidateKey);
+    // A file under several changelists: only the rows picked are selected (ChangeListChange).
+    const lists = selectedRowChangelists.get(candidateKey);
+    const candidateList = state.changelistMode ? rowChangelist(candidate) : undefined;
+    const selected = state.selectedFileKeys.includes(candidateKey) && (!lists || !candidateList || lists.has(candidateList));
     candidate.classList.toggle("selected", selected);
     candidate.setAttribute("aria-selected", String(selected));
     candidate.tabIndex = candidateKey === primaryKey ? 0 : -1;
@@ -1815,11 +2457,43 @@ function selectFileRow(
 }
 
 function openSelectedFileDiff(): void {
-  const selected = state.selectedFile;
+  const entries = currentTreeEntries();
+  if (entries.length > 1) {
+    openTreeDiff(entries, state.selectedFile);
+    return;
+  }
+  const selected = state.selectedFile ?? entries[0];
   if (!selected) return;
   vscode.postMessage(
     buildCommitPanelDiffMessage(selected.path, selected.staged),
   );
+}
+
+/**
+ * GitStageDiffAction: a selected node stands for every file under it, and the
+ * diff steps through all of them (conflicts open in the merge window instead).
+ */
+function openTreeDiff(entries: TreeEntry[], lead: TreeEntry | null, beside = false): void {
+  const files = entries.filter((entry) =>
+    !state.unstaged.some((file) => file.path === entry.path && file.status === "conflicted") || entry.staged);
+  if (files.length <= 1) {
+    const only = files[0] ?? lead;
+    if (only) vscode.postMessage({ ...buildCommitPanelDiffMessage(only.path, only.staged), beside });
+    return;
+  }
+  // The lead selection opens first.
+  const ordered = lead ? [...files].sort((a, b) =>
+    Number(b.path === lead.path && b.staged === lead.staged) - Number(a.path === lead.path && a.staged === lead.staged)) : files;
+  vscode.postMessage({
+    type: "open-diffs",
+    // The multi-file diff editor adds "(N files)" itself.
+    title: "Diff",
+    diffs: ordered.map((entry) => {
+      const { type: _type, title: _title, ...diff } = buildCommitPanelDiffMessage(entry.path, entry.staged);
+      return diff;
+    }),
+    beside,
+  });
 }
 
 function openPartialStagingView(filePath: string, isStaged: boolean): void {
@@ -1890,14 +2564,37 @@ function isTrackedUnstagedChange(file: FileChange): boolean {
 }
 
 function updateChangesToolbarState(): void {
-  const hasSelection = !!state.selectedFile;
-  const diffButton = document.getElementById(
-    "btn-toolbar-diff",
-  ) as HTMLButtonElement | null;
   const stageAllButton = document.getElementById(
     "btn-toolbar-stage-all",
   ) as HTMLButtonElement | null;
-  if (diffButton) diffButton.disabled = !hasSelection;
+  const stashButton = document.getElementById("btn-toolbar-stash") as HTMLButtonElement | null;
+  // GitStashSilentlyAction: enabled while a tracked file has changes.
+  if (stashButton) {
+    stashButton.disabled = !state.statusLoaded ||
+      !(state.staged.length > 0 || state.unstaged.some((file) => file.status !== "untracked"));
+  }
+  // ChangesViewToolbar (changelists) instead of Stage All Tracked / Stash Silently.
+  // ChangesViewToolbar.Shared: ChangesView.SelectFile before Expand All.
+  const changelistButtons = ["btn-toolbar-rollback", "btn-toolbar-diff", "btn-toolbar-changelists", "btn-toolbar-shelve", "btn-toolbar-select-file"];
+  for (const id of changelistButtons) {
+    const button = document.getElementById(id) as HTMLButtonElement | null;
+    if (button) button.hidden = !state.changelistMode;
+  }
+  if (stageAllButton) stageAllButton.hidden = state.changelistMode;
+  if (stashButton) stashButton.hidden = state.changelistMode;
+  if (state.changelistMode) {
+    const hasTracked = [...state.staged, ...state.unstaged].some((file) => file.status !== "untracked" && file.status !== "conflicted");
+    for (const id of ["btn-toolbar-rollback", "btn-toolbar-shelve"]) {
+      const button = document.getElementById(id) as HTMLButtonElement | null;
+      if (button) button.disabled = !hasTracked;
+    }
+  }
+  // TreeExpandAll/CollapseAll: disabled while the tree has no nodes.
+  const empty = !document.querySelector("#file-lists [role=\"treeitem\"]");
+  for (const id of ["btn-toolbar-expand-all", "btn-toolbar-collapse-all"]) {
+    const button = document.getElementById(id) as HTMLButtonElement | null;
+    if (button) button.disabled = empty;
+  }
   if (stageAllButton) {
     stageAllButton.disabled =
       !state.statusLoaded || state.statusLoading || state.committing || state.operationRequestId !== null ||
@@ -2137,6 +2834,8 @@ function renderHunkDiffPanel(): void {
         type: revert ? "rollback-hunk" : isStaged ? "unstage-hunk" : "stage-hunk",
         path: state.hunkFile,
         patch: hunk.patch,
+        // The diff the hunk was taken from: the extension applies it only to that very diff.
+        expectedDiff: state.hunkDiffText ?? undefined,
         requestId,
       });
     });
@@ -2293,13 +2992,14 @@ function renderOriginText(file: FileChange): string {
 function renderFileItem(
   file: FileChange,
   isStaged: boolean,
-  options: { stageable?: boolean; depth?: number; showParentPath?: boolean } = {},
+  options: { stageable?: boolean; depth?: number; showParentPath?: boolean; changelist?: string } = {},
 ): string {
   const statusClass = `status-${file.status}`;
   const fileName = baseNameOf(file.path);
   const parentPath = parentPathOf(file.path);
   const selectionKey = fileSelectionKey(file.path, isStaged);
-  const selected = state.selectedFileKeys.includes(selectionKey);
+  const rowLists = selectedRowChangelists.get(selectionKey);
+  const selected = state.selectedFileKeys.includes(selectionKey) && (!rowLists || !options.changelist || rowLists.has(options.changelist));
   const pending = state.pendingPaths.includes(file.path);
   const stageable = options.stageable !== false;
   const statusLabel = getStatusLabel(file.status);
@@ -2313,9 +3013,13 @@ function renderFileItem(
     : options.showParentPath !== false && parentPath ? `<span class="file-dir">${escapeHtml(parentPath)}</span>` : "";
 
   return `
-    <div class="file-item tree-node-row ${statusClass}${isStaged ? " staged" : ""}${selected ? " selected" : ""}${pending ? " pending" : ""}" data-path="${escapeHtml(file.path)}" data-staged="${isStaged}" draggable="${stageable}" tabindex="-1" role="treeitem" aria-level="${depth}" aria-selected="${selected}" aria-label="${escapeHtml(`${file.path}, ${statusLabel}${conflictType ? `, ${conflictType}` : ""}${oldPathText}`)}" style="${treeRowStyle(depth)}">
+    <div class="file-item tree-node-row ${statusClass}${isStaged ? " staged" : ""}${selected ? " selected" : ""}${pending ? " pending" : ""}" data-path="${escapeHtml(file.path)}" data-staged="${isStaged}"${options.changelist ? ` data-changelist="${escapeHtml(options.changelist)}"` : ""} draggable="${stageable || state.changelistMode}" tabindex="-1" role="treeitem" aria-level="${depth}" aria-selected="${selected}" aria-label="${escapeHtml(`${file.path}, ${statusLabel}${conflictType ? `, ${conflictType}` : ""}${oldPathText}`)}" style="${treeRowStyle(depth)}">
       <span class="tree-indent-spacer"></span>
-      <span class="file-type-icon">${getCommitFileIcon(fileName)}</span>
+      ${state.changelistMode && file.status !== "conflicted" ? renderInclusionCheck([(file as StagingFile).__inclusionKey ?? file.path]) : ""}
+      <span class="file-type-icon">${state.repoRoots.some((root) => root.path === file.path)
+        // A submodule's own change shows as its directory (GitSubmoduleContentRevision.getFile).
+        ? '<span class="codicon codicon-folder"></span>'
+        : getCommitFileIcon(fileName)}</span>
       <span class="file-path" title="${escapeHtml(file.path)}">
         <span class="file-basename">${escapeHtml(fileName)}</span>
         ${renderOriginText(file)}
@@ -2393,11 +3097,21 @@ function handleGlobalKeydown(event: KeyboardEvent): void {
   if (event.defaultPrevented) return;
   const target = event.target as HTMLElement | null;
   if (target?.closest?.(".modal-overlay, .context-menu, .commit-popup-menu")) return;
+  // SavedPatchesComponents: Apply has the commit shortcut in the Stash / Shelf tab.
+  if (state.savedWorkTab && matchesShortcut(event, "commit")) {
+    event.preventDefault();
+    applySavedPatch(state.savedWorkTab, false);
+    return;
+  }
   const commitTab = document.getElementById("commit-tab-panel");
   if (!commitTab || commitTab.hidden) return;
   if (matchesShortcut(event, "commit")) {
     event.preventDefault();
     doCommit();
+  } else if (matchesShortcut(event, "reformat") && target?.id === "commit-message") {
+    event.preventDefault();
+    event.stopPropagation();
+    reformatCommitMessageDraft(target as HTMLTextAreaElement);
   } else if (matchesShortcut(event, "commitAndPush")) {
     event.preventDefault();
     doCommitAndPush();
@@ -2408,7 +3122,22 @@ function handleGlobalKeydown(event: KeyboardEvent): void {
     const button = document.getElementById("btn-message-history") as HTMLButtonElement | null;
     if (button && !button.disabled) {
       event.preventDefault();
+      // Not forwarded to the workbench (Ctrl+M / Ctrl+O are VS Code commands there).
+      event.stopPropagation();
       showMessageHistoryPopup(button);
+    }
+  } else if (matchesShortcut(event, "checkin")) {
+    // CheckinProject in the Commit view: ChangesViewCommitPanel.activate focuses the message.
+    event.preventDefault();
+    event.stopPropagation();
+    (document.getElementById("commit-message") as HTMLTextAreaElement | null)?.focus();
+  } else if (matchesShortcut(event, "options")) {
+    // ChangesView.ShowCommitOptions
+    const button = document.getElementById("btn-commit-options") as HTMLButtonElement | null;
+    if (button) {
+      event.preventDefault();
+      event.stopPropagation();
+      button.click();
     }
   }
 }
@@ -2423,10 +3152,6 @@ function setupChangesToolbarHandlers(): void {
       vscode.postMessage({ type: "refresh" });
     });
 
-  document
-    .getElementById("btn-toolbar-diff")
-    ?.addEventListener("click", openSelectedFileDiff);
-
   // IntelliJ "Stage All Tracked": unstaged changes of tracked files only.
   document
     .getElementById("btn-toolbar-stage-all")
@@ -2440,6 +3165,51 @@ function setupChangesToolbarHandlers(): void {
 
   document.getElementById("btn-toolbar-stash")?.addEventListener("click", () => {
     vscode.postMessage({ type: "stash-files" });
+  });
+
+  // ChangesViewToolbar in changelists mode.
+  const selectionOrIncluded = () => {
+    const selected = currentTreeEntries().map((entry) => entry.path);
+    return selected.length > 0 ? selected : includedChangelistPaths();
+  };
+  document.getElementById("btn-toolbar-rollback")?.addEventListener("click", () => {
+    const selected = currentTreeEntries().map((entry) => entry.path);
+    // Nothing selected: the included changes, each file with its included changelists' lines.
+    if (selected.length > 0) showRollbackChangesDialog(selected);
+    else showRollbackChangesDialog(includedChangelistPaths(), includedPartialChangelists() ?? null);
+  });
+  document.getElementById("btn-toolbar-diff")?.addEventListener("click", () => openSelectedFileDiff());
+  document.getElementById("btn-toolbar-changelists")?.addEventListener("click", (event) => {
+    // ChangeListActionGroup: New / Edit / Delete / Set Active / Move to Another Changelist.
+    const nodeKey = state.selectedNodeKey ?? "";
+    const list = nodeKey.startsWith("group:cl:") ? state.changelists.find((candidate) => candidate.id === nodeKey.slice("group:cl:".length)) : undefined;
+    const files = currentTreeEntries().map((entry) => entry.path).filter((filePath) => changelistChange(filePath)?.status !== "untracked");
+    const rect = (event.currentTarget as HTMLElement).getBoundingClientRect();
+    showContextMenu(rect.left, rect.bottom, [
+      { label: "New Changelist…", icon: "+", action: () => showChangelistDialog(undefined, files) },
+      { label: "Edit Changelist…", icon: "✎", kbd: "F2", disabled: !list, action: () => list && showChangelistDialog(list) },
+      { label: "Delete Changelist", icon: "−", disabled: !list || (list.isDefault && state.changelists.length < 2), action: () => list && vscode.postMessage({ type: "delete-changelist-dialog", id: list.id }) },
+      { label: "Set Active Changelist", disabled: !list || list.isDefault, action: () => list && vscode.postMessage({ type: "set-default-changelist", id: list.id }) },
+      { label: "Move to Another Changelist…", disabled: files.length === 0, action: () => showMoveToChangelistDialog(files) },
+    ]);
+  });
+  // ShelveSilentlyAction: the selected changes (or the active changelist's) under the list's name.
+  document.getElementById("btn-toolbar-select-file")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "select-opened-file" });
+  });
+  document.getElementById("btn-toolbar-shelve")?.addEventListener("click", () => {
+    const groups = changelistGroups();
+    const selected = currentTreeEntries().map((entry) => entry.path).filter((filePath) => {
+      const status = changelistChange(filePath)?.status;
+      return status && status !== "untracked" && status !== "conflicted";
+    });
+    const active = groups.lists.find(({ list }) => list.isDefault) ?? groups.lists[0];
+    const filePaths = selected.length > 0 ? selected : active?.files.map((file) => file.path) ?? [];
+    if (filePaths.length === 0) return;
+    const owner = state.changelists.find((list) => list.files.includes(filePaths[0])) ?? active?.list;
+    // The active changelist's changes: of a file with lines in several, its lines only.
+    const changelists = selected.length > 0 ? treeSelectionChangelists(filePaths) : active ? selectedChangelistsOf(filePaths, active.list.id) : undefined;
+    vscode.postMessage({ type: "shelve-files", filePaths, name: owner?.name ?? "", ...(changelists ? { changelists } : {}) });
   });
 
   document
@@ -2457,6 +3227,14 @@ function setupChangesToolbarHandlers(): void {
       saveState();
       renderFileLists();
     });
+
+  // ChangesView.SingleClickPreview / GitStagePanel.MyToggleDetailsAction (VcsConfiguration.LOCAL_CHANGES_DETAILS_PREVIEW_SHOWN).
+  document.getElementById("btn-toolbar-preview-diff")?.addEventListener("click", () => {
+    state.previewDiff = !state.previewDiff;
+    updatePreviewDiffButtons();
+    vscode.postMessage({ type: "set-commit-view-setting", key: "commit.previewDiff", value: state.previewDiff });
+    if (state.previewDiff && state.selectedFile) previewSelectedChange(state.selectedFile.path, state.selectedFile.staged);
+  });
 
   document
     .getElementById("btn-toolbar-collapse-all")
@@ -2483,24 +3261,30 @@ function showViewOptionsPopup(e: MouseEvent): void {
   const menu = document.createElement("div");
   menu.className = "commit-popup-menu view-options-menu";
   menu.setAttribute("role", "menu");
-  // Git.Stage.Ui.Settings: Group By ▸ Directory, Show ▸ Ignored Files; plus
-  // Git.Stage.ToggleCommitAll from the Commit tool window options.
+  // Git.Stage.Ui.Settings: Group By ▸ Directory (Repository with several roots), Show ▸ Ignored Files.
   menu.innerHTML = `
     <div class="commit-popup-section-title">Group By</div>
     <label class="commit-popup-check-item">
       <input type="checkbox" id="vopt-group-dir" ${state.groupByDir ? "checked" : ""}>
       <span>Directory</span>
+      <span class="menu-kbd">${IS_MAC ? "⌃P" : "Ctrl+Alt+P"}</span>
     </label>
+    <label class="commit-popup-check-item">
+      <input type="checkbox" id="vopt-group-module" ${state.groupByModule ? "checked" : ""}>
+      <span>Module</span>
+      <span class="menu-kbd">${IS_MAC ? "⌃M" : "Ctrl+Alt+M"}</span>
+    </label>
+    ${state.repoRoots.length > 1 ? `
+      <label class="commit-popup-check-item">
+        <input type="checkbox" id="vopt-group-repository" ${state.groupByRepository ? "checked" : ""}>
+        <span>Repository</span>
+      </label>
+    ` : ""}
     <div class="commit-popup-separator"></div>
     <div class="commit-popup-section-title">Show</div>
     <label class="commit-popup-check-item">
       <input type="checkbox" id="vopt-show-ignored" ${state.showIgnored ? "checked" : ""}>
       <span>Ignored Files</span>
-    </label>
-    <div class="commit-popup-separator"></div>
-    <label class="commit-popup-check-item" title="Commit all files when there are no staged files">
-      <input type="checkbox" id="vopt-commit-all" ${state.commitAllEnabled ? "checked" : ""}>
-      <span>Commit All when Nothing Is Staged</span>
     </label>
   `;
   const btn = e.currentTarget as HTMLElement;
@@ -2508,6 +3292,18 @@ function showViewOptionsPopup(e: MouseEvent): void {
 
   menu.querySelector<HTMLInputElement>("#vopt-group-dir")?.addEventListener("change", (ev) => {
     state.groupByDir = (ev.target as HTMLInputElement).checked;
+    saveState();
+    renderFileLists();
+  });
+
+  menu.querySelector<HTMLInputElement>("#vopt-group-module")?.addEventListener("change", (ev) => {
+    state.groupByModule = (ev.target as HTMLInputElement).checked;
+    saveState();
+    renderFileLists();
+  });
+
+  menu.querySelector<HTMLInputElement>("#vopt-group-repository")?.addEventListener("change", (ev) => {
+    state.groupByRepository = (ev.target as HTMLInputElement).checked;
     saveState();
     renderFileLists();
   });
@@ -2527,16 +3323,19 @@ function showViewOptionsPopup(e: MouseEvent): void {
     renderFileLists();
   });
 
-  menu.querySelector<HTMLInputElement>("#vopt-commit-all")?.addEventListener("change", (ev) => {
-    state.commitAllEnabled = (ev.target as HTMLInputElement).checked;
-    state.commitCheckError = null;
-    saveState();
-    updateCommitStatusRow();
-  });
+}
+
+/** Git.Stage.ToggleCommitAll, in the view's options menu: the extension owns the menu entry. */
+function setCommitAllEnabled(enabled: boolean): void {
+  state.commitAllEnabled = enabled;
+  state.commitCheckError = null;
+  saveState();
+  updateCommitStatusRow();
 }
 
 /** Changes the next commit includes: staged ones, or tracked ones for Commit All. */
 function includedChanges(): FileChange[] {
+  if (state.changelistMode) return includedChangelistPaths().map((filePath) => changelistChange(filePath)!).filter(Boolean);
   return isCommitAllActive()
     ? state.unstaged.filter(isTrackedUnstagedChange)
     : state.staged.filter((file) => file.status !== "conflicted");
@@ -2550,7 +3349,7 @@ function renderCommitLegend(legend: HTMLElement): void {
   let added = 0;
   let modified = 0;
   let deleted = 0;
-  for (const file of includedChanges()) {
+  for (const file of state.changelistMode ? includedChanges() : state.staged.filter((change) => change.status !== "conflicted")) {
     if (file.status === "added" || file.status === "copied" || file.status === "untracked") added++;
     else if (file.status === "deleted") deleted++;
     else modified++;
@@ -2646,14 +3445,15 @@ function showAmendTargetPopup(event: MouseEvent): void {
   menu.setAttribute("role", "menu");
   const selectedHash = state.amend ? state.amendTargetHash : "HEAD";
   let loading = state.recentCommits.length === 0;
-  if (loading) requestRecentCommits();
+  // A repository without commits answers with an empty list: stop "Loading…" then.
+  const awaited = loading ? requestRecentCommits() : 0;
   let close: () => void = () => undefined;
   const renderItems = () => {
     if (!menu.isConnected && refreshAmendTargetPopup === renderItems) {
       refreshAmendTargetPopup = null;
       return;
     }
-    loading = loading && state.recentCommits.length === 0;
+    loading = loading && state.recentCommits.length === 0 && recentCommitsAnswered < awaited;
     const head = state.recentCommits[0];
     const item = (hash: string, content: string, title?: string) => `
       <button class="commit-popup-action amend-target-item" type="button" role="menuitemradio" aria-checked="${selectedHash === hash}" data-amend-hash="${escapeHtml(hash)}"${title ? ` title="${escapeHtml(title)}"` : ""}>
@@ -2728,6 +3528,21 @@ function updateCommitStatusRow(): void {
           ? "Commit is still running… Check Git Output for hook progress."
           : "Committing Staged Changes…"
       }</span>`;
+    } else if (state.commitCheckProblems.length > 0) {
+      // CommitProgressPanel.FailuresPanel: warning icon, the problems with their "details" links.
+      validationRow.classList.add("warning");
+      validationRow.innerHTML = `<span class="codicon codicon-warning"></span><span class="commit-check-problems">${
+        state.commitCheckProblems.map((problem) => `<span class="commit-check-problem">${escapeHtml(problem.text)}${
+          problem.detailsLink && problem.detailsUrl
+            ? ` <a href="#" class="commit-check-details" data-url="${escapeHtml(problem.detailsUrl)}">${escapeHtml(problem.detailsLink)}</a>`
+            : ""}</span>`).join("")
+      }</span>`;
+      validationRow.querySelectorAll<HTMLAnchorElement>(".commit-check-details").forEach((link) => {
+        link.addEventListener("click", (event) => {
+          event.preventDefault();
+          vscode.postMessage({ type: "open-commit-check-details", url: link.dataset.url ?? "" });
+        });
+      });
     } else if (state.commitCheckError) {
       validationRow.classList.add("error");
       validationRow.innerHTML = `<span class="codicon codicon-error"></span><span>${escapeHtml(state.commitCheckError)}</span>`;
@@ -2919,9 +3734,12 @@ let amendSession: {
   insertedAuthor: string | null;
 } | null = null;
 let recentCommitsRequest = 0;
+let recentCommitsAnswered = 0;
 
 function requestRecentCommits(): number {
-  vscode.postMessage({ type: "fetch-recent-commits", requestId: ++recentCommitsRequest });
+  // AmendCommitHandlerImpl.resolveAmendRoots: the roots of the included changes.
+  const roots = stagedRootPaths().filter((root) => !state.excludedRoots.includes(root));
+  vscode.postMessage({ type: "fetch-recent-commits", requestId: ++recentCommitsRequest, ...(roots.length > 0 ? { roots } : {}) });
   return recentCommitsRequest;
 }
 
@@ -3027,12 +3845,23 @@ function setAmend(enabled: boolean, target = "HEAD"): void {
   render();
 }
 
-function commitOptionsPayload(): { author?: string; signOff?: boolean; commitAll?: boolean } {
+function commitOptionsPayload(): { author?: string; signOff?: boolean; commitAll?: boolean; roots?: string[]; skipCommitChecks?: boolean; changes?: string[]; partial?: Record<string, string[]> } {
+  const skipCommitChecks = state.skipCommitChecks || undefined;
+  // NonModalCommitWorkflowHandler: the result is reset when a commit starts.
+  resetCommitChecksResult();
   return {
+    skipCommitChecks,
     author: state.author.trim() || undefined,
     signOff: state.signOff || undefined,
     // GitStageCommitter stages the tracked changes first (Commit All).
     commitAll: isCommitAllActive() || undefined,
+    // Changelists: the included changes (ChangesViewCommitWorkflowHandler).
+    changes: state.changelistMode ? includedChangelistPaths() : undefined,
+    partial: state.changelistMode ? includedPartialChangelists() : undefined,
+    // GitStagePanel.getIncludedRoots: the checked roots when the tree has check boxes.
+    roots: !state.changelistMode && isRootInclusionEnabled()
+      ? stagedRootPaths().filter((root) => !state.excludedRoots.includes(root))
+      : undefined,
   };
 }
 
@@ -3169,14 +3998,20 @@ function checkCommitCanRun(): boolean {
     (file) => file.status === "conflicted",
   );
   const hasChanges = state.amend || isMergeCommitPending() || isCommitAllActive() ||
-    state.staged.some((file) => file.status !== "conflicted");
+    (state.changelistMode ? includedChangelistPaths().length > 0 : state.staged.some((file) => file.status !== "conflicted"));
   const emptyMessage = !state.commitMessage.trim();
-  state.commitCheckError = hasConflicts
+  // GitStageCommitProgressPanel: error.no.selected.roots.to.commit comes first.
+  const emptyRoots = isRootInclusionEnabled() &&
+    stagedRootPaths().every((root) => state.excludedRoots.includes(root));
+  state.commitCheckError = emptyRoots
+    ? "Select roots to commit"
+    : hasConflicts
     ? "Resolve conflicts in order to commit"
     : !hasChanges && emptyMessage
-      ? "Stage files to commit and specify commit message"
+      // VcsBundle error.no.changes.no.commit.message / error.no.changes.to.commit in changelists mode.
+      ? state.changelistMode ? "Select files to commit and specify commit message" : "Stage files to commit and specify commit message"
       : !hasChanges
-        ? "Stage files to commit"
+        ? state.changelistMode ? "Select files to commit" : "Stage files to commit"
         : emptyMessage
           ? "Specify commit message"
           : null;
@@ -3216,6 +4051,10 @@ function doCommit(): void {
       type: "commit-amend-specific",
       targetHash: state.amendTargetHash,
       message: state.commitMessage.trim() || undefined,
+      // The amend! commit holds the same changes a commit would.
+      commitAll: options.commitAll,
+      changes: options.changes,
+      partial: options.partial,
     });
     return;
   }
@@ -3294,12 +4133,12 @@ function getStatusLabel(status: string): string {
 function getCommitFileIcon(name: string): string {
   const ext = name.split(".").pop()?.toLowerCase();
   switch (ext) {
+    // File type icons, unrelated to the change (ChangesBrowserFilePathNode).
     case "ts":
     case "tsx":
-      return '<span class="codicon codicon-symbol-class"></span>';
     case "js":
     case "jsx":
-      return '<span class="codicon codicon-symbol-method"></span>';
+      return '<span class="codicon codicon-file-code"></span>';
     case "json":
       return '<span class="codicon codicon-symbol-key"></span>';
     case "md":
@@ -3346,7 +4185,12 @@ function showError(message: string): void {
 
 /** GitDropStashAction: the extension asks "Remove Stash stash@{n}?" (Yes/No). */
 function confirmStashDrop(index: number, hash?: string): void {
-  vscode.postMessage({ type: "stash-drop", index, hash });
+  vscode.postMessage({ type: "stash-drop", index, hash, root: stashRootOf(hash) });
+}
+
+/** The repository of a stash when the project has several roots. */
+function stashRootOf(hash?: string): string | undefined {
+  return state.stashes.find((stash) => stash.hash === hash)?.root;
 }
 
 function saveState(): void {
@@ -3364,6 +4208,9 @@ function saveState(): void {
     shelfExpanded: state.shelfExpanded,
     stashExpanded: state.stashExpanded,
     groupByDir: state.groupByDir,
+    groupByModule: state.groupByModule,
+    stagingActionInvoked: state.stagingActionInvoked,
+    groupByRepository: state.groupByRepository,
     treeStateVersion: state.treeStateVersion,
     showIgnored: state.showIgnored,
     commitAllEnabled: state.commitAllEnabled,
@@ -3376,6 +4223,16 @@ function saveState(): void {
     hunkPanelHeight: state.hunkPanelHeight,
     savedWorkTab: state.savedWorkTab,
     expandedShelfIds: state.expandedShelfIds,
+    selectedStashHash: state.selectedStashHash,
+    selectedShelfId: state.selectedShelfId,
+    savedCollapsed: state.savedCollapsed,
+    savedGroupByDir: state.savedGroupByDir,
+    savedGroupByModule: state.savedGroupByModule,
+    shelfGroupByDir: state.shelfGroupByDir,
+    shelfGroupByModule: state.shelfGroupByModule,
+    showRecycledShelves: state.showRecycledShelves,
+    removeFilesFromShelf: state.removeFilesFromShelf,
+    recentlyDeletedExpanded: state.recentlyDeletedExpanded,
   });
 }
 
@@ -3399,7 +4256,7 @@ function renderSavedWorkArea(): void {
     return;
   }
 
-  const hasShelf = state.shelves.length > 0;
+  const hasShelf = shownShelves().length > 0 || deletedShelves().length > 0;
   const hasStash = state.stashes.length > 0;
   // A remembered Shelf/Stash tab shows again once it has entries.
   const selected = (state.savedWorkTab === "shelf" && hasShelf) || (state.savedWorkTab === "stash" && hasStash)
@@ -3447,146 +4304,965 @@ function selectToolWindowTab(tab: "shelf" | "stash" | null): void {
   if (tab === null) applyCommitPanelHeight();
 }
 
-function renderShelf(): void {
+/** GitStashUIHandler.showStashes(root): SavedPatchesTree.showFirstUnderObject(provider, repository). */
+function showFirstStashUnder(root: string | null): void {
+  const stash = state.stashes.find((entry) => root === null || entry.root === undefined || entry.root === root);
+  if (stash) selectSavedPatch("stash", stash.hash);
+}
+
+// ── Stash and Shelf tabs (SavedPatchesUi) ──
+
+type SavedKind = "stash" | "shelf";
+/** A file of the selected stash or shelf, with the revisions its diff compares. */
+type SavedFile = FileChange & { group: number; leftRef: string; rightRef: string };
+type SavedGroup = { tag?: string; files: SavedFile[] };
+
+/** StashInfo.subject / branchName of "WIP on main: 1a2b3c4 subject" (GitStashUtils.loadStashStack). */
+function stashPresentation(message: string): { subject: string; branch: string | null } {
+  const colon = message.indexOf(":");
+  if (colon < 0) return { subject: message.trim(), branch: null };
+  const prefix = message.slice(0, colon).trim();
+  // "^" + GitUtil.HASH_REGEX: the WIP commit's abbreviated hash.
+  const subject = message.slice(colon + 1).trim().replace(/^[a-fA-F0-9]{7,64}/, "").trim();
+  return { subject, branch: prefix.endsWith("(no branch)") ? null : prefix.split(" ").pop() || null };
+}
+
+/** VcsBundle saved.patch.created.on.date.at.time.tooltip. */
+function savedPatchTooltip(name: string, value: number | string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return name;
+  return `${name} created on ${date.toLocaleDateString()} at ${date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`;
+}
+
+function selectedStash(): StashEntry | undefined {
+  return state.stashes.find((stash) => stash.hash === state.selectedStashHash);
+}
+
+function selectedShelf(): ShelfEntry | undefined {
+  return state.shelves.find((shelf) => shelf.id === state.selectedShelfId);
+}
+
+/** ShelfProvider.mainLists, with the recycled ones while "Already Unshelved" is on (ShelfTreeAsyncModel). */
+function shownShelves(): ShelfEntry[] {
+  return state.shelves
+    .filter((shelf) => !shelf.deleted && (state.showRecycledShelves || !shelf.recycled))
+    .sort((a, b) => b.createdAt - a.createdAt);
+}
+
+/** ShelfProvider.deletedLists: the "Recently Deleted" node. */
+function deletedShelves(): ShelfEntry[] {
+  return state.shelves.filter((shelf) => shelf.deleted).sort((a, b) => b.createdAt - a.createdAt);
+}
+
+/** SavedPatchesChangesBrowser content: the files, or its empty text. */
+function savedGroups(kind: SavedKind): { groups: SavedGroup[] | null; message?: string; error?: boolean } {
+  if (kind === "shelf") {
+    const shelf = selectedShelf();
+    if (!shelf) return { groups: null, message: "Select stash or shelf to view files" };
+    return { groups: [{ files: shelf.files.map((file) => ({ ...file, group: 0, leftRef: "", rightRef: "" })) }] };
+  }
+  const stash = selectedStash();
+  if (!stash) return { groups: null, message: "Select stash or shelf to view files" };
+  const loaded = state.stashChanges;
+  if (!loaded || loaded.hash !== stash.hash || loaded.loading) return { groups: null, message: "Loading…" };
+  if (loaded.error) return { groups: null, message: loaded.error, error: true };
+  return {
+    groups: loaded.groups.map((group, index) => ({
+      tag: group.tag,
+      files: group.files.map((file) => ({ ...file, group: index, leftRef: group.leftRef, rightRef: group.rightRef })),
+    })),
+  };
+}
+
+function requestStashChanges(hash: string): void {
+  const requestId = ++nextRequestId;
+  state.stashChanges = { hash, requestId, loading: true, groups: [] };
+  vscode.postMessage({ type: "fetch-stash-changes", hash, requestId, root: stashRootOf(hash) });
+}
+
+/** Keeps the selection on entries that still exist after a list refresh. */
+function reconcileSavedSelection(): void {
+  if (state.selectedStashHash && !selectedStash()) {
+    state.selectedStashHash = null;
+    state.savedSelection.stash = [];
+  }
+  // SavedPatchesTree.restoreState: "if (tree.selectionCount == 0) TreeUtil.selectFirstNode(tree)"
+  // (with several roots the first node is the repository row, which selects no stash).
+  if (!state.selectedStashHash && state.stashes.length > 0 && new Set(state.stashes.map((stash) => stash.root)).size < 2 && state.stashes[0].root === undefined) {
+    state.selectedStashHash = state.stashes[0].hash;
+    state.savedSelection.stash = [];
+  }
+  if (state.selectedShelfId && (!selectedShelf() ||
+      !(shownShelves().includes(selectedShelf()!) || (state.recentlyDeletedExpanded && selectedShelf()!.deleted)))) {
+    state.selectedShelfId = null;
+    state.savedSelection.shelf = [];
+  }
+  const stash = selectedStash();
+  if (stash && state.stashChanges?.hash !== stash.hash) requestStashChanges(stash.hash);
+}
+
+function savedFileKey(file: { group: number; path: string }): string {
+  return `${file.group}:${file.path}`;
+}
+
+/** The changes browser rows: tag, module and directory nodes, then the files. */
+function renderSavedTree(kind: SavedKind, groups: SavedGroup[]): string {
+  const rows: string[] = [];
+  const selection = state.savedSelection[kind];
+  const node = (key: string, depth: number, icon: string, label: string, count: number, title = label) => {
+    const collapsed = !!state.savedCollapsed[key];
+    rows.push(`<div class="saved-tree-row tree-node-row${selection.includes(key) ? " selected" : ""}" role="treeitem" aria-level="${depth}" aria-expanded="${!collapsed}" aria-selected="${selection.includes(key)}" data-node-key="${escapeHtml(key)}" tabindex="-1" style="${treeRowStyle(depth)}">
+      ${treeExpander(true, collapsed)}
+      ${icon}
+      <span class="dir-group-name" title="${escapeHtml(title)}">${escapeHtml(label)}</span>
+      <span class="stage-root-count">${formatNodeCount(count)}</span>
+    </div>`);
+    return collapsed;
+  };
+  const fileRow = (file: SavedFile, depth: number, showParentPath: boolean) => {
+    const key = savedFileKey(file);
+    const name = baseNameOf(file.path);
+    const parent = parentPathOf(file.path);
+    rows.push(`<div class="saved-tree-row saved-file-row tree-node-row status-${file.status}${selection.includes(key) ? " selected" : ""}" role="treeitem" aria-level="${depth}" aria-selected="${selection.includes(key)}" data-file-key="${escapeHtml(key)}" tabindex="-1" style="${treeRowStyle(depth)}">
+      <span class="tree-indent-spacer"></span>
+      <span class="file-type-icon">${getCommitFileIcon(name)}</span>
+      <span class="file-path" title="${escapeHtml(file.path)}">
+        <span class="file-basename">${escapeHtml(name)}</span>
+        ${renderOriginText(file)}
+        ${showParentPath && parent ? `<span class="file-dir">${escapeHtml(parent)}</span>` : ""}
+      </span>
+    </div>`);
+  };
+  const directory = (tree: DirTreeNode<SavedFile>, prefix: string, depth: number) => {
+    for (const child of [...tree.dirs.values()].sort((a, b) => a.name.localeCompare(b.name))) {
+      const { node: dir, label } = compactDirectory(child);
+      const collapsed = node(`${prefix}:dir:${dir.path}`, depth, '<span class="codicon codicon-folder tree-node-icon"></span>', label, dirTreeItems(dir).length, dir.path);
+      if (!collapsed) directory(dir, prefix, depth + 1);
+    }
+    [...tree.items]
+      .sort((a, b) => baseNameOf(a.path).localeCompare(baseNameOf(b.path)))
+      .forEach((file) => fileRow(file, depth, false));
+  };
+  const moduleName = baseNameOf(state.workspaceRoot ?? "") || "Project";
+  groups.forEach((group, index) => {
+    if (group.files.length === 0) return;
+    const prefix = `${kind}:${index}`;
+    let depth = 1;
+    // TreeModelBuilder.createTagNode for the index / untracked-files commits.
+    if (group.tag) {
+      if (node(`${prefix}:tag`, depth, "", group.tag, group.files.length)) return;
+      depth++;
+    }
+    if (state.savedGroupByModule) {
+      if (node(`${prefix}:module`, depth, '<span class="codicon codicon-folder tree-node-icon module-node-icon"></span>', moduleName, group.files.length, state.workspaceRoot ?? moduleName)) return;
+      depth++;
+    }
+    if (state.savedGroupByDir) directory(buildDirTree(group.files), prefix, depth);
+    else [...group.files].sort((a, b) => a.path.localeCompare(b.path)).forEach((file) => fileRow(file, depth, true));
+  });
+  return rows.join("");
+}
+
+/** Files of the changes browser selection (a node stands for every file under it), or all files. */
+function savedSelectedFiles(kind: SavedKind, all = false): SavedFile[] {
+  if (kind === "shelf") return shelfSelectedFiles(all);
+  const files = (savedGroups(kind).groups ?? []).flatMap((group) => group.files);
+  const selection = state.savedSelection[kind];
+  if (all || selection.length === 0) return files;
+  return files.filter((file) => selection.some((key) => {
+    if (key === savedFileKey(file)) return true;
+    const match = /^(?:stash|shelf):(\d+):(tag|module|dir:(.*))$/.exec(key);
+    if (!match || Number(match[1]) !== file.group) return false;
+    return match[3] === undefined || file.path.startsWith(`${match[3]}/`);
+  }));
+}
+
+function capitalize(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+/**
+ * Show Diff of saved files (SavedPatchesChangesBrowser.showDiff): the stash
+ * against its base commit, a shelved file against its base revision;
+ * `withLocal` compares the saved version (or the one before it) with the
+ * working tree file.
+ */
+function openSavedDiff(kind: SavedKind, files: SavedFile[], options: { beside?: boolean; withLocal?: "after" | "before"; preview?: boolean } = {}): void {
+  if (files.length === 0) return;
+  if (kind === "shelf") {
+    const shelf = selectedShelf();
+    if (!shelf) return;
+    vscode.postMessage({
+      type: "open-shelf-diffs", id: shelf.id, filePaths: files.map((file) => file.path),
+      beside: options.beside, withLocal: !!options.withLocal,
+    });
+    return;
+  }
+  const stash = selectedStash();
+  if (!stash) return;
+  // Paths of the view (the root's prefix first) so the diff runs in the stash's repository.
+  const viewPath = (filePath: string) => (stash.root ? `${stash.root}/${filePath}` : filePath);
+  const diffs = files.map((file) => ({ ...file, path: viewPath(file.path), oldPath: file.oldPath && viewPath(file.oldPath) })).map((file) => {
+    const before = file.status === "added" ? "__empty__" : file.leftRef;
+    const after = file.status === "deleted" ? "__empty__" : file.rightRef;
+    return options.withLocal
+      ? { filePath: file.path, leftFilePath: options.withLocal === "before" ? file.oldPath || file.path : file.path, rightFilePath: file.path, leftRef: options.withLocal === "before" ? before : after, rightRef: "__working__" }
+      : { filePath: file.path, leftFilePath: file.oldPath || file.path, rightFilePath: file.path, leftRef: before, rightRef: after };
+  });
+  // GitBundle stash.editor.diff.preview.id.change.title: "Stash@{0}: mod.ts".
+  const title = capitalize(stash.ref);
+  if (diffs.length === 1) {
+    vscode.postMessage({ type: "open-diff", ...diffs[0], title: `${title}: ${baseNameOf(files[0].path)}`, beside: options.beside, preview: options.preview });
+  } else {
+    vscode.postMessage({ type: "open-diffs", title, diffs, beside: options.beside });
+  }
+}
+
+/** Apply / Pop of the bottom toolbar and the context menus. */
+function applySavedPatch(kind: SavedKind, pop: boolean): void {
+  if (kind === "stash") {
+    const stash = selectedStash();
+    if (stash) vscode.postMessage({ type: pop ? "stash-pop" : "stash-apply", index: stash.index, hash: stash.hash, root: stash.root });
+  } else {
+    const shelf = selectedShelf();
+    if (shelf) vscode.postMessage(pop ? { type: "unshelve", id: shelf.id } : { type: "apply-shelf", id: shelf.id });
+  }
+}
+
+function renderStashRow(stash: StashEntry): string {
+  const { subject, branch } = stashPresentation(stash.message);
+  const selected = stash.hash === state.selectedStashHash;
+  return `<div class="saved-patch-row${selected ? " selected" : ""}" role="option" aria-selected="${selected}" data-saved-id="${escapeHtml(stash.hash)}" tabindex="${selected ? 0 : -1}" title="${escapeHtml(savedPatchTooltip(stash.ref, stash.date))}">
+    <span class="saved-patch-name">${escapeHtml(subject || stash.ref)}</span>
+    ${branch ? `<span class="saved-patch-branch"><span class="codicon codicon-tag"></span>${escapeHtml(branch)}</span>` : ""}
+  </div>`;
+}
+
+/**
+ * GitStashProvider with several roots: the stashes under their repository
+ * (RepositoryChangesBrowserNode: color box, name, counter).
+ */
+function renderStashRows(): string[] {
+  const roots = [...new Set(state.stashes.map((stash) => stash.root))];
+  if (roots.length < 2 && roots[0] === undefined) return state.stashes.map(renderStashRow);
+  return roots.flatMap((rootPath) => {
+    const stashes = state.stashes.filter((stash) => stash.root === rootPath);
+    const root = state.repoRoots.find((candidate) => candidate.path === rootPath);
+    const key = `stashroot:${rootPath ?? ""}`;
+    const collapsed = !!state.savedCollapsed[key];
+    return [
+      `<div class="saved-patch-group-row stash-root-row" role="presentation" data-saved-group="${escapeHtml(key)}" aria-expanded="${!collapsed}">
+        ${treeExpander(true, collapsed)}${root ? `<span class="repo-color-box repo-color-${root.color % REPOSITORY_COLOR_COUNT}"></span>` : ""}<span class="saved-patch-name">${escapeHtml(root?.name ?? (rootPath || baseNameOf(state.workspaceRoot ?? "")))}</span><span class="stage-root-count">${stashes.length}</span>
+      </div>`,
+      ...(collapsed ? [] : stashes.map((stash) => renderStashRow(stash).replace('class="saved-patch-row', 'class="saved-patch-row saved-patch-nested'))),
+    ];
+  });
+}
+
+/** DateFormatUtil.formatPrettyDateTime (ShelvedListNode's date). */
+function formatPrettyDateTime(timestamp: number, now: Date = new Date()): string {
+  const date = new Date(timestamp);
+  const delta = now.getTime() - date.getTime();
+  if (delta >= 0 && delta <= 3660000) {
+    const minutes = Math.round(delta / 60000);
+    // UtilBundle date.format.minutes.ago: {0,choice,0#Moments|1#A minute|2#{0} minutes|60#1 hour} ago
+    const amount = minutes >= 60 ? "1 hour" : minutes >= 2 ? `${minutes} minutes` : minutes === 1 ? "A minute" : "Moments";
+    return `${amount} ago`;
+  }
+  const time = date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  const sameDay = (a: Date, b: Date) =>
+    a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (sameDay(date, now)) return `Today ${time}`;
+  if (sameDay(date, yesterday)) return `Yesterday ${time}`;
+  return `${date.toLocaleDateString()} ${time}`;
+}
+
+/** Tree keys of the Shelf tab: a list, its module / directory nodes and files. */
+const shelfNodeKey = (id: string) => `shelf:${id}`;
+const shelfFileKey = (id: string, filePath: string) => `shelf:${id}|f:${filePath}`;
+
+/** The selected list's files under the selected rows (a list node stands for all its files). */
+function shelfSelectedFiles(all = false): SavedFile[] {
+  const shelf = selectedShelf();
+  if (!shelf) return [];
+  const files: SavedFile[] = shelf.files.map((file) => ({ ...file, group: 0, leftRef: "", rightRef: "" }));
+  const node = shelfNodeKey(shelf.id);
+  const keys = state.savedSelection.shelf.filter((key) => key === node || key.startsWith(`${node}|`));
+  if (all || keys.length === 0 || keys.includes(node)) return files;
+  return files.filter((file) => keys.some((key) => {
+    const rest = key.slice(node.length + 1);
+    if (rest === `f:${file.path}` || rest === "module") return true;
+    return rest.startsWith("dir:") && file.path.startsWith(`${rest.slice(4)}/`);
+  }));
+}
+
+/**
+ * The rows of ShelvedChangesViewManager's ShelfTree: each list (ShelvedListNode:
+ * name, "N files", ", <date>"; collapsed until opened) with its files, then
+ * "Recently Deleted" with the deleted lists.
+ */
+function renderShelfTreeRows(): string {
+  const rows: string[] = [];
+  const selection = state.savedSelection.shelf;
+  const row = (key: string, depth: number, inner: string, extra = "", expandable?: boolean, collapsed?: boolean) => {
+    const selected = selection.includes(key);
+    rows.push(`<div class="saved-tree-row shelf-tree-row tree-node-row${selected ? " selected" : ""}${extra}" role="treeitem" aria-level="${depth}"${expandable ? ` aria-expanded="${!collapsed}"` : ""} aria-selected="${selected}" data-shelf-key="${escapeHtml(key)}" tabindex="-1" style="${treeRowStyle(depth)}">${expandable === undefined ? '<span class="tree-indent-spacer"></span>' : treeExpander(true, !!collapsed)}${inner}</div>`);
+  };
+  const moduleName = baseNameOf(state.workspaceRoot ?? "") || "Project";
+  const fileRow = (shelf: ShelfEntry, file: FileChange, depth: number, flat: boolean) => {
+    const name = baseNameOf(file.path);
+    // ShelvedChangeNode: the file name in its status color, the directory greyed when flat ("/" for the root).
+    row(shelfFileKey(shelf.id, file.path), depth, `<span class="file-type-icon">${getCommitFileIcon(name)}</span>
+      <span class="file-path status-${file.status}" title="${escapeHtml(file.path)}"><span class="file-basename">${escapeHtml(name)}</span>${renderOriginText(file)}${flat ? `<span class="file-dir">${escapeHtml(parentPathOf(file.path) || "/")}</span>` : ""}</span>`, ` saved-file-row status-${file.status}`);
+  };
+  const groupNode = (key: string, depth: number, icon: string, label: string, count: number, title = label) => {
+    const collapsed = !!state.savedCollapsed[key];
+    row(key, depth, `${icon}<span class="dir-group-name" title="${escapeHtml(title)}">${escapeHtml(label)}</span><span class="stage-root-count">${formatNodeCount(count)}</span>`, "", true, collapsed);
+    return collapsed;
+  };
+  const files = (shelf: ShelfEntry, depth: number) => {
+    const node = shelfNodeKey(shelf.id);
+    if (state.shelfGroupByModule) {
+      if (groupNode(`${node}|module`, depth, '<span class="codicon codicon-folder tree-node-icon module-node-icon"></span>', moduleName, shelf.files.length, state.workspaceRoot ?? moduleName)) return;
+      depth++;
+    }
+    if (!state.shelfGroupByDir) {
+      [...shelf.files].sort((a, b) => baseNameOf(a.path).localeCompare(baseNameOf(b.path))).forEach((file) => fileRow(shelf, file, depth, true));
+      return;
+    }
+    const directory = (tree: DirTreeNode<FileChange>, level: number) => {
+      for (const child of [...tree.dirs.values()].sort((a, b) => a.name.localeCompare(b.name))) {
+        const { node: dir, label } = compactDirectory(child);
+        const collapsed = groupNode(`${node}|dir:${dir.path}`, level, '<span class="codicon codicon-folder tree-node-icon"></span>', label, dirTreeItems(dir).length, dir.path);
+        if (!collapsed) directory(dir, level + 1);
+      }
+      [...tree.items].sort((a, b) => baseNameOf(a.path).localeCompare(baseNameOf(b.path))).forEach((file) => fileRow(shelf, file, level, false));
+    };
+    directory(buildDirTree(shelf.files), depth);
+  };
+  const list = (shelf: ShelfEntry, depth: number) => {
+    const expanded = state.expandedShelfIds.includes(shelf.id);
+    const grayed = shelf.recycled || shelf.deleted;
+    row(shelfNodeKey(shelf.id), depth, `<span class="saved-patch-name${grayed ? " shelf-grayed" : ""}">${escapeHtml(shelf.name.trim() || "<empty name>")}</span><span class="shelf-node-info"><span class="stage-root-count">${formatNodeCount(shelf.files.length)}</span>, ${escapeHtml(formatPrettyDateTime(shelf.createdAt))}</span>`, " shelf-list-row", true, !expanded);
+    if (expanded) files(shelf, depth + 1);
+  };
+  shownShelves().forEach((shelf) => list(shelf, 1));
+  const deleted = deletedShelves();
+  if (deleted.length > 0) {
+    // VcsBundle shelve.recently.deleted.node, collapsed by default.
+    row("shelf-deleted", 1, '<span class="saved-patch-name">Recently Deleted</span>', " shelf-list-row", true, !state.recentlyDeletedExpanded);
+    if (state.recentlyDeletedExpanded) deleted.forEach((shelf) => list(shelf, 2));
+  }
+  return rows.join("");
+}
+
+/** The Shelf tab (ShelvedChangesViewManager): ShelvedChangesToolbar over the ShelfTree. */
+function renderShelfView(): void {
   const container = document.getElementById("shelf-area");
   if (!container) return;
-
+  const treeScroll = container.querySelector(".shelf-tree")?.scrollTop ?? 0;
+  const focusedKey = container.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset?.shelfKey : undefined;
+  const rows = renderShelfTreeRows();
   container.innerHTML = `
-    <div class="saved-work-section shelf-section">
-      ${
-        state.shelves.length === 0
-          ? '<div class="saved-work-empty">No shelved changes</div>'
-          : `<div class="shelf-list">
-              ${state.shelves
-                .map(
-                  (entry) => {
-                    const expanded = state.expandedShelfIds.includes(entry.id);
-                    return `
-                    <div class="shelf-tree-entry">
-                      <div class="shelf-entry" data-id="${escapeHtml(entry.id)}" role="treeitem" aria-expanded="${expanded}" tabindex="0">
-                        <span class="codicon ${expanded ? "codicon-chevron-down" : "codicon-chevron-right"} shelf-expander"></span>
-                        <span class="codicon codicon-archive shelf-entry-icon"></span>
-                        <span class="shelf-name">${escapeHtml(entry.name)}</span>
-                        <span class="shelf-file-count">${entry.files.length}</span>
-                        <span class="shelf-date">${formatSavedWorkDate(entry.createdAt)}</span>
-                        <div class="shelf-actions">
-                          <button class="icon-btn shelf-apply-btn" data-id="${escapeHtml(entry.id)}" title="Apply Shelf"><span class="codicon codicon-run"></span></button>
-                          <button class="icon-btn shelf-unshelve-btn" data-id="${escapeHtml(entry.id)}" title="Unshelve"><span class="codicon codicon-reply"></span></button>
-                          <button class="icon-btn shelf-delete-btn" data-id="${escapeHtml(entry.id)}" title="Delete Shelf"><span class="codicon codicon-close"></span></button>
-                        </div>
-                      </div>
-                      ${expanded ? `
-                        <div class="shelf-files" role="group">
-                          ${entry.files
-                            .map((file) => {
-                              const fileName = file.path.split("/").pop() || file.path;
-                              const parentPath = file.path.slice(0, Math.max(0, file.path.length - fileName.length)).replace(/\/$/, "");
-                              return `<div class="shelf-file-row" title="${escapeHtml(file.path)}">
-                                <span class="file-type-icon">${getCommitFileIcon(fileName)}</span>
-                                <span class="file-basename">${escapeHtml(fileName)}</span>
-                                ${parentPath ? `<span class="file-dir">${escapeHtml(parentPath)}</span>` : ""}
-                              </div>`;
-                            })
-                            .join("") || '<div class="saved-work-empty compact">No file metadata</div>'}
-                        </div>
-                      ` : ""}
-                    </div>
-                  `;
-                  },
-                )
-                .join("")}
-            </div>`
-      }
+    <div class="saved-patches shelf-view" data-kind="shelf">
+      <div class="changes-toolbar shelf-toolbar" role="toolbar" aria-label="Shelf">
+        <button class="icon-btn" type="button" data-shelf-action="unshelve-silently" title="Unshelve Silently (${IS_MAC ? "⌥⌘U" : "Ctrl+Alt+U"})" ${selectedShelf() ? "" : "disabled"}><span class="codicon codicon-export"></span></button>
+        <button class="icon-btn" type="button" data-shelf-action="view-options" title="View Options" aria-haspopup="menu" aria-expanded="false"><span class="codicon codicon-eye"></span></button>
+        <button class="icon-btn" type="button" data-shelf-action="expand" title="Expand All"><span class="codicon codicon-unfold"></span></button>
+        <button class="icon-btn" type="button" data-shelf-action="collapse" title="Collapse All"><span class="codicon codicon-fold"></span></button>
+      </div>
+      <div class="saved-patches-tree shelf-tree" role="tree" aria-label="Shelf" aria-multiselectable="true">${rows || '<div class="saved-patches-empty">No shelved changes</div>'}</div>
     </div>
   `;
+  const tree = container.querySelector<HTMLElement>(".shelf-tree");
+  if (!tree) return;
+  tree.scrollTop = treeScroll;
+  const first = tree.querySelector<HTMLElement>(".shelf-tree-row.selected") ?? tree.querySelector<HTMLElement>(".shelf-tree-row");
+  if (first) first.tabIndex = 0;
+  if (focusedKey) [...tree.querySelectorAll<HTMLElement>(".shelf-tree-row")].find((row) => row.dataset.shelfKey === focusedKey)?.focus({ preventScroll: true });
+  setupShelfViewHandlers(container, tree);
+}
 
-  container.querySelectorAll(".shelf-apply-btn").forEach((element) => {
-    element.addEventListener("click", (event) => {
-      event.stopPropagation();
-      const id = (element as HTMLElement).dataset.id;
-      if (id) vscode.postMessage({ type: "apply-shelf", id });
-    });
+/** The list a tree key belongs to. */
+function shelfIdOfKey(key: string): string | undefined {
+  const match = /^shelf:([^|]*)/.exec(key);
+  return match ? match[1] : undefined;
+}
+
+function toggleShelfNode(key: string): void {
+  const id = shelfIdOfKey(key);
+  if (key === "shelf-deleted") state.recentlyDeletedExpanded = !state.recentlyDeletedExpanded;
+  else if (id !== undefined && key === shelfNodeKey(id)) {
+    state.expandedShelfIds = state.expandedShelfIds.includes(id)
+      ? state.expandedShelfIds.filter((entry) => entry !== id)
+      : [...state.expandedShelfIds, id];
+  } else state.savedCollapsed[key] = !state.savedCollapsed[key];
+  saveState();
+  renderShelfView();
+}
+
+function setupShelfViewHandlers(container: HTMLElement, tree: HTMLElement): void {
+  const rowsOf = () => [...tree.querySelectorAll<HTMLElement>(".shelf-tree-row")];
+  const keyOf = (row: HTMLElement) => row.dataset.shelfKey ?? "";
+  const select = (row: HTMLElement, modifiers: { additive?: boolean; range?: boolean } = {}) => {
+    const key = keyOf(row);
+    const current = state.savedSelection.shelf;
+    if (modifiers.range && current.length > 0) {
+      const rows = rowsOf();
+      const anchor = rows.findIndex((candidate) => keyOf(candidate) === current[current.length - 1]);
+      const target = rows.indexOf(row);
+      const [from, to] = anchor < target ? [anchor, target] : [target, anchor];
+      state.savedSelection.shelf = [...new Set([...current, ...rows.slice(Math.max(0, from), to + 1).map(keyOf)])];
+    } else if (modifiers.additive) {
+      state.savedSelection.shelf = current.includes(key) ? current.filter((entry) => entry !== key) : [...current, key];
+    } else {
+      state.savedSelection.shelf = [key];
+    }
+    const id = shelfIdOfKey(key);
+    if (id !== undefined) state.selectedShelfId = id;
+    saveState();
+    for (const candidate of rowsOf()) {
+      const selected = state.savedSelection.shelf.includes(keyOf(candidate));
+      candidate.classList.toggle("selected", selected);
+      candidate.setAttribute("aria-selected", String(selected));
+      candidate.tabIndex = candidate === row ? 0 : -1;
+    }
+    container.querySelector<HTMLButtonElement>('[data-shelf-action="unshelve-silently"]')?.toggleAttribute("disabled", !selectedShelf());
+    row.focus({ preventScroll: true });
+    row.scrollIntoView({ block: "nearest" });
+  };
+  const rowOf = (event: Event) => (event.target as HTMLElement).closest<HTMLElement>(".shelf-tree-row");
+  tree.addEventListener("click", (event) => {
+    const row = rowOf(event);
+    if (!row) return;
+    if ((event.target as HTMLElement).closest(".tree-expander")) {
+      toggleShelfNode(keyOf(row));
+      return;
+    }
+    select(row, { additive: event.metaKey || event.ctrlKey, range: event.shiftKey });
   });
-
-  container.querySelectorAll(".shelf-unshelve-btn").forEach((element) => {
-    element.addEventListener("click", (event) => {
-      event.stopPropagation();
-      const id = (element as HTMLElement).dataset.id;
-      if (id) vscode.postMessage({ type: "unshelve", id });
-    });
+  // Double-click toggles a list or group (getToggleClickCount), shows a file's diff.
+  tree.addEventListener("dblclick", (event) => {
+    const row = rowOf(event);
+    if (!row || (event.target as HTMLElement).closest(".tree-expander")) return;
+    event.preventDefault();
+    if (row.hasAttribute("aria-expanded")) toggleShelfNode(keyOf(row));
+    else openSavedDiff("shelf", savedSelectedFiles("shelf"));
   });
-
-  container.querySelectorAll(".shelf-delete-btn").forEach((element) => {
-    element.addEventListener("click", (event) => {
-      event.stopPropagation();
-      const id = (element as HTMLElement).dataset.id;
-      if (id) vscode.postMessage({ type: "delete-shelf-dialog", id });
-    });
+  tree.addEventListener("keydown", (event) => {
+    const row = rowOf(event);
+    if (!row) return;
+    const rows = rowsOf();
+    const index = rows.indexOf(row);
+    const expandable = row.hasAttribute("aria-expanded");
+    const expanded = row.getAttribute("aria-expanded") === "true";
+    const shelf = selectedShelf();
+    if (matchesShortcut(event, "diff") || (event.key === "Enter" && !expandable && !event.metaKey && !event.ctrlKey)) {
+      event.preventDefault();
+      openSavedDiff("shelf", savedSelectedFiles("shelf"));
+    } else if (event.key === "Enter" && expandable) {
+      event.preventDefault();
+      toggleShelfNode(keyOf(row));
+    } else if (matchesShortcut(event, "delete")) {
+      event.preventDefault();
+      if (shelf) dropSavedPatch("shelf");
+    } else if (event.key === "F2") {
+      event.preventDefault();
+      if (shelf) vscode.postMessage({ type: "rename-shelf-dialog", id: shelf.id });
+    } else if (event.key.toLowerCase() === "u" && event.shiftKey && (IS_MAC ? event.metaKey : event.ctrlKey)) {
+      // ShelveChanges.UnshelveWithDialog ⇧⌘U (Ctrl+Shift+U).
+      event.preventDefault();
+      if (shelf) showUnshelveDialog(shelf);
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const next = rows[index + (event.key === "ArrowDown" ? 1 : -1)];
+      if (next) select(next, { range: event.shiftKey });
+    } else if (event.key === "ArrowRight" && expandable) {
+      event.preventDefault();
+      if (!expanded) toggleShelfNode(keyOf(row));
+      else if (rows[index + 1]) select(rows[index + 1]);
+    } else if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      if (expandable && expanded) toggleShelfNode(keyOf(row));
+      else {
+        const level = Number(row.getAttribute("aria-level"));
+        const parent = rows.slice(0, index).reverse().find((candidate) => Number(candidate.getAttribute("aria-level")) < level);
+        if (parent) select(parent);
+      }
+    }
   });
-
-  container.querySelectorAll(".shelf-entry").forEach((element) => {
-    const toggle = () => {
-      const id = (element as HTMLElement).dataset.id;
-      if (!id) return;
-      state.expandedShelfIds = state.expandedShelfIds.includes(id)
-        ? state.expandedShelfIds.filter((entryId) => entryId !== id)
-        : [...state.expandedShelfIds, id];
-      saveState();
-      renderShelf();
-    };
-    element.addEventListener("click", (event) => {
-      if ((event.target as HTMLElement).closest("button")) return;
-      toggle();
-    });
-    element.addEventListener("keydown", (event) => {
-      if ((event.target as HTMLElement).closest("button")) return;
-      const keyboardEvent = event as KeyboardEvent;
-      if (keyboardEvent.key === "Enter" || keyboardEvent.key === " ") {
-        keyboardEvent.preventDefault();
-        toggle();
+  tree.addEventListener("contextmenu", (event) => {
+    const row = rowOf(event);
+    if (!row) return;
+    event.preventDefault();
+    if (!state.savedSelection.shelf.includes(keyOf(row))) select(row);
+    if (keyOf(row) === "shelf-deleted") return;
+    showShelfContextMenu(event as MouseEvent);
+  });
+  container.querySelectorAll<HTMLButtonElement>("[data-shelf-action]").forEach((button) => {
+    button.addEventListener("click", (event) => {
+      switch (button.dataset.shelfAction) {
+        case "unshelve-silently": {
+          // UnshelveSilentlyAction: the selected lists / files, ShelveChangesManager.isRemoveFilesFromShelf.
+          const shelf = selectedShelf();
+          if (!shelf) break;
+          const files = savedSelectedFiles("shelf");
+          vscode.postMessage({
+            type: "unshelve-changes", id: shelf.id,
+            filePaths: files.length > 0 && files.length < shelf.files.length ? files.map((file) => file.path) : undefined,
+            removeFromShelf: state.removeFilesFromShelf,
+          });
+          break;
+        }
+        case "view-options":
+          showSavedViewOptions("shelf", event as MouseEvent);
+          break;
+        case "expand":
+          state.expandedShelfIds = state.shelves.map((shelf) => shelf.id);
+          if (deletedShelves().length > 0) state.recentlyDeletedExpanded = true;
+          for (const key of Object.keys(state.savedCollapsed)) if (key.startsWith("shelf:")) delete state.savedCollapsed[key];
+          saveState();
+          renderShelfView();
+          break;
+        case "collapse":
+          state.expandedShelfIds = [];
+          state.recentlyDeletedExpanded = false;
+          saveState();
+          renderShelfView();
+          break;
       }
     });
-    element.addEventListener("contextmenu", (event) => {
+  });
+  // Files dragged from the Commit tab are shelved.
+  container.addEventListener("dragover", (event) => {
+    if (!(event as DragEvent).dataTransfer?.types.includes("application/x-intellij-git-files")) return;
+    event.preventDefault();
+    container.classList.add("shelf-drop-active");
+  });
+  container.addEventListener("dragleave", () => container.classList.remove("shelf-drop-active"));
+  container.addEventListener("drop", (event) => {
+    event.preventDefault();
+    container.classList.remove("shelf-drop-active");
+    let filePaths: string[] = [];
+    let changelists: Record<string, string[]> | undefined;
+    try {
+      const entries = JSON.parse((event as DragEvent).dataTransfer?.getData("application/x-intellij-git-files") || "[]") as Array<{ path?: string; changelists?: string[] }>;
+      filePaths = [...new Set(entries.map((entry) => entry.path).filter((value): value is string => !!value))];
+      changelists = draggedChangelists(entries);
+    } catch {
+      filePaths = [];
+    }
+    if (filePaths.length > 0) vscode.postMessage({ type: "shelve-file-dialog", filePaths, ...(changelists ? { changelists } : {}) });
+  });
+}
+
+function renderSavedPatchesTab(kind: SavedKind): void {
+  if (kind === "shelf") {
+    renderShelfView();
+    return;
+  }
+  const container = document.getElementById(kind === "stash" ? "stash-area" : "shelf-area");
+  if (!container) return;
+  const listScroll = container.querySelector(".saved-patches-list")?.scrollTop ?? 0;
+  const treeScroll = container.querySelector(".saved-patches-tree")?.scrollTop ?? 0;
+  const focused = container.contains(document.activeElement) ? document.activeElement as HTMLElement : null;
+  const focusedId = focused?.dataset.savedId;
+  const focusedKey = focused?.dataset.fileKey ?? focused?.dataset.nodeKey;
+  const hasSelection = kind === "stash" ? !!selectedStash() : !!selectedShelf();
+  const content = savedGroups(kind);
+  const tree = content.groups ? renderSavedTree(kind, content.groups) : "";
+  // The Shelf tab has its own tree (renderShelfView).
+  const rows = renderStashRows();
+  container.innerHTML = `
+    <div class="saved-patches" data-kind="${kind}">
+      <div class="saved-patches-list" role="listbox" aria-label="${kind === "stash" ? "Stashes" : "Shelves"}">${rows.join("")}</div>
+      <div class="saved-patches-changes">
+        <div class="saved-patches-toolbar" role="toolbar" aria-label="Changes">
+          <button class="icon-btn" type="button" data-saved-action="diff" title="Show Diff (${shortcutText("diff")})" ${tree ? "" : "disabled"}><span class="codicon codicon-diff"></span></button>
+          ${kind === "stash" ? '<button class="icon-btn" type="button" data-saved-action="preview-diff" title="Preview Diff" aria-pressed="false" hidden><span class="codicon codicon-open-preview"></span></button>' : ""}
+          <span class="saved-patches-toolbar-separator"></span>
+          <button class="icon-btn" type="button" data-saved-action="view-options" title="View Options" aria-haspopup="menu" aria-expanded="false"><span class="codicon codicon-eye"></span></button>
+          <span class="saved-patches-toolbar-spacer"></span>
+          <button class="icon-btn" type="button" data-saved-action="expand" title="Expand All" ${tree ? "" : "disabled"}><span class="codicon codicon-unfold"></span></button>
+          <button class="icon-btn" type="button" data-saved-action="collapse" title="Collapse All" ${tree ? "" : "disabled"}><span class="codicon codicon-fold"></span></button>
+        </div>
+        <div class="saved-patches-tree" role="tree" aria-label="Changes" aria-multiselectable="true">${tree || `<div class="saved-patches-empty${content.error ? " error" : ""}">${escapeHtml(content.message ?? "")}</div>`}</div>
+        <div class="saved-patches-actions">
+          <button class="btn btn-primary" type="button" data-saved-action="apply" title="${kind === "stash" ? "Apply selected stash" : "Apply selected shelf"} (${shortcutText("commit")})" ${hasSelection ? "" : "disabled"}>Apply</button>
+          <button class="btn btn-secondary" type="button" data-saved-action="pop" title="${kind === "stash" ? "Pop selected stash" : "Pop selected shelf"}" ${hasSelection ? "" : "disabled"}>Pop</button>
+          <span class="codicon codicon-question saved-patches-help" title="Apply — apply and keep the stash in the list.&#10;Pop — apply and remove the stash from the list."></span>
+        </div>
+      </div>
+    </div>
+  `;
+  const list = container.querySelector<HTMLElement>(".saved-patches-list");
+  const treeEl = container.querySelector<HTMLElement>(".saved-patches-tree");
+  if (!list || !treeEl) return;
+  list.scrollTop = listScroll;
+  treeEl.scrollTop = treeScroll;
+  if (!list.querySelector('[tabindex="0"]')) list.querySelector<HTMLElement>(".saved-patch-row")?.setAttribute("tabindex", "0");
+  const firstTreeRow = treeEl.querySelector<HTMLElement>(".saved-tree-row.selected") ?? treeEl.querySelector<HTMLElement>(".saved-tree-row");
+  if (firstTreeRow) firstTreeRow.tabIndex = 0;
+  if (focusedId) container.querySelector<HTMLElement>(`.saved-patch-row[data-saved-id="${CSS.escape(focusedId)}"]`)?.focus({ preventScroll: true });
+  else if (focusedKey) {
+    [...treeEl.querySelectorAll<HTMLElement>(".saved-tree-row")]
+      .find((row) => (row.dataset.fileKey ?? row.dataset.nodeKey) === focusedKey)
+      ?.focus({ preventScroll: true });
+  }
+  setupSavedPatchesHandlers(kind, container);
+  updatePreviewDiffButtons();
+}
+
+function selectSavedPatch(kind: SavedKind, id: string): void {
+  if (kind === "stash") {
+    if (state.selectedStashHash === id) return;
+    state.selectedStashHash = id;
+    state.savedSelection.stash = [];
+    requestStashChanges(id);
+  } else {
+    if (state.selectedShelfId === id) return;
+    state.selectedShelfId = id;
+    state.savedSelection.shelf = [];
+  }
+  saveState();
+  renderSavedPatchesTab(kind);
+}
+
+function setupSavedPatchesHandlers(kind: SavedKind, container: HTMLElement): void {
+  const list = container.querySelector<HTMLElement>(".saved-patches-list")!;
+  const tree = container.querySelector<HTMLElement>(".saved-patches-tree")!;
+  const rowOf = (event: Event) => (event.target as HTMLElement).closest<HTMLElement>(".saved-patch-row");
+
+  list.addEventListener("click", (event) => {
+    const group = (event.target as HTMLElement).closest<HTMLElement>(".saved-patch-group-row");
+    if (group?.dataset.savedGroup?.startsWith("stashroot:")) {
+      state.savedCollapsed[group.dataset.savedGroup] = !state.savedCollapsed[group.dataset.savedGroup];
+      saveState();
+      renderSavedPatchesTab(kind);
+      return;
+    }
+    if (group) {
+      state.recentlyDeletedExpanded = !state.recentlyDeletedExpanded;
+      saveState();
+      renderSavedPatchesTab(kind);
+      return;
+    }
+    const row = rowOf(event);
+    if (row?.dataset.savedId) {
+      selectSavedPatch(kind, row.dataset.savedId);
+      container.querySelector<HTMLElement>(`.saved-patch-row[data-saved-id="${CSS.escape(row.dataset.savedId)}"]`)?.focus();
+    }
+  });
+  // SavedPatchesUi: double-click and Enter show the diff, they never apply.
+  list.addEventListener("dblclick", (event) => {
+    if (!rowOf(event)) return;
+    event.preventDefault();
+    openSavedDiff(kind, savedSelectedFiles(kind, true));
+  });
+  list.addEventListener("keydown", (event) => {
+    const row = rowOf(event);
+    if (!row) return;
+    const rows = [...list.querySelectorAll<HTMLElement>(".saved-patch-row")];
+    const index = rows.indexOf(row);
+    let next: HTMLElement | undefined;
+    if (event.key === "ArrowDown") next = rows[index + 1];
+    else if (event.key === "ArrowUp") next = rows[index - 1];
+    else if (event.key === "Home") next = rows[0];
+    else if (event.key === "End") next = rows[rows.length - 1];
+    else if (event.key === "Enter" && !event.metaKey && !event.ctrlKey) {
       event.preventDefault();
-      (element as HTMLElement).focus({ preventScroll: true });
-      const id = (element as HTMLElement).dataset.id;
-      if (id) showShelfContextMenu(event as MouseEvent, id);
+      if (row.dataset.savedId) selectSavedPatch(kind, row.dataset.savedId);
+      openSavedDiff(kind, savedSelectedFiles(kind, true));
+      return;
+    } else if (matchesShortcut(event, "diff")) {
+      event.preventDefault();
+      openSavedDiff(kind, savedSelectedFiles(kind, true));
+      return;
+    } else if (matchesShortcut(event, "delete")) {
+      event.preventDefault();
+      dropSavedPatch(kind);
+      return;
+    } else if (kind === "shelf" && event.key.toLowerCase() === "u" && event.shiftKey && (IS_MAC ? event.metaKey : event.ctrlKey)) {
+      // ShelveChanges.UnshelveWithDialog ⇧⌘U (Ctrl+Shift+U).
+      event.preventDefault();
+      const shelf = selectedShelf();
+      if (shelf) showUnshelveDialog(shelf);
+      return;
+    } else return;
+    event.preventDefault();
+    if (next?.dataset.savedId) {
+      selectSavedPatch(kind, next.dataset.savedId);
+      container.querySelector<HTMLElement>(`.saved-patch-row[data-saved-id="${CSS.escape(next.dataset.savedId)}"]`)?.focus();
+    }
+  });
+  list.addEventListener("contextmenu", (event) => {
+    const row = rowOf(event);
+    if (!row?.dataset.savedId) return;
+    event.preventDefault();
+    selectSavedPatch(kind, row.dataset.savedId);
+    if (kind === "stash") showStashContextMenu(event as MouseEvent);
+    else showShelfContextMenu(event as MouseEvent);
+  });
+
+  const treeRows = () => [...tree.querySelectorAll<HTMLElement>(".saved-tree-row")];
+  const keyOf = (row: HTMLElement) => row.dataset.fileKey ?? row.dataset.nodeKey ?? "";
+  const select = (row: HTMLElement, modifiers: { additive?: boolean; range?: boolean } = {}) => {
+    const key = keyOf(row);
+    const current = state.savedSelection[kind];
+    if (modifiers.range && current.length > 0) {
+      const rows = treeRows();
+      const anchor = rows.findIndex((candidate) => keyOf(candidate) === current[current.length - 1]);
+      const target = rows.indexOf(row);
+      const [from, to] = anchor < target ? [anchor, target] : [target, anchor];
+      state.savedSelection[kind] = [...new Set([...current, ...rows.slice(Math.max(0, from), to + 1).map(keyOf)])];
+    } else if (modifiers.additive) {
+      state.savedSelection[kind] = current.includes(key) ? current.filter((entry) => entry !== key) : [...current, key];
+    } else {
+      state.savedSelection[kind] = [key];
+    }
+    for (const candidate of treeRows()) {
+      const selected = state.savedSelection[kind].includes(keyOf(candidate));
+      candidate.classList.toggle("selected", selected);
+      candidate.setAttribute("aria-selected", String(selected));
+      candidate.tabIndex = candidate === row ? 0 : -1;
+    }
+    row.focus({ preventScroll: true });
+    row.scrollIntoView({ block: "nearest" });
+  };
+  const toggle = (row: HTMLElement) => {
+    const key = row.dataset.nodeKey;
+    if (!key) return;
+    state.savedCollapsed[key] = !state.savedCollapsed[key];
+    saveState();
+    renderSavedPatchesTab(kind);
+  };
+  tree.addEventListener("click", (event) => {
+    const row = (event.target as HTMLElement).closest<HTMLElement>(".saved-tree-row");
+    if (!row) return;
+    if ((event.target as HTMLElement).closest(".tree-expander")) {
+      toggle(row);
+      return;
+    }
+    select(row, { additive: event.metaKey || event.ctrlKey, range: event.shiftKey });
+    // The stash's split diff preview shows the selected file.
+    if (kind === "stash" && state.stashPreviewDiff && isHorizontalView() && row.dataset.fileKey &&
+        !event.metaKey && !event.ctrlKey && !event.shiftKey) {
+      openSavedDiff(kind, savedSelectedFiles(kind), { preview: true });
+    }
+  });
+  tree.addEventListener("dblclick", (event) => {
+    const row = (event.target as HTMLElement).closest<HTMLElement>(".saved-tree-row");
+    if (!row || (event.target as HTMLElement).closest(".tree-expander")) return;
+    event.preventDefault();
+    if (row.dataset.nodeKey) toggle(row);
+    else openSavedDiff(kind, savedSelectedFiles(kind));
+  });
+  tree.addEventListener("keydown", (event) => {
+    const row = (event.target as HTMLElement).closest<HTMLElement>(".saved-tree-row");
+    if (!row) return;
+    const rows = treeRows();
+    const index = rows.indexOf(row);
+    const expanded = row.getAttribute("aria-expanded") === "true";
+    if (matchesShortcut(event, "diff") || (event.key === "Enter" && !row.dataset.nodeKey && !event.metaKey && !event.ctrlKey)) {
+      event.preventDefault();
+      openSavedDiff(kind, savedSelectedFiles(kind));
+    } else if (event.key === "Enter" && row.dataset.nodeKey) {
+      event.preventDefault();
+      toggle(row);
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const next = rows[index + (event.key === "ArrowDown" ? 1 : -1)];
+      if (next) select(next, { range: event.shiftKey });
+    } else if (event.key === "ArrowRight" && row.dataset.nodeKey) {
+      event.preventDefault();
+      if (!expanded) toggle(row);
+      else if (rows[index + 1]) select(rows[index + 1]);
+    } else if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      if (row.dataset.nodeKey && expanded) toggle(row);
+      else {
+        const level = Number(row.getAttribute("aria-level"));
+        const parent = rows.slice(0, index).reverse().find((candidate) => Number(candidate.getAttribute("aria-level")) < level);
+        if (parent) select(parent);
+      }
+    }
+  });
+  tree.addEventListener("contextmenu", (event) => {
+    const row = (event.target as HTMLElement).closest<HTMLElement>(".saved-tree-row");
+    if (!row) return;
+    event.preventDefault();
+    if (!state.savedSelection[kind].includes(keyOf(row))) select(row);
+    showSavedChangesContextMenu(kind, event as MouseEvent);
+  });
+
+  container.querySelectorAll<HTMLButtonElement>("[data-saved-action]").forEach((button) => {
+    button.addEventListener("click", (event) => {
+      switch (button.dataset.savedAction) {
+        case "diff":
+          openSavedDiff(kind, savedSelectedFiles(kind));
+          break;
+        case "view-options":
+          showSavedViewOptions(kind, event as MouseEvent);
+          break;
+        case "preview-diff":
+          // Git.Stash.Toggle.Split.Preview (GitVcsApplicationSettings.isSplitDiffPreviewInStashesEnabled).
+          state.stashPreviewDiff = !state.stashPreviewDiff;
+          updatePreviewDiffButtons();
+          vscode.postMessage({ type: "set-commit-view-setting", key: "stash.previewDiff", value: state.stashPreviewDiff });
+          break;
+        case "expand":
+          for (const key of Object.keys(state.savedCollapsed)) if (key.startsWith(`${kind}:`)) delete state.savedCollapsed[key];
+          saveState();
+          renderSavedPatchesTab(kind);
+          break;
+        case "collapse":
+          for (const row of treeRows()) if (row.dataset.nodeKey) state.savedCollapsed[row.dataset.nodeKey] = true;
+          saveState();
+          renderSavedPatchesTab(kind);
+          break;
+        case "apply":
+        case "pop":
+          applySavedPatch(kind, button.dataset.savedAction === "pop");
+          break;
+      }
     });
   });
 
-  const shelfSection = container.querySelector<HTMLElement>(".shelf-section");
-  shelfSection?.addEventListener("dragover", (event) => {
-    event.preventDefault();
-    shelfSection.classList.add("shelf-drop-active");
-  });
-  shelfSection?.addEventListener("dragleave", () => {
-    shelfSection.classList.remove("shelf-drop-active");
-  });
-  shelfSection?.addEventListener("drop", (event) => {
-    event.preventDefault();
-    shelfSection.classList.remove("shelf-drop-active");
-    const transfer = (event as DragEvent).dataTransfer;
-    const raw = transfer?.getData("application/x-intellij-git-files");
-    let filePaths: string[] = [];
-    if (raw) {
+  if (kind === "shelf") {
+    // Files dragged from the Commit tab are shelved.
+    container.addEventListener("dragover", (event) => {
+      if (!(event as DragEvent).dataTransfer?.types.includes("application/x-intellij-git-files")) return;
+      event.preventDefault();
+      container.classList.add("shelf-drop-active");
+    });
+    container.addEventListener("dragleave", () => container.classList.remove("shelf-drop-active"));
+    container.addEventListener("drop", (event) => {
+      event.preventDefault();
+      container.classList.remove("shelf-drop-active");
+      let filePaths: string[] = [];
+      let changelists: Record<string, string[]> | undefined;
       try {
-        const entries = JSON.parse(raw) as Array<{ path?: string }>;
-        filePaths = Array.from(
-          new Set(entries.map((entry) => entry.path).filter(Boolean) as string[]),
-        );
+        const entries = JSON.parse((event as DragEvent).dataTransfer?.getData("application/x-intellij-git-files") || "[]") as Array<{ path?: string; changelists?: string[] }>;
+        filePaths = [...new Set(entries.map((entry) => entry.path).filter((value): value is string => !!value))];
+        changelists = draggedChangelists(entries);
       } catch {
         filePaths = [];
       }
-    }
-    const fallbackPath = transfer?.getData("text/plain");
-    if (filePaths.length === 0 && fallbackPath) filePaths = [fallbackPath];
-    if (filePaths.length > 0) {
-      vscode.postMessage({
-        type: "shelve-file-dialog",
-        filePaths,
-      });
-    }
+      if (filePaths.length > 0) vscode.postMessage({ type: "shelve-file-dialog", filePaths, ...(changelists ? { changelists } : {}) });
+    });
+  }
+}
+
+/** ChangesTree Group By ▸ Directory / Module of the changes browser (its own grouping). */
+function showSavedViewOptions(kind: SavedKind, event: MouseEvent): void {
+  const menu = document.createElement("div");
+  menu.className = "commit-popup-menu view-options-menu";
+  menu.setAttribute("role", "menu");
+  menu.innerHTML = `
+    <div class="commit-popup-section-title">Group By</div>
+    <label class="commit-popup-check-item"><input type="checkbox" id="saved-group-dir" ${(kind === "shelf" ? state.shelfGroupByDir : state.savedGroupByDir) ? "checked" : ""}><span>Directory</span><span class="menu-kbd">${IS_MAC ? "⌃P" : "Ctrl+Alt+P"}</span></label>
+    <label class="commit-popup-check-item"><input type="checkbox" id="saved-group-module" ${(kind === "shelf" ? state.shelfGroupByModule : state.savedGroupByModule) ? "checked" : ""}><span>Module</span><span class="menu-kbd">${IS_MAC ? "⌃M" : "Ctrl+Alt+M"}</span></label>
+    ${kind === "shelf" ? `<div class="commit-popup-section-title">Show</div>
+    <label class="commit-popup-check-item"><input type="checkbox" id="saved-show-recycled" ${state.showRecycledShelves ? "checked" : ""}><span>Already Unshelved</span></label>` : ""}
+  `;
+  mountCommitPopup(menu, event.currentTarget as HTMLElement);
+  menu.querySelector<HTMLInputElement>("#saved-group-dir")?.addEventListener("change", (change) => {
+    if (kind === "shelf") state.shelfGroupByDir = (change.target as HTMLInputElement).checked;
+    else state.savedGroupByDir = (change.target as HTMLInputElement).checked;
+    saveState();
+    renderSavedPatchesTab(kind);
   });
+  menu.querySelector<HTMLInputElement>("#saved-group-module")?.addEventListener("change", (change) => {
+    if (kind === "shelf") state.shelfGroupByModule = (change.target as HTMLInputElement).checked;
+    else state.savedGroupByModule = (change.target as HTMLInputElement).checked;
+    saveState();
+    renderSavedPatchesTab(kind);
+  });
+  // ShelvedChangesToolbar.ViewOptions "Show" ▸ ShowHideRecycledAction (VcsActions.xml:257-259).
+  menu.querySelector<HTMLInputElement>("#saved-show-recycled")?.addEventListener("change", (change) => {
+    state.showRecycledShelves = (change.target as HTMLInputElement).checked;
+    saveState();
+    reconcileSavedSelection();
+    renderSavedWorkArea();
+  });
+}
+
+/** Vcs.SavedPatches.ChangesBrowser.ContextMenu after Show Diff / Show Diff in a New Tab. */
+function showSavedChangesContextMenu(kind: SavedKind, event: MouseEvent): void {
+  const files = savedSelectedFiles(kind);
+  const items: MenuItem[] = [
+    { label: "Show Diff", icon: "⇆", kbd: shortcutText("diff"), action: () => openSavedDiff(kind, files) },
+    { label: "Show Diff in a New Tab", icon: "⇆", action: () => openSavedDiff(kind, files, { beside: true }) },
+    { label: "Compare with Local", action: () => openSavedDiff(kind, files, { withLocal: "after" }) },
+  ];
+  const shelf = kind === "shelf" ? selectedShelf() : undefined;
+  if (shelf) {
+    // Vcs.Shelf.ChangesBrowser.ContextMenu: Unshelve / Unshelve and Remove of the selected files.
+    const filePaths = [...new Set(files.map((file) => file.path))];
+    items.push(
+      { label: "Unshelve", disabled: filePaths.length === 0, action: () => vscode.postMessage({ type: "unshelve-changes", id: shelf.id, filePaths, removeFromShelf: false }) },
+      { label: "Unshelve and Remove", disabled: filePaths.length === 0, action: () => vscode.postMessage({ type: "unshelve-changes", id: shelf.id, filePaths, removeFromShelf: true }) },
+    );
+  }
+  if (kind === "stash") {
+    items.push(
+      { label: "Compare Before with Local", action: () => openSavedDiff(kind, files, { withLocal: "before" }) },
+      {
+        label: "Edit Source",
+        icon: "✎",
+        kbd: shortcutText("jumpToSource"),
+        action: () => vscode.postMessage({ type: "open-files-in-editor", paths: [...new Set(files.map((file) => file.path))] }),
+      },
+    );
+    // Git.Stash.ChangesBrowser.ContextMenu (GB:572-577): Vcs.OpenRepositoryVersion, Vcs.ApplySelectedChanges.
+    const stash = selectedStash();
+    const viewPath = (filePath: string) => (stash?.root ? `${stash.root}/${filePath}` : filePath);
+    const saved = files.filter((file) => file.status !== "deleted");
+    items.push(
+      {
+        label: "Open Repository Version",
+        disabled: saved.length === 0,
+        action: () => saved.forEach((file) => vscode.postMessage({ type: "open-file-readonly", hash: file.rightRef, filePath: viewPath(file.path) })),
+      },
+      {
+        label: "Cherry-Pick Selected Changes",
+        disabled: files.length === 0,
+        action: () => {
+          for (const ref of new Set(files.map((file) => file.rightRef))) {
+            const filePaths = files.filter((file) => file.rightRef === ref).map((file) => viewPath(file.path));
+            vscode.postMessage({ type: "apply-selected-changes", hash: ref, filePaths, reverse: false });
+          }
+        },
+      },
+    );
+  }
+  showContextMenu(event.clientX, event.clientY, items);
+}
+
+function dropSavedPatch(kind: SavedKind): void {
+  if (kind === "stash") {
+    const stash = selectedStash();
+    if (stash) confirmStashDrop(stash.index, stash.hash);
+  } else if (state.selectedShelfId) {
+    // MyShelveDeleteProvider: selected files leave the list, a selected list is deleted.
+    const shelf = selectedShelf();
+    const keys = state.savedSelection.shelf.filter((key) => key.startsWith(`shelf:${state.selectedShelfId}|`));
+    if (shelf && keys.length > 0 && !state.savedSelection.shelf.includes(`shelf:${shelf.id}`)) {
+      vscode.postMessage({ type: "delete-shelf-files", id: shelf.id, filePaths: shelfSelectedFiles().map((file) => file.path) });
+    } else {
+      vscode.postMessage({ type: "delete-shelf-dialog", id: state.selectedShelfId });
+    }
+  }
+}
+
+function renderShelf(): void {
+  renderSavedPatchesTab("shelf");
+}
+
+function renderStashArea(): void {
+  renderSavedPatchesTab("stash");
 }
 // ── File Context Menu ──
 
@@ -3615,7 +5291,6 @@ function showFileContextMenu(
   // nodes it matches (StagingAreaOperation.matches).
   const { conflicted, staged, unstaged, untracked } = classifyTreeEntries(selectedEntries);
   const clicked = (isStaged ? state.staged : state.unstaged).find((f) => f.path === filePath);
-  const clickedIsTracked = !!clicked && clicked.status !== "untracked" && clicked.status !== "conflicted";
 
   const items: MenuItem[] = [];
 
@@ -3673,20 +5348,34 @@ function showFileContextMenu(
     items.push({
       label: "Rollback",
       icon: "↶",
-      kbd: staged.length > 0 ? undefined : shortcutText("unstage"),
+      // GitRevertAction uses ChangesView.Revert's shortcut, shown for mixed selections too.
+      kbd: shortcutText("unstage"),
       action: () => vscode.postMessage({ type: "rollback-unstaged", paths: unstaged }),
     });
   }
-  items.push({
-    label: "Delete",
-    icon: "✕",
-    kbd: shortcutText("delete"),
-    action: () => vscode.postMessage({ type: "delete-files", paths: selectedPaths }),
-  });
+  // $Delete and EditSource need files on disk: not for deleted files.
+  const statusOf = (entry: TreeEntry) => (entry.staged ? state.staged : state.unstaged).find((file) => file.path === entry.path)?.status;
+  const onDisk = selectedEntries.some((entry) => statusOf(entry) !== "deleted");
+  if (onDisk) {
+    items.push({
+      label: "Delete…",
+      kbd: shortcutText("delete"),
+      action: () => vscode.postMessage({ type: "delete-files", paths: selectedPaths }),
+    });
+  }
   if (untracked.length > 0) {
+    // Git.Ignore.File (IgnoreFileActionGroup): a popup group when more than one ignore file applies.
     items.push({
       label: "Add to .gitignore",
-      action: () => untracked.forEach((path) => vscode.postMessage({ type: "ignore-file", path })),
+      icon: "⊘",
+      submenuArrow: true,
+      action: () => {
+        const anchor = lastContextMenuPoint;
+        showContextMenu(anchor.x + 12, anchor.y, [
+          { label: ".gitignore", action: () => vscode.postMessage({ type: "ignore-files", paths: untracked, target: "gitignore" }) },
+          { label: ".git/info/exclude", action: () => vscode.postMessage({ type: "ignore-files", paths: untracked, target: "exclude" }) },
+        ]);
+      },
     });
   }
 
@@ -3700,68 +5389,100 @@ function showFileContextMenu(
     label: "Show Diff",
     icon: "⇆",
     kbd: shortcutText("diff"),
-    action: () => vscode.postMessage(buildCommitPanelDiffMessage(diffEntry.path, diffEntry.staged)),
+    action: () => openTreeDiff(selectedEntries, diffEntry),
   });
   // Diff.ShowStandaloneDiff: the same diff in a separate editor group.
   items.push({
-    label: "Show Diff in a New Tab or Window",
-    action: () => vscode.postMessage({
-      ...buildCommitPanelDiffMessage(diffEntry.path, diffEntry.staged),
-      beside: true,
-    }),
+    label: "Show Diff in a New Tab",
+    icon: "⇆",
+    action: () => openTreeDiff(selectedEntries, diffEntry, true),
   });
-  if (!isMulti && clickedIsTracked) {
+  // Git.Stage.ThreeSideDiff: HEAD | Staged | Local in the three-pane window (GitStageDiffAction.kt:47).
+  if (!isMulti) {
     items.push({
       label: "Compare HEAD, Staged and Local Versions",
-      icon: "⌶",
-      action: () => openPartialStagingView(filePath, isStaged),
+      action: () => vscode.postMessage({ type: "compare-three-versions", filePath }),
     });
   }
-  items.push({
-    label: "Jump to Source",
-    icon: "→",
-    kbd: shortcutText("jumpToSource"),
-    disabled: isMulti,
-    action: () => vscode.postMessage({ type: "open-file-in-editor", path: filePath }),
-  });
+  if (onDisk) {
+    items.push({
+      label: "Jump to Source",
+      icon: "✎",
+      kbd: shortcutText("jumpToSource"),
+      action: () => vscode.postMessage({ type: "open-files-in-editor", paths: selectedPaths }),
+    });
+  }
   const hasMixedStagingSelection = selectedEntries.some(
     (entry) => entry.staged !== isStaged,
   );
-  // `git diff` cannot describe untracked files: a patch of them would be empty.
-  if (!hasMixedStagingSelection && conflicted.length === 0 && untracked.length < selectedPaths.length) {
+  // CreatePatchFromChangesAction: also unversioned files (as new files) and
+  // staged + unstaged selections (HEAD ↔ local).
+  if (conflicted.length === 0) {
+    const patchRequest = { filePaths: selectedPaths, staged: !hasMixedStagingSelection && isStaged, mixed: hasMixedStagingSelection };
     items.push(
       {
         label: "Create Patch…",
-        action: () =>
-          vscode.postMessage({
-            type: "create-patch",
-            filePaths: selectedPaths,
-            staged: isStaged,
-            output: "file",
-          }),
+        icon: "⊟",
+        action: () => vscode.postMessage({ type: "create-patch", ...patchRequest, output: "dialog" }),
       },
       {
         label: "Copy as Patch to Clipboard",
-        icon: "⧉",
-        action: () =>
-          vscode.postMessage({
-            type: "create-patch",
-            filePaths: selectedPaths,
-            staged: isStaged,
-            output: "clipboard",
-          }),
+        action: () => vscode.postMessage({ type: "create-patch", ...patchRequest, output: "clipboard" }),
       },
     );
   }
   items.push({ kind: "separator" });
+  // Vcs.ShowTabbedFileHistory: a file with history (not unversioned or newly added).
+  const clickedStatus = clicked?.status;
   items.push({
     label: "Show History",
-    disabled: isMulti || !clickedIsTracked,
+    icon: "⌚",
+    disabled: isMulti || !clicked || clickedStatus === "untracked" || clickedStatus === "added",
     action: () => vscode.postMessage({ type: "show-file-history", filePath }),
   });
+  items.push(localHistoryItem(isMulti ? undefined : filePath));
 
   // IntelliJ action popups have no header.
   showContextMenu(e.clientX, e.clientY, items);
+}
+
+/**
+ * Git.Stage.Tree.Menu for ignored nodes: of its actions only Delete… and
+ * Jump to Source apply; Show History is disabled; then Local History.
+ */
+function showIgnoredContextMenu(event: MouseEvent, paths: string[], single?: string): void {
+  showContextMenu(event.clientX, event.clientY, [
+    {
+      label: "Delete…",
+      kbd: shortcutText("delete"),
+      action: () => vscode.postMessage({ type: "delete-files", paths }),
+    },
+    { kind: "separator" },
+    {
+      label: "Jump to Source",
+      icon: "✎",
+      kbd: shortcutText("jumpToSource"),
+      action: () => vscode.postMessage({ type: "open-files-in-editor", paths }),
+    },
+    { kind: "separator" },
+    { label: "Show History", icon: "⌚", disabled: true, action: () => undefined },
+    localHistoryItem(single),
+  ]);
+}
+
+/** LocalHistoryGroup ▸ Show History: VS Code's Timeline (local history) of the file. */
+function localHistoryItem(filePath: string | undefined): MenuItem {
+  return {
+    label: "Local History",
+    submenuArrow: true,
+    disabled: !filePath,
+    action: () => {
+      const anchor = lastContextMenuPoint;
+      showContextMenu(anchor.x + 12, anchor.y, [
+        { label: "Show History", action: () => filePath && vscode.postMessage({ type: "show-local-history", path: filePath }) },
+      ]);
+    },
+  };
 }
 
 /** MultipleFileMergeDialog data from the extension (GitDefaultMergeDialogCustomizer, GitMergeProvider). */
@@ -3815,6 +5536,10 @@ const GLYPH_TO_CODICON: Record<string, string> = {
   "⎇": "git-branch",
   "⇡": "cloud",
   "▷": "tag",
+  "⌚": "history",
+  "⊟": "diff",
+  "⊘": "circle-slash",
+  "⇪": "export",
 };
 
 function iconToHtml(icon: string | undefined): string {
@@ -3825,12 +5550,14 @@ function iconToHtml(icon: string | undefined): string {
 }
 
 function glyphPrefixToHtml(value: string): string {
-  const m = value.match(/^([⎇⇡▷↧↥↑↶⌶⧉⇆⌘+✎✕⤳↻→⌖])\s*(.*)$/);
+  const m = value.match(/^([⎇⇡▷↧↥↑↶⌶⧉⇆⌘+✎✕⤳↻→⌖⌚⊟])\s*(.*)$/);
   if (m && GLYPH_TO_CODICON[m[1]]) {
     return `<span class="codicon codicon-${GLYPH_TO_CODICON[m[1]]}"></span>${escapeHtml(m[2])}`;
   }
   return escapeHtml(value);
 }
+
+let lastContextMenuPoint = { x: 0, y: 0 };
 
 function showContextMenu(
   x: number,
@@ -3839,6 +5566,7 @@ function showContextMenu(
   header?: MenuHeader,
 ): void {
   removeContextMenu();
+  lastContextMenuPoint = { x, y };
   const returnFocus = document.activeElement as HTMLElement | null;
   const menu = document.createElement("div");
   menu.className = "context-menu";
@@ -3940,8 +5668,10 @@ function showContextMenu(
       el.appendChild(arrow);
     }
 
-    el.addEventListener("click", () => {
+    el.addEventListener("click", (event) => {
       if (disabled) return;
+      // A submenu opens from this click: it must not reach the document listener that closes menus.
+      if (submenuArrow) event.stopPropagation();
       removeContextMenu();
       it.action();
     });
@@ -4018,95 +5748,6 @@ function removeContextMenu(): void {
   document.querySelector(".context-menu")?.remove();
 }
 
-// ── Stash Area ──
-
-function renderStashArea(): void {
-  const container = document.getElementById("stash-area");
-  if (!container) return;
-
-  container.innerHTML = `
-    <div class="saved-work-section stash-section">
-      <div class="saved-work-panel-toolbar">
-        <span class="saved-work-panel-hint">Local stashes</span>
-        <div class="saved-work-panel-actions">
-          <button class="icon-btn" id="btn-stash-push-cp" title="Stash Changes"><span class="codicon codicon-add"></span></button>
-          <button class="icon-btn" id="btn-stash-clear-cp" title="Clear All" ${state.stashes.length === 0 ? "disabled" : ""}><span class="codicon codicon-clear-all"></span></button>
-        </div>
-      </div>
-      ${
-        state.stashes.length === 0
-          ? '<div class="saved-work-empty">No stashes</div>'
-          : `<div class="stash-list">
-              ${state.stashes
-                .map(
-                  (stash) => `
-                    <div class="stash-entry" data-index="${stash.index}" data-hash="${escapeHtml(stash.hash)}" role="treeitem" tabindex="0">
-                      <span class="codicon codicon-git-commit stash-entry-icon"></span>
-                      <span class="stash-ref">stash@{${stash.index}}</span>
-                      <span class="stash-name" title="${escapeHtml(stash.message)}">${escapeHtml(stash.message || `stash@{${stash.index}}`)}</span>
-                      <span class="stash-date">${formatSavedWorkDate(stash.date)}</span>
-                      <div class="stash-actions">
-                        <button class="icon-btn stash-apply-btn" data-index="${stash.index}" data-hash="${escapeHtml(stash.hash)}" title="Apply"><span class="codicon codicon-run"></span></button>
-                        <button class="icon-btn stash-pop-btn" data-index="${stash.index}" data-hash="${escapeHtml(stash.hash)}" title="Pop"><span class="codicon codicon-reply"></span></button>
-                        <button class="icon-btn stash-drop-btn" data-index="${stash.index}" data-hash="${escapeHtml(stash.hash)}" title="Drop"><span class="codicon codicon-close"></span></button>
-                      </div>
-                    </div>
-                  `,
-                )
-                .join("")}
-            </div>`
-      }
-    </div>
-  `;
-
-  document
-    .getElementById("btn-stash-push-cp")
-    ?.addEventListener("click", () => {
-      showStashDialog();
-    });
-
-  document
-    .getElementById("btn-stash-clear-cp")
-    ?.addEventListener("click", () => {
-      vscode.postMessage({ type: "stash-clear" });
-    });
-
-  container.querySelectorAll(".stash-apply-btn").forEach((element) => {
-    element.addEventListener("click", (event) => {
-      event.stopPropagation();
-      const index = Number((element as HTMLElement).dataset.index);
-      const hash = (element as HTMLElement).dataset.hash;
-      vscode.postMessage({ type: "stash-apply", index, hash });
-    });
-  });
-
-  container.querySelectorAll(".stash-pop-btn").forEach((element) => {
-    element.addEventListener("click", (event) => {
-      event.stopPropagation();
-      const index = Number((element as HTMLElement).dataset.index);
-      const hash = (element as HTMLElement).dataset.hash;
-      vscode.postMessage({ type: "stash-pop", index, hash });
-    });
-  });
-
-  container.querySelectorAll(".stash-drop-btn").forEach((element) => {
-    element.addEventListener("click", (event) => {
-      event.stopPropagation();
-      const index = Number((element as HTMLElement).dataset.index);
-      confirmStashDrop(index, (element as HTMLElement).dataset.hash);
-    });
-  });
-
-  container.querySelectorAll<HTMLElement>(".stash-entry").forEach((element) => {
-    const index = Number(element.dataset.index);
-    // SavedPatchesUi: double-click and Enter show the diff, never apply.
-    element.addEventListener("contextmenu", (event) => {
-      event.preventDefault();
-      element.focus({ preventScroll: true });
-      showStashContextMenu(event, index);
-    });
-  });
-}
 // ── Operation State Banner ──
 
 type CommitOperation = "rebase-continue" | "rebase-skip" | "rebase-abort" |
@@ -4194,6 +5835,19 @@ function renderOperationBanner(): void {
 }
 
 function buildCommitPanelDiffMessage(filePath: string, isStaged: boolean) {
+  if (state.changelistMode) {
+    // ChangesListView: a change is HEAD ↔ local ("Changes: {0}").
+    const change = changelistChange(filePath);
+    return {
+      type: "open-diff" as const,
+      filePath,
+      leftFilePath: change?.oldPath || filePath,
+      rightFilePath: filePath,
+      leftRef: change?.status === "added" || change?.status === "untracked" ? "__empty__" : "HEAD",
+      rightRef: change?.status === "deleted" ? "__empty__" : "__working__",
+      title: `Changes: ${baseNameOf(filePath)}`,
+    };
+  }
   const hasStagedVersion = state.staged.some((file) => file.path === filePath);
   const unstagedFile = state.unstaged.find((file) => file.path === filePath);
   const stagedFile = state.staged.find((file) => file.path === filePath);
@@ -4206,8 +5860,9 @@ function buildCommitPanelDiffMessage(filePath: string, isStaged: boolean) {
       leftFilePath: stagedFile?.status === "renamed" ? stagedFile.oldPath : filePath,
       rightFilePath: filePath,
       rightRef: "__index__",
-      // GitStageDiffUtil.compareHeadWithStaged: "HEAD" / "Staged".
-      title: `${filePath} (HEAD ↔ Staged)`,
+      // VcsBundle commit.editor.diff.preview.title "Commit: {0}" (sides
+      // HEAD / Staged, GitStageDiffUtil.compareHeadWithStaged).
+      title: `Commit: ${baseNameOf(filePath)}`,
     };
   }
 
@@ -4219,63 +5874,62 @@ function buildCommitPanelDiffMessage(filePath: string, isStaged: boolean) {
         ? unstagedFile.oldPath || filePath
         : filePath,
     rightFilePath: filePath,
-    leftRef:
-      unstagedFile?.status === "untracked"
-        ? "__empty__"
-        : hasStagedVersion || unstagedFile?.status === "added"
-          ? "__index__"
-          : "HEAD",
+    // GitStageDiffUtil.compareStagedWithLocal: the left side is the index (stagedDiffContent),
+    // also when it equals HEAD, so the diff's Stage / Revert actions apply to it.
+    leftRef: unstagedFile?.status === "untracked" ? "__empty__" : "__index__",
     rightRef: unstagedFile?.status === "deleted" ? "__empty__" : "__working__",
-    // GitStageDiffUtil.compareStagedWithLocal: "Staged" / "Local", also when
-    // the staged content equals HEAD.
-    title: `${filePath} (${unstagedFile?.status === "untracked" ? "New File" : "Staged"} ↔ Local)`,
+    // "Commit: {0}" (sides Staged / Local, GitStageDiffUtil.compareStagedWithLocal).
+    title: `Commit: ${baseNameOf(filePath)}`,
   };
 }
 
-function showShelfContextMenu(e: MouseEvent, id: string): void {
+/** Vcs.SavedPatches.ContextMenu for a shelf (ShelfOperationsGroup, then the diff actions). */
+function showShelfContextMenu(e: MouseEvent): void {
   removeContextMenu();
-  const items: MenuItem[] = [
-    { kind: "group", label: "Apply" },
-    {
-      label: "Apply Shelf",
-      icon: "↧",
-      action: () => vscode.postMessage({ type: "apply-shelf", id }),
-    },
-    {
-      label: "Unshelve",
-      icon: "↥",
-      action: () => vscode.postMessage({ type: "unshelve", id }),
-    },
-    { kind: "separator" },
-    { kind: "group", label: "Manage" },
-    {
-      label: "Rename Shelf...",
-      icon: "✎",
-      action: () => vscode.postMessage({ type: "rename-shelf-dialog", id }),
-    },
-    {
-      label: "Delete Shelf",
-      icon: "✕",
-      danger: true,
-      action: () => vscode.postMessage({ type: "delete-shelf-dialog", id }),
-    },
-  ];
-  showContextMenu(e.clientX, e.clientY, items, {
-    caption: "Shelf",
-    branch: id,
-  });
+  showContextMenu(e.clientX, e.clientY, shelfPopupMenuItems());
 }
 
-/** Git.Stash.Operations.ContextMenu: Pop, Apply, Unstash…, Drop, Clear. */
-function showStashContextMenu(e: MouseEvent, index: number): void {
+/** ShelvedChangesPopupMenu (VcsActions.xml:233-248), for list and file nodes alike. */
+function shelfPopupMenuItems(): MenuItem[] {
+  const shelf = selectedShelf();
+  const files = savedSelectedFiles("shelf");
+  const filePaths = files.length > 0 && shelf && files.length < shelf.files.length ? files.map((file) => file.path) : undefined;
+  return [
+    { label: "Unshelve…", icon: "⇪", kbd: IS_MAC ? "⇧⌘U" : "Ctrl+Shift+U", disabled: !shelf, action: () => shelf && showUnshelveDialog(shelf) },
+    { label: "Restore", disabled: !shelf?.deleted, action: () => shelf && vscode.postMessage({ type: "restore-shelf", id: shelf.id }) },
+    { label: "Show Diff", icon: "⇆", kbd: shortcutText("diff"), disabled: files.length === 0, action: () => openSavedDiff("shelf", files) },
+    { label: "Show Diff in a New Tab", icon: "⇆", disabled: files.length === 0, action: () => openSavedDiff("shelf", files, { beside: true }) },
+    { label: "Compare with Local", disabled: files.length === 0, action: () => openSavedDiff("shelf", files, { withLocal: "after" }) },
+    { label: "Create Patch…", icon: "⊟", disabled: !shelf, action: () => shelf && createShelfPatch(shelf.id, filePaths, "dialog") },
+    { label: "Copy as Patch to Clipboard", disabled: !shelf, action: () => shelf && createShelfPatch(shelf.id, filePaths, "clipboard") },
+    { label: "Import Patches…", action: () => vscode.postMessage({ type: "import-patches" }) },
+    { kind: "separator" },
+    { label: "Rename…", kbd: "F2", disabled: !shelf, action: () => shelf && vscode.postMessage({ type: "rename-shelf-dialog", id: shelf.id }) },
+    { label: "Delete…", kbd: shortcutText("delete"), disabled: !shelf, action: () => dropSavedPatch("shelf") },
+  ];
+}
+
+let patchShelfId: string | null = null;
+function createShelfPatch(id: string, filePaths: string[] | undefined, output: "dialog" | "clipboard"): void {
+  patchShelfId = id;
+  vscode.postMessage({ type: "create-shelf-patch", id, filePaths, output });
+}
+
+/** Vcs.SavedPatches.ContextMenu for a stash: Git.Stash.Operations.ContextMenu, then the diff actions. */
+function showStashContextMenu(e: MouseEvent): void {
   removeContextMenu();
-  const hash = state.stashes.find((entry) => entry.index === index)?.hash;
+  const stash = selectedStash();
+  if (!stash) return;
+  const { index, hash, root } = stash;
   const items: MenuItem[] = [
-    { label: "Pop", action: () => vscode.postMessage({ type: "stash-pop", index, hash }) },
-    { label: "Apply", action: () => vscode.postMessage({ type: "stash-apply", index, hash }) },
+    { label: "Pop", action: () => vscode.postMessage({ type: "stash-pop", index, hash, root }) },
+    { label: "Apply", action: () => vscode.postMessage({ type: "stash-apply", index, hash, root }) },
     { label: "Unstash…", action: () => showUnstashDialog(index, hash) },
-    { label: "Drop", action: () => confirmStashDrop(index, hash) },
+    { label: "Drop", kbd: shortcutText("delete"), action: () => confirmStashDrop(index, hash) },
     { label: "Clear", action: () => vscode.postMessage({ type: "stash-clear" }) },
+    { kind: "separator" },
+    { label: "Show Diff", icon: "⇆", kbd: shortcutText("diff"), action: () => openSavedDiff("stash", savedSelectedFiles("stash", true)) },
+    { label: "Show Diff in a New Tab", icon: "⇆", action: () => openSavedDiff("stash", savedSelectedFiles("stash", true), { beside: true }) },
   ];
   // IntelliJ action popups have no header.
   showContextMenu(e.clientX, e.clientY, items);
@@ -4288,6 +5942,16 @@ function setupFocusTracking(): void {
   window.addEventListener("focus", () => postFocus(true));
   window.addEventListener("blur", () => postFocus(false));
   document.addEventListener("pointerdown", () => postFocus(true));
+  // GitStagePanel / CommitActionsPanel: Commit is the default (blue) button
+  // only while the focus is inside the commit view.
+  const updateDefaultButton = () => {
+    const panel = document.getElementById("commit-tab-panel");
+    panel?.classList.toggle("commit-panel-focused", document.hasFocus() && panel.contains(document.activeElement));
+  };
+  document.addEventListener("focusin", updateDefaultButton);
+  document.addEventListener("focusout", () => setTimeout(updateDefaultButton, 0));
+  window.addEventListener("blur", updateDefaultButton);
+  window.addEventListener("focus", updateDefaultButton);
 }
 
 // ── IntelliJ stash dialogs (GitStashDialog, GitUnstashAsDialog) ──
@@ -4309,7 +5973,10 @@ function openCpDialog(options: {
     <div class="modal-dialog cp-dialog" role="dialog" aria-modal="true" aria-labelledby="${options.id}-title">
       <div class="modal-header"><span id="${options.id}-title">${escapeHtml(options.title)}</span><button class="modal-close" data-cp-close aria-label="Close">×</button></div>
       <div class="modal-body cp-dialog-body">${options.body}<div class="cp-dialog-validation" data-cp-validation role="alert"></div></div>
-      <div class="modal-footer"><button class="modal-btn modal-btn-primary" data-cp-ok type="button">${escapeHtml(options.okLabel)}</button><button class="modal-btn modal-btn-secondary" data-cp-close type="button">Cancel</button></div>
+      <div class="modal-footer">${IS_MAC
+        // DialogWrapper on macOS: Cancel, then the default button on the right.
+        ? `<button class="modal-btn modal-btn-secondary" data-cp-close type="button">Cancel</button><button class="modal-btn modal-btn-primary" data-cp-ok type="button">${escapeHtml(options.okLabel)}</button>`
+        : `<button class="modal-btn modal-btn-primary" data-cp-ok type="button">${escapeHtml(options.okLabel)}</button><button class="modal-btn modal-btn-secondary" data-cp-close type="button">Cancel</button>`}</div>
     </div>`;
   document.body.appendChild(overlay);
   const ok = overlay.querySelector<HTMLButtonElement>("[data-cp-ok]")!;
@@ -4362,13 +6029,18 @@ function showStashDialog(): void {
 }
 
 /** GitUnstashAsDialog: "As new branch", "Pop stash", "Reinstate index"; the OK text follows them. */
+let stashDialogInfo: ((info: { requestId: number; branch: string; root: string }) => void) | null = null;
+
 function showUnstashDialog(index: number, hash?: string): void {
   const dialog = openCpDialog({
     id: "cp-unstash-dialog",
-    title: "Unstash Changes",
+    // GitBundle stash.unstash.changes.in.root.dialog.title.
+    title: `Unstash Changes in ${(stashRootOf(hash) !== undefined ? state.repoRoots.find((root) => root.path === stashRootOf(hash))?.name : undefined) ?? (baseNameOf(state.workspaceRoot ?? "") || "Repository")}`,
     okLabel: "Apply Stash",
     body: `
       <div class="cp-form">
+        <span class="cp-form-label">Current branch:</span>
+        <span class="cp-form-value" id="cp-unstash-current-branch"></span>
         <label class="cp-form-label" for="cp-unstash-branch">As new branch:</label>
         <input class="cp-input" id="cp-unstash-branch" title="If non-empty name is entered, the stash is checked out as a new branch" autocomplete="off" spellcheck="false">
         <span></span>
@@ -4384,6 +6056,7 @@ function showUnstashDialog(index: number, hash?: string): void {
       }
       vscode.postMessage({
         type: "unstash-with-options",
+        root: stashRootOf(hash),
         index,
         hash,
         branch: branch || undefined,
@@ -4406,4 +6079,631 @@ function showUnstashDialog(index: number, hash?: string): void {
   popBox.addEventListener("change", update);
   update();
   branchInput.focus();
+  const requestId = ++nextRequestId;
+  stashDialogInfo = (info) => {
+    if (info.requestId !== requestId) return;
+    stashDialogInfo = null;
+    const label = dialog.overlay.querySelector<HTMLElement>("#cp-unstash-current-branch");
+    if (label) label.textContent = info.branch;
+  };
+  vscode.postMessage({ type: "fetch-stash-dialog-info", requestId, root: stashRootOf(hash) });
+}
+
+// ── Apply Patch / Unshelve Changes (ApplyPatchDifferentiatedDialog) ──
+
+/**
+ * The dialog's changes tree with inclusion checkboxes: files colored by
+ * status, an invalid file ("missing base") cannot be included; a toolbar Show
+ * Diff and the commit legend's counts under the tree.
+ */
+function patchFilesTree(files: Array<PatchDialogFile & { included: boolean }>): string {
+  const rows = [...files].sort((a, b) => a.path.localeCompare(b.path)).map((file) => {
+    const name = baseNameOf(file.path);
+    const parent = parentPathOf(file.path);
+    return `<div class="patch-dialog-row status-${file.status}" data-patch-path="${escapeHtml(file.path)}" tabindex="-1">
+      <input type="checkbox" ${file.included && file.valid ? "checked" : ""} ${file.valid ? "" : "disabled"} aria-label="${escapeHtml(file.path)}">
+      <span class="file-type-icon">${getCommitFileIcon(name)}</span>
+      <span class="file-basename">${escapeHtml(name)}</span>
+      ${parent ? `<span class="file-dir">${escapeHtml(parent)}</span>` : ""}
+      ${file.description ? `<span class="patch-dialog-desc">${escapeHtml(file.description)}</span>` : ""}
+      ${file.valid ? "" : '<span class="patch-dialog-missing">missing base</span>'}
+    </div>`;
+  });
+  // VcsBundle commit.dialog.no.changes.detected.text.
+  return rows.join("") || '<div class="saved-patches-empty">No changes detected</div>';
+}
+
+function openPatchFilesDialog(options: {
+  id: string;
+  title: string;
+  okLabel: string;
+  files: PatchDialogFile[];
+  preselected?: string[];
+  header?: string;
+  footer?: string;
+  error?: string;
+  onDiff: (paths: string[]) => void;
+  onOk: (paths: string[], overlay: HTMLElement) => void;
+  onCancel?: () => void;
+  /** Apply Patch: "Change Directory Paths" of the selected files. */
+  onPaths?: (paths: string[], action: "map" | "up" | "zero" | "down" | "reset") => void;
+}): { overlay: HTMLElement } {
+  const files = options.files.map((file) => ({ ...file, included: !options.preselected || options.preselected.includes(file.path) }));
+  const dialog = openCpDialog({
+    id: options.id,
+    title: options.title,
+    okLabel: options.okLabel,
+    body: `
+      ${options.header ?? ""}
+      <div class="patch-dialog-toolbar" role="toolbar">
+        <button class="icon-btn" type="button" data-patch-action="diff" title="Show Diff (${shortcutText("diff")})"><span class="codicon codicon-diff"></span></button>
+        ${options.onPaths ? '<button class="icon-btn patch-dialog-paths" type="button" data-patch-action="paths" title="Change Directory Paths" aria-haspopup="menu"><span class="codicon codicon-folder"></span><span class="codicon codicon-chevron-down"></span></button>' : ""}
+      </div>
+      <div class="patch-dialog-tree" role="tree">${patchFilesTree(files)}</div>
+      <div class="patch-dialog-legend"></div>
+      ${options.error ? `<div class="patch-dialog-error">${escapeHtml(options.error)}</div>` : ""}
+      ${options.footer ?? ""}`,
+    onOk: () => {
+      const paths = included();
+      if (paths.length === 0) return false;
+      options.onOk(paths, dialog.overlay);
+    },
+  });
+  dialog.overlay.querySelector(".cp-dialog")?.classList.add("patch-dialog");
+  const tree = dialog.overlay.querySelector<HTMLElement>(".patch-dialog-tree")!;
+  const included = () => [...tree.querySelectorAll<HTMLElement>(".patch-dialog-row")]
+    .filter((row) => row.querySelector<HTMLInputElement>("input")?.checked)
+    .map((row) => row.dataset.patchPath!);
+  let selected: string | undefined;
+  const update = () => {
+    const paths = included();
+    const count = (status: string) => files.filter((file) => file.status === status && paths.includes(file.path)).length;
+    // CommitLegendPanel: "N modified  N added  N deleted".
+    const legend = [["modified", "Modified"], ["added", "Added"], ["deleted", "Deleted"], ["renamed", "Renamed"]]
+      .map(([status, label]) => [count(status), status, label] as const)
+      .filter(([value]) => value > 0)
+      .map(([value, status, label]) => `<span class="status-${status}">${value} ${label.toLowerCase()}</span>`);
+    dialog.overlay.querySelector<HTMLElement>(".patch-dialog-legend")!.innerHTML = legend.join("");
+    dialog.ok.disabled = paths.length === 0;
+  };
+  tree.addEventListener("change", update);
+  tree.addEventListener("click", (event) => {
+    const row = (event.target as HTMLElement).closest<HTMLElement>(".patch-dialog-row");
+    if (!row) return;
+    tree.querySelectorAll(".patch-dialog-row.selected").forEach((candidate) => candidate.classList.remove("selected"));
+    row.classList.add("selected");
+    selected = row.dataset.patchPath;
+  });
+  tree.addEventListener("dblclick", (event) => {
+    const row = (event.target as HTMLElement).closest<HTMLElement>(".patch-dialog-row");
+    if (row && !(event.target as HTMLElement).closest("input")) options.onDiff([row.dataset.patchPath!]);
+  });
+  dialog.overlay.querySelector<HTMLButtonElement>('[data-patch-action="diff"]')!.addEventListener("click", () => {
+    const paths = selected ? [selected] : included();
+    if (paths.length > 0) options.onDiff(paths);
+  });
+  // patch.apply.change.directory.paths.group: Map Base Directory…, Remove / Restore (All) Leading Directories.
+  dialog.overlay.querySelector<HTMLButtonElement>('[data-patch-action="paths"]')?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    const anchor = event.currentTarget as HTMLElement;
+    const paths = selected ? [selected] : included();
+    const run = (action: "map" | "up" | "zero" | "down" | "reset") => () => options.onPaths!(paths, action);
+    const rect = anchor.getBoundingClientRect();
+    showContextMenu(rect.left, rect.bottom, [
+      { label: "Map Base Directory…", disabled: paths.length === 0, action: run("map") },
+      { label: "Remove Leading Directory", disabled: paths.length === 0, action: run("up") },
+      { label: "Remove All Leading Directories", disabled: paths.length === 0, action: run("zero") },
+      { label: "Restore Leading Directory", disabled: paths.length === 0, action: run("down") },
+      { label: "Restore All Leading Directories", disabled: paths.length === 0, action: run("reset") },
+    ]);
+  });
+  dialog.overlay.querySelectorAll("[data-cp-close]").forEach((button) => button.addEventListener("click", () => options.onCancel?.()));
+  dialog.overlay.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") options.onCancel?.();
+  });
+  update();
+  return dialog;
+}
+
+/** ApplyPatchAction / ApplyPatchFromClipboardAction: the "Patch file name" field only for a patch file. */
+function showApplyPatchDialog(title: string, files: PatchDialogFile[], patchPath?: string, error?: string): void {
+  openPatchFilesDialog({
+    id: "cp-apply-patch-dialog",
+    title,
+    okLabel: "OK",
+    files,
+    error,
+    header: patchPath !== undefined ? `
+      <label class="cp-form-label" for="cp-apply-patch-file">Patch file name:</label>
+      <div class="cp-form-field patch-dialog-file"><input class="cp-input" id="cp-apply-patch-file" value="${escapeHtml(patchPath)}" readonly spellcheck="false"><button type="button" class="icon-btn" data-apply-patch-browse title="Select Patch File"><span class="codicon codicon-folder"></span></button></div>` : "",
+    onDiff: (paths) => vscode.postMessage({ type: "apply-patch-preview", paths }),
+    onOk: (paths) => vscode.postMessage({ type: "apply-patch-ok", paths }),
+    onCancel: () => vscode.postMessage({ type: "apply-patch-cancel" }),
+    onPaths: (paths, action) => vscode.postMessage({ type: "apply-patch-paths", paths, action }),
+  }).overlay.querySelector<HTMLButtonElement>("[data-apply-patch-browse]")
+    ?.addEventListener("click", () => vscode.postMessage({ type: "apply-patch-browse" }));
+}
+
+/**
+ * UnshelveWithDialogAction.MyUnshelveDialog: "Unshelve Changes", the shelved
+ * files (only the selected ones included when not all are selected) and
+ * "Remove successfully applied files from the shelf".
+ */
+function showUnshelveDialog(shelf: ShelfEntry, preselected?: string[]): void {
+  removeContextMenu();
+  const selection = preselected ?? (state.selectedShelfId === shelf.id && state.savedSelection.shelf.length > 0
+    ? savedSelectedFiles("shelf").map((file) => file.path)
+    : undefined);
+  const all = shelf.files.map((file) => file.path);
+  openPatchFilesDialog({
+    id: "cp-unshelve-dialog",
+    title: "Unshelve Changes",
+    okLabel: "Unshelve Changes",
+    files: shelf.files.map((file) => ({ path: file.path, oldPath: file.oldPath, status: file.status === "untracked" ? "added" : file.status, valid: true })),
+    preselected: selection && selection.length < all.length ? selection : undefined,
+    footer: `<label class="cp-checkbox patch-dialog-remove"><input type="checkbox" id="cp-unshelve-remove" ${state.removeFilesFromShelf ? "checked" : ""}> Remove successfully applied files from the shelf</label>`,
+    onDiff: (paths) => vscode.postMessage({ type: "open-shelf-diffs", id: shelf.id, filePaths: paths }),
+    onOk: (paths, overlay) => {
+      state.removeFilesFromShelf = overlay.querySelector<HTMLInputElement>("#cp-unshelve-remove")!.checked;
+      saveState();
+      vscode.postMessage({
+        type: "unshelve-changes",
+        id: shelf.id,
+        filePaths: paths.length === all.length ? undefined : paths,
+        removeFromShelf: state.removeFilesFromShelf,
+      });
+    },
+  });
+}
+
+/** CreatePatchFromChangesAction$Dialog for local changes: "Patch File Settings" (CreatePatchConfigurationPanel). */
+function showLocalPatchSettingsDialog(settings: { filePaths: string[]; staged?: boolean; mixed?: boolean; file: string; basePath: string; toClipboard: boolean; shelfId?: string; changelists?: Record<string, string[]> }): void {
+  const dialog = openCpDialog({
+    id: "cp-patch-dialog",
+    title: "Patch File Settings",
+    okLabel: "OK",
+    body: `
+      <div class="cp-form">
+        <label class="cp-checkbox cp-form-label"><input type="radio" name="cp-patch-target" value="file" ${settings.toClipboard ? "" : "checked"}> To file:</label>
+        <div class="cp-form-field"><input class="cp-input" id="cp-patch-file" value="${escapeHtml(settings.file)}" spellcheck="false"><button type="button" class="icon-btn" data-patch-browse="file" title="Browse"><span class="codicon codicon-folder"></span></button></div>
+        <label class="cp-checkbox cp-form-label"><input type="radio" name="cp-patch-target" value="clipboard" ${settings.toClipboard ? "checked" : ""}> To clipboard</label>
+        <span></span>
+        <label class="cp-form-label" for="cp-patch-base">Base path:</label>
+        <div class="cp-form-field"><input class="cp-input" id="cp-patch-base" value="${escapeHtml(settings.basePath)}" spellcheck="false"><button type="button" class="icon-btn" data-patch-browse="base" title="Browse"><span class="codicon codicon-folder"></span></button></div>
+        <label class="cp-checkbox cp-form-label"><input type="checkbox" id="cp-patch-reverse"> Reverse patch</label>
+        <span></span>
+        <label class="cp-form-label" for="cp-patch-encoding">Encoding:</label>
+        <div class="cp-form-field"><select class="cp-input" id="cp-patch-encoding"><option>UTF-8</option><option>UTF-16LE</option><option>ISO-8859-1</option></select></div>
+      </div>`,
+    onOk: () => {
+      const clipboard = dialog.overlay.querySelector<HTMLInputElement>('input[name="cp-patch-target"][value="clipboard"]')!.checked;
+      const base = dialog.overlay.querySelector<HTMLInputElement>("#cp-patch-base")!.value.trim();
+      if (!clipboard && !fileInput.value.trim()) {
+        dialog.setError("File name cannot be empty");
+        return false;
+      }
+      if (!base) {
+        // VcsBundle patch.creation.empty.base.path.error
+        dialog.setError("Base path cannot be empty!");
+        return false;
+      }
+      if (settings.shelfId) {
+        // The webview's own shelf id: with several roots it names the root.
+        vscode.postMessage({
+          type: "save-shelf-patch",
+          id: patchShelfId ?? settings.shelfId,
+          filePaths: settings.filePaths.length > 0 ? settings.filePaths : undefined,
+          toClipboard: clipboard,
+          file: fileInput.value.trim(),
+          reverse: dialog.overlay.querySelector<HTMLInputElement>("#cp-patch-reverse")!.checked,
+          encoding: dialog.overlay.querySelector<HTMLSelectElement>("#cp-patch-encoding")!.value,
+        });
+        return;
+      }
+      vscode.postMessage({
+        type: "create-local-patch",
+        filePaths: settings.filePaths,
+        staged: settings.staged,
+        mixed: settings.mixed,
+        toClipboard: clipboard,
+        file: fileInput.value.trim(),
+        basePath: base,
+        reverse: dialog.overlay.querySelector<HTMLInputElement>("#cp-patch-reverse")!.checked,
+        encoding: dialog.overlay.querySelector<HTMLSelectElement>("#cp-patch-encoding")!.value,
+        ...(settings.changelists ? { changelists: settings.changelists } : {}),
+      });
+    },
+  });
+  const fileInput = dialog.overlay.querySelector<HTMLInputElement>("#cp-patch-file")!;
+  const browseFile = dialog.overlay.querySelector<HTMLButtonElement>('[data-patch-browse="file"]')!;
+  const update = () => {
+    const clipboard = dialog.overlay.querySelector<HTMLInputElement>('input[name="cp-patch-target"][value="clipboard"]')!.checked;
+    fileInput.disabled = clipboard;
+    browseFile.disabled = clipboard;
+    dialog.setError("");
+  };
+  dialog.overlay.querySelectorAll('input[name="cp-patch-target"]').forEach((radio) => radio.addEventListener("change", update));
+  dialog.overlay.querySelectorAll<HTMLButtonElement>("[data-patch-browse]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const kind = button.dataset.patchBrowse === "file" ? "file" : "base";
+      const current = dialog.overlay.querySelector<HTMLInputElement>(kind === "file" ? "#cp-patch-file" : "#cp-patch-base")!.value;
+      vscode.postMessage({ type: "pick-patch-path", kind, current });
+    });
+  });
+  update();
+  (settings.toClipboard ? dialog.ok : fileInput).focus();
+}
+
+// ── Changelists (Git.Stage.Disable: ChangesListView, ChangesViewPopupMenu) ──
+
+/** A change of the working tree against HEAD (unversioned files apart). */
+function changelistChange(filePath: string): FileChange | undefined {
+  const unstaged = state.unstaged.find((file) => file.path === filePath);
+  const staged = state.staged.find((file) => file.path === filePath);
+  if (unstaged?.status === "conflicted" || staged?.status === "conflicted") return { ...(unstaged ?? staged)!, status: "conflicted", staged: false };
+  if (staged && unstaged?.status !== "untracked") {
+    // Staged addition / rename stays one; a later local deletion wins.
+    const status = unstaged?.status === "deleted" ? "deleted" : staged.status;
+    return { ...staged, status, staged: false };
+  }
+  return unstaged ? { ...unstaged, staged: false } : undefined;
+}
+
+function changelistGroups(): {
+  lists: Array<{ list: Changelist; files: FileChange[] }>;
+  unversioned: FileChange[];
+  conflicted: FileChange[];
+} {
+  const paths = [...new Set([...state.staged, ...state.unstaged].map((file) => file.path))];
+  const lists = state.changelists.length > 0
+    ? state.changelists
+    : [{ id: "default", name: "Changes", isDefault: true, files: [] as string[] }];
+  const active = lists.find((list) => list.isDefault) ?? lists[0];
+  const byList = new Map<string, FileChange[]>(lists.map((list) => [list.id, []]));
+  const unversioned: FileChange[] = [];
+  const conflicted: FileChange[] = [];
+  for (const filePath of paths) {
+    const change = changelistChange(filePath);
+    if (!change) continue;
+    if (change.status === "conflicted") conflicted.push(change);
+    else if (change.status === "untracked") unversioned.push(change);
+    else (byList.get((lists.find((list) => list.files.includes(filePath)) ?? active).id) ?? []).push(change);
+    // Partial changelists: the file shows in each changelist with some of its lines.
+    if (change.status !== "conflicted" && change.status !== "untracked") {
+      for (const list of lists) if (list.partial?.includes(filePath)) byList.get(list.id)?.push(change);
+    }
+  }
+  // ChangesListView: the active list first, then by name.
+  const ordered = [...lists].sort((a, b) => Number(b.isDefault) - Number(a.isDefault) || a.name.localeCompare(b.name));
+  return { lists: ordered.map((list) => ({ list, files: byList.get(list.id) ?? [] })), unversioned, conflicted };
+}
+
+/** The inclusion key of a file under a changelist holding some of its lines (not its own changelist). */
+function partialInclusionKey(filePath: string, listId: string): string {
+  return `${filePath}\u0000${listId}`;
+}
+
+/** The changelist node a row is under (changelists mode). */
+function rowChangelist(row: HTMLElement): string | undefined {
+  const target = row.dataset.changelist ?? row.closest<HTMLElement>(".stage-root-group[data-changelist-target]")?.dataset.changelistTarget?.replace(/^cl:/, "");
+  return target && state.changelists.some((list) => list.id === target) ? target : undefined;
+}
+
+/** The changelist of a tree node of the changelists tree ("group:cl:<id>", "dir:cl:<id>:…"). */
+function nodeChangelist(nodeKey: string | null | undefined): string | undefined {
+  return /^(?:group|dir):cl:([^:]+)/.exec(nodeKey ?? "")?.[1];
+}
+
+/**
+ * A file with lines in several changelists has a row under each (ChangeListChange): the
+ * changelists whose rows of each selected file are selected, by selection key.
+ */
+const selectedRowChangelists = new Map<string, Set<string>>();
+
+/** Some of the file's lines are in another changelist than the file's own. */
+function isPartialFile(filePath: string): boolean {
+  return state.changelists.some((list) => list.partial?.includes(filePath));
+}
+
+/**
+ * The changelists of the selection for each file of `paths` that has lines in several: the
+ * changelist node selected (`listId`), else the changelists of its selected rows, else its own.
+ * RollbackWorker.revertPartialChanges, ShelveChangesManager, IdeaTextPatchBuilder and
+ * moveChangesTo act on those changelists' lines only.
+ */
+function selectedChangelistsOf(paths: string[], listId?: string): Record<string, string[]> | undefined {
+  const result = pathRecord<string[]>();
+  for (const filePath of paths) {
+    if (!isPartialFile(filePath)) continue;
+    const own = state.changelists.find((list) => list.files.includes(filePath))?.id ?? "default";
+    const rows = [...(selectedRowChangelists.get(fileSelectionKey(filePath, false)) ?? [])];
+    result[filePath] = listId ? [listId] : rows.length > 0 ? rows : [own];
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
+/** selectedChangelistsOf for the tree selection now (a node, or rows). */
+function treeSelectionChangelists(paths: string[]): Record<string, string[]> | undefined {
+  return selectedChangelistsOf(paths, nodeChangelist(state.selectedNodeKey));
+}
+
+/** The changelists of dragged entries (dragstart records them with the rows' changelists). */
+function draggedChangelists(entries: Array<{ path?: string; changelists?: string[] }>): Record<string, string[]> | undefined {
+  const result = pathRecord<string[]>();
+  for (const entry of entries) {
+    if (entry.path && entry.changelists && entry.changelists.length > 0 && isPartialFile(entry.path)) result[entry.path] = entry.changelists;
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
+/** PartialCommitInclusionModel: the active changelist's changes unless toggled; unversioned files only when checked. */
+function isIncludedInCommit(filePath: string): boolean {
+  const explicit = state.clInclusion[filePath];
+  if (explicit !== undefined) return explicit;
+  const separator = filePath.indexOf("\u0000");
+  if (separator >= 0) return !!state.changelists.find((list) => list.id === filePath.slice(separator + 1))?.isDefault;
+  const change = changelistChange(filePath);
+  if (!change || change.status === "untracked" || change.status === "conflicted") return false;
+  const lists = state.changelists;
+  const owner = lists.find((list) => list.files.includes(filePath));
+  return !owner || owner.isDefault || lists.length === 0;
+}
+
+function includedChangelistPaths(): string[] {
+  const paths = [...new Set([...state.staged, ...state.unstaged].map((file) => file.path))];
+  return paths.filter((filePath) => {
+    const change = changelistChange(filePath);
+    return !!change && change.status !== "conflicted" && includedChangelistsOf(filePath).length > 0;
+  });
+}
+
+/**
+ * The changelists whose lines of a file are committed: its own changelist when the file is
+ * checked there, and each changelist holding some of its lines where it is checked.
+ */
+function includedChangelistsOf(filePath: string): string[] {
+  const owner = state.changelists.find((list) => list.files.includes(filePath)) ?? state.changelists.find((list) => list.isDefault);
+  const partialLists = state.changelists.filter((list) => list.partial?.includes(filePath));
+  return [
+    ...(isIncludedInCommit(filePath) && owner ? [owner.id] : []),
+    ...partialLists.filter((list) => isIncludedInCommit(partialInclusionKey(filePath, list.id))).map((list) => list.id),
+  ].concat(!owner && isIncludedInCommit(filePath) ? ["default"] : []);
+}
+
+/** Partial changelists in the commit request: the included changelists of each file that has several. */
+function includedPartialChangelists(): Record<string, string[]> | undefined {
+  const result = pathRecord<string[]>();
+  for (const filePath of includedChangelistPaths()) {
+    if (state.changelists.some((list) => list.partial?.includes(filePath))) result[filePath] = includedChangelistsOf(filePath);
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
+function setIncludedInCommit(paths: string[], included: boolean): void {
+  for (const filePath of paths) state.clInclusion[filePath] = included;
+  state.commitCheckError = null;
+  saveState();
+  renderFileLists();
+  updateCommitStatusRow();
+}
+
+function renderInclusionCheck(paths: string[]): string {
+  return `<input type="checkbox" class="cl-include-check" data-paths="${escapeHtml(JSON.stringify(paths))}" aria-label="Include in commit" tabindex="-1">`;
+}
+
+/**
+ * ChangesViewPopupMenu (VcsActions.xml:186-221) for the selected changes or
+ * changelist: Commit File…, Rollback…, Move to Another Changelist…, Show
+ * Diff, Jump to Source | Delete…, Add to VCS | changelist actions, patches,
+ * Shelve Changes… | Refresh | Git ▸.
+ */
+function showChangelistContextMenu(event: MouseEvent, paths: string[], listId?: string): void {
+  const changes = paths.map((filePath) => changelistChange(filePath)).filter((change): change is FileChange => !!change);
+  const tracked = changes.filter((change) => change.status !== "untracked" && change.status !== "conflicted");
+  const unversioned = changes.filter((change) => change.status === "untracked").map((change) => change.path);
+  const list = listId ? state.changelists.find((candidate) => candidate.id === listId) : undefined;
+  const entries = paths.map((filePath) => ({ path: filePath, staged: false }));
+  // The changelists of the node, or of the rows picked, for files with lines in several (ChangeListChange).
+  const changelists = selectedChangelistsOf(paths, listId ?? nodeChangelist(state.selectedNodeKey));
+  const onDisk = changes.some((change) => change.status !== "deleted");
+  const items: MenuItem[] = [];
+  if (tracked.length + unversioned.length > 0) {
+    items.push({
+      // CommonCheckinFilesAction: "Commit File…" / "Commit Files…" includes only these and activates the message.
+      label: paths.length === 1 ? "Commit File…" : "Commit Files…",
+      action: () => {
+        const selected = new Set(paths);
+        for (const filePath of [...new Set([...state.staged, ...state.unstaged].map((file) => file.path))]) {
+          // A file with lines in several changelists: the changelists picked (ChangeListChange) are
+          // included, its other changelists' lines are not.
+          const lists = ownEntry(changelists, filePath);
+          const own = state.changelists.find((list) => list.files.includes(filePath))?.id;
+          state.clInclusion[filePath] = selected.has(filePath) && (!lists || (!!own && lists.includes(own)));
+          for (const list of state.changelists.filter((candidate) => candidate.partial?.includes(filePath))) {
+            state.clInclusion[partialInclusionKey(filePath, list.id)] = selected.has(filePath) && (!lists || lists.includes(list.id));
+          }
+        }
+        saveState();
+        renderFileLists();
+        updateCommitStatusRow();
+        document.getElementById("commit-message")?.focus();
+      },
+    });
+  }
+  if (tracked.length > 0) {
+    items.push({ label: "Rollback…", icon: "↶", kbd: shortcutText("unstage"), action: () => showRollbackChangesDialog(tracked.map((change) => change.path), changelists ?? null) });
+  }
+  if (tracked.length > 0) {
+    items.push({ label: "Move to Another Changelist…", kbd: IS_MAC ? "⇧⌘M" : "Alt+Shift+M", action: () => showMoveToChangelistDialog(tracked.map((change) => change.path), { changelists }) });
+  }
+  if (changes.length > 0) {
+    items.push(
+      { label: "Show Diff", icon: "⇆", kbd: shortcutText("diff"), action: () => openTreeDiff(entries, entries[0]) },
+      { label: "Show Diff in a New Tab", icon: "⇆", action: () => openTreeDiff(entries, entries[0], true) },
+    );
+    if (onDisk) {
+      items.push({ label: "Jump to Source", icon: "✎", kbd: shortcutText("jumpToSource"), action: () => vscode.postMessage({ type: "open-files-in-editor", paths }) });
+    }
+  }
+  items.push({ kind: "separator" });
+  if (onDisk) items.push({ label: "Delete…", kbd: shortcutText("delete"), action: () => vscode.postMessage({ type: "delete-files", paths }) });
+  if (unversioned.length > 0) {
+    items.push({ label: "Add to VCS", icon: "+", kbd: shortcutText("stage"), action: () => requestStaging(unversioned, true) });
+  }
+  items.push({ kind: "separator" });
+  items.push({ label: "New Changelist…", action: () => showChangelistDialog(undefined, tracked.map((change) => change.path)) });
+  if (list) {
+    items.push(
+      { label: "Delete Changelist", disabled: list.isDefault && state.changelists.length < 2, action: () => vscode.postMessage({ type: "delete-changelist-dialog", id: list.id }) },
+      { label: "Set Active Changelist", disabled: list.isDefault, kbd: IS_MAC ? "⌃Space" : "Ctrl+Space", action: () => vscode.postMessage({ type: "set-default-changelist", id: list.id }) },
+      { label: "Edit Changelist…", kbd: "F2", action: () => showChangelistDialog(list) },
+    );
+  }
+  if (tracked.length + unversioned.length > 0) {
+    const patchPaths = [...tracked, ...changes.filter((change) => change.status === "untracked")].map((change) => change.path);
+    items.push(
+      { label: "Create Patch…", icon: "⊟", action: () => vscode.postMessage({ type: "create-patch", filePaths: patchPaths, mixed: true, output: "dialog", ...(changelists ? { changelists } : {}) }) },
+      { label: "Copy as Patch to Clipboard", action: () => vscode.postMessage({ type: "create-patch", filePaths: patchPaths, mixed: true, output: "clipboard", ...(changelists ? { changelists } : {}) }) },
+      { label: "Shelve Changes…", action: () => vscode.postMessage({ type: "shelve-file-dialog", filePaths: patchPaths, ...(changelists ? { changelists } : {}) }) },
+    );
+  }
+  items.push({ kind: "separator" }, { label: "Refresh", icon: "↻", action: () => vscode.postMessage({ type: "refresh" }) });
+  // VersionControlsGroup ▸ Git.ContextMenu: the conflict actions.
+  if (changes.length > 0) {
+    items.push({ kind: "separator" }, {
+      label: "Git",
+      submenuArrow: true,
+      action: () => showContextMenu(lastContextMenuPoint.x + 12, lastContextMenuPoint.y, [
+        { label: "Resolve Conflicts…", action: () => showConflictsDialog() },
+        { label: "Revert Resolved", icon: "↶", action: () => vscode.postMessage({ type: "revert-resolved", paths }) },
+      ]),
+    });
+  }
+  showContextMenu(event.clientX, event.clientY, items);
+}
+
+/** NewEditChangelistPanel: "New Changelist" / "Edit Changelist" with Name, Comment and "Set active". */
+function showChangelistDialog(list?: Changelist, filePaths: string[] = []): void {
+  const dialog = openCpDialog({
+    id: "cp-changelist-dialog",
+    title: list ? "Edit Changelist" : "New Changelist",
+    okLabel: "OK",
+    body: `
+      <div class="cp-form">
+        <label class="cp-form-label" for="cp-changelist-name">Name:</label>
+        <input class="cp-input" id="cp-changelist-name" value="${escapeHtml(list?.name ?? "")}" autocomplete="off" spellcheck="false">
+        <label class="cp-form-label cp-form-top" for="cp-changelist-comment">Comment:</label>
+        <textarea class="cp-input" id="cp-changelist-comment" rows="4">${escapeHtml(list?.comment ?? "")}</textarea>
+        <span></span>
+        <label class="cp-checkbox"><input type="checkbox" id="cp-changelist-active" ${list?.isDefault ? "checked disabled" : ""}> Set active</label>
+      </div>`,
+    onOk: () => {
+      const name = nameInput.value.trim();
+      if (!name) {
+        // VcsBundle new.changelist.empty.name.error.
+        dialog.setError("Cannot create new changelist with empty name");
+        return false;
+      }
+      if (state.changelists.some((candidate) => candidate.name === name && candidate.id !== list?.id)) {
+        dialog.setError("A changelist with that name already exists");
+        return false;
+      }
+      const comment = dialog.overlay.querySelector<HTMLTextAreaElement>("#cp-changelist-comment")!.value.trim() || undefined;
+      const setActive = dialog.overlay.querySelector<HTMLInputElement>("#cp-changelist-active")!.checked;
+      vscode.postMessage(list
+        ? { type: "changelist-edit", id: list.id, name, comment, setActive }
+        : { type: "changelist-create", name, comment, setActive, filePaths });
+    },
+  });
+  const nameInput = dialog.overlay.querySelector<HTMLInputElement>("#cp-changelist-name")!;
+  nameInput.addEventListener("input", () => dialog.setError(""));
+  nameInput.focus();
+  nameInput.select();
+}
+
+/** ChangeListChooser "Move to Another Changelist": an existing list, or a new one ("New") by name. */
+function showMoveToChangelistDialog(
+  filePaths: string[],
+  options: { lines?: { ranges: Array<{ vcs: string; current: string; vcsLine1?: number; occurrence?: number; base?: string }>; affected: string[]; sameFile: string[] }; changelists?: Record<string, string[]> } = {},
+): void {
+  // MoveChangesToAnotherListAction of ChangeListChanges: only those changelists' lines move.
+  const changelists = options.lines ? undefined : options.changelists ?? treeSelectionChangelists(filePaths);
+  const current = options.lines
+    ? new Set(options.lines.affected)
+    : new Set(filePaths.map((filePath) => state.changelists.find((list) => list.files.includes(filePath))?.id));
+  const others = state.changelists.filter((list) => !(current.size === 1 && current.has(list.id)));
+  // MoveChangesToAnotherListAction.askTargetChangelist: another changelist of the file's lines first.
+  const preferred = options.lines ? others.filter((list) => options.lines!.sameFile.includes(list.id)) : [];
+  const suggested = preferred.find((list) => list.isDefault) ?? preferred[0] ?? others.find((list) => list.isDefault) ?? others[0];
+  const dialog = openCpDialog({
+    id: "cp-move-changelist-dialog",
+    // action.Vcs.MoveChangedLinesToChangelist.text / action.ChangesView.Move.text, without the ellipsis.
+    title: options.lines ? "Move Lines to Another Changelist" : "Move to Another Changelist",
+    okLabel: "OK",
+    body: `
+      <div class="cp-form">
+        <label class="cp-form-label" for="cp-move-changelist-name">To changelist:</label>
+        <div class="cp-form-field changelist-chooser"><input class="cp-input" id="cp-move-changelist-name" list="cp-move-changelist-names" value="${escapeHtml(suggested?.name ?? "")}" autocomplete="off" spellcheck="false"><span class="changelist-new-tag" hidden>New</span></div>
+        <datalist id="cp-move-changelist-names">${state.changelists.map((list) => `<option value="${escapeHtml(list.name)}"></option>`).join("")}</datalist>
+        <span></span>
+        <label class="cp-checkbox"><input type="checkbox" id="cp-move-changelist-active"> Set active</label>
+      </div>`,
+    onOk: () => {
+      const name = nameInput.value.trim();
+      if (!name) {
+        dialog.setError("Cannot create new changelist with empty name");
+        return false;
+      }
+      const existing = state.changelists.find((list) => list.name === name);
+      const setActive = dialog.overlay.querySelector<HTMLInputElement>("#cp-move-changelist-active")!.checked;
+      if (options.lines) {
+        vscode.postMessage({
+          type: "changelist-move-lines", filePath: filePaths[0], ranges: options.lines.ranges, setActive,
+          ...(existing ? { changelistId: existing.id } : { newName: name }),
+        });
+        return;
+      }
+      vscode.postMessage(existing
+        ? { type: "changelist-move-files", filePaths, changelistId: existing.id, setActive, ...(changelists ? { changelists } : {}) }
+        : { type: "changelist-move-files", filePaths, newName: name, setActive, ...(changelists ? { changelists } : {}) });
+    },
+  });
+  const nameInput = dialog.overlay.querySelector<HTMLInputElement>("#cp-move-changelist-name")!;
+  const newTag = dialog.overlay.querySelector<HTMLElement>(".changelist-new-tag")!;
+  const update = () => {
+    const name = nameInput.value.trim();
+    newTag.hidden = !name || state.changelists.some((list) => list.name === name);
+    dialog.setError("");
+  };
+  nameInput.addEventListener("input", update);
+  update();
+  nameInput.focus();
+  nameInput.select();
+}
+
+/**
+ * RollbackChangesDialog: "Rollback Changes", the changes to roll back and "Delete local copies of
+ * added files". `changelists`: of each file with lines in several, the changelists whose lines go
+ * (RollbackWorker.revertPartialChanges); undefined: the tree selection's; null: whole files.
+ */
+function showRollbackChangesDialog(paths: string[], changelists: Record<string, string[]> | null | undefined = treeSelectionChangelists(paths)): void {
+  removeContextMenu();
+  const changes = paths.map((filePath) => changelistChange(filePath))
+    .filter((change): change is FileChange => !!change && change.status !== "untracked" && change.status !== "conflicted");
+  if (changes.length === 0) return;
+  const hasAdded = changes.some((change) => change.status === "added");
+  openPatchFilesDialog({
+    id: "cp-rollback-dialog",
+    title: "Rollback Changes",
+    okLabel: "Rollback",
+    files: changes.map((change) => ({ path: change.path, oldPath: change.oldPath, status: change.status, valid: true })),
+    footer: hasAdded ? '<label class="cp-checkbox patch-dialog-remove"><input type="checkbox" id="cp-rollback-delete-added"> Delete local copies of added files</label>' : "",
+    onDiff: (diffPaths) => openTreeDiff(diffPaths.map((filePath) => ({ path: filePath, staged: false })), null),
+    onOk: (included, overlay) => vscode.postMessage({
+      type: "rollback-changes",
+      paths: included,
+      deleteAdded: !!overlay.querySelector<HTMLInputElement>("#cp-rollback-delete-added")?.checked,
+      ...(changelists ? { changelists: Object.fromEntries(Object.entries(changelists).filter(([filePath]) => included.includes(filePath))) } : {}),
+    }),
+  });
 }

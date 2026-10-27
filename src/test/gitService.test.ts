@@ -533,37 +533,6 @@ describe("GitService", () => {
     );
   });
 
-  it("resetBranchToRemote updates a non-current branch without moving current HEAD", async () => {
-    const remoteRoot = path.join(
-      testRoot,
-      "reset-non-current-remote.git",
-    );
-    runGit(process.cwd(), ["init", "--bare", remoteRoot]);
-    const mainBranch = runGit(repoRoot, ["branch", "--show-current"]);
-    runGit(repoRoot, ["checkout", "-b", "feature/reset"]);
-    fs.writeFileSync(path.join(repoRoot, "feature-reset.txt"), "remote\n", "utf-8");
-    runGit(repoRoot, ["add", "feature-reset.txt"]);
-    runGit(repoRoot, ["commit", "-m", "feature remote target"]);
-    const remoteFeatureHash = runGit(repoRoot, ["rev-parse", "HEAD"]);
-    runGit(repoRoot, ["remote", "add", "origin", remoteRoot]);
-    runGit(repoRoot, ["push", "origin", "feature/reset"]);
-    runGit(repoRoot, ["checkout", mainBranch]);
-    runGit(repoRoot, ["branch", "-f", "feature/reset", mainBranch]);
-    const mainBefore = runGit(repoRoot, ["rev-parse", "HEAD"]);
-
-    await service.resetBranchToRemote(
-      "origin",
-      "feature/reset",
-      "feature/reset",
-    );
-
-    expect(runGit(repoRoot, ["branch", "--show-current"])).toBe(mainBranch);
-    expect(runGit(repoRoot, ["rev-parse", "HEAD"])).toBe(mainBefore);
-    expect(runGit(repoRoot, ["rev-parse", "feature/reset"])).toBe(
-      remoteFeatureHash,
-    );
-  });
-
   it("updateTrackingBranch fast-forwards a non-current branch without checking it out", async () => {
     const remoteRoot = path.join(
       testRoot,

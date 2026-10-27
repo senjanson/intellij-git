@@ -401,3 +401,139 @@ describe("CompareBranchesPanel", () => {
     });
   });
 });
+
+describe("C12: Compare of several repositories (GitBranchesUIHandler.compare(repositories, …))", () => {
+  afterEach(() => {
+    for (const panel of panels.splice(0)) panel.dispose();
+  });
+
+  it("one tab lists the commits of every repository, newest first, and routes a commit to its root", async () => {
+    const { CompareBranchesPanel } = await import("../providers/CompareBranchesPanel");
+    const service = (root: string, top: any[], bottom: any[]) => ({
+      workspaceRoot: root,
+      compareRangeCommits: vi.fn(async (range: string) => ({ commits: range.startsWith("main..") ? top : bottom, truncated: false })),
+      getCommitDetail: vi.fn(async (hash: string) => ({ commits: [{ hash, parents: [] }] })),
+      getCommitFiles: vi.fn(async () => []),
+      getCurrentBranch: vi.fn(async () => "main"),
+    }) as any;
+    // Commit hashes (the extension routes by 7–64 hexadecimal digits, as the webview sends them).
+    const [a1, b1, b2] = ["a1", "b1", "b2"].map((prefix) => prefix.repeat(20));
+    const alpha = service("/w/alpha", [{ hash: a1, commitTimestamp: 10 }], []);
+    const beta = service("/w/beta", [{ hash: b1, commitTimestamp: 20 }], [{ hash: b2, commitTimestamp: 5 }]);
+    CompareBranchesPanel.show({ fsPath: "/extension" } as any, alpha, "feature", "main", [alpha, beta]);
+    const panel = panels[panels.length - 1];
+    await panel.dispatch({ type: "webview-ready" });
+    const loaded = panel.webview.postMessage.mock.calls.map(([message]) => message).find((message) => message.type === "compare-branch-commits-loaded");
+    expect(loaded.onlyInBranch.map((commit: any) => `${commit.hash.slice(0, 2)}@${commit.root}`)).toEqual(["b1@/w/beta", "a1@/w/alpha"]);
+    expect(loaded.onlyInOther.map((commit: any) => commit.hash)).toEqual([b2]);
+    await panel.dispatch({ type: "fetch-commit-detail", hash: b1, requestId: 1 });
+    expect(beta.getCommitDetail).toHaveBeenCalledWith(b1);
+    expect(alpha.getCommitDetail).not.toHaveBeenCalled();
+  });
+});
+
+describe("D19: Compare of two clones sharing a commit", () => {
+  afterEach(() => {
+    for (const panel of panels.splice(0)) panel.dispose();
+  });
+
+  it("a row's action runs in the row's repository (repositoryRoot), not in whichever clone has the hash", async () => {
+    const { CompareBranchesPanel } = await import("../providers/CompareBranchesPanel");
+    const s1 = "5151515151515151515151515151515151515151";
+    const service = (root: string) => ({
+      workspaceRoot: root,
+      compareRangeCommits: vi.fn(async (range: string) => ({ commits: range.startsWith("main..") ? [{ hash: s1, commitTimestamp: 10 }] : [], truncated: false })),
+      getCommitDetail: vi.fn(async (hash: string) => ({ commits: [{ hash, parents: [] }] })),
+      getCommitFiles: vi.fn(async () => []),
+      getCurrentBranch: vi.fn(async () => "main"),
+    }) as any;
+    const alpha = service("/w/alpha");
+    const beta = service("/w/beta");
+    CompareBranchesPanel.show({ fsPath: "/extension" } as any, alpha, "feature", "main", [alpha, beta]);
+    const panel = panels[panels.length - 1];
+    await panel.dispatch({ type: "webview-ready" });
+    // Both clones have s1: alpha's row.
+    await panel.dispatch({ type: "fetch-commit-detail", hash: s1, requestId: 1, repositoryRoot: "/w/alpha" });
+    expect(alpha.getCommitDetail).toHaveBeenCalledTimes(1);
+    expect(beta.getCommitDetail).not.toHaveBeenCalled();
+    // beta's row: the answer names beta.
+    await panel.dispatch({ type: "fetch-commit-detail", hash: s1, requestId: 2, repositoryRoot: "/w/beta" });
+    expect(beta.getCommitDetail).toHaveBeenCalledTimes(1);
+    expect(alpha.getCommitDetail).toHaveBeenCalledTimes(1);
+    const answers = () => panel.webview.postMessage.mock.calls.map(([message]) => message);
+    expect(answers().find((message) => message.type === "commit-detail-loaded" && message.requestId === 2)).toMatchObject({ root: "/w/beta" });
+    // D20: without the row's root the repository is not known — refused, not guessed.
+    await panel.dispatch({ type: "fetch-commit-detail", hash: s1, requestId: 3 });
+    // D20: a root that is not one of the comparison's is refused too.
+    await panel.dispatch({ type: "fetch-commit-detail", hash: s1, requestId: 4, repositoryRoot: "/elsewhere" });
+    expect(alpha.getCommitDetail).toHaveBeenCalledTimes(1);
+    expect(beta.getCommitDetail).toHaveBeenCalledTimes(1);
+    expect(answers().filter((message) => message.type === "commit-detail-error").map((message) => message.requestId)).toEqual([3, 4]);
+  });
+});
+
+describe("D20: the file actions of the details run in the row's repository", () => {
+  it("Revert / Cherry-Pick Selected Changes, Show Diff in a New Tab, Compare Before with Local and Edit Source go to the Log's handler with that repository", async () => {
+    const { CompareBranchesPanel } = await import("../providers/CompareBranchesPanel");
+    const s1 = "6161616161616161616161616161616161616161";
+    const service = (root: string) => ({
+      workspaceRoot: root,
+      compareRangeCommits: vi.fn(async (range: string) => ({ commits: range.startsWith("main..") ? [{ hash: s1, commitTimestamp: 10 }] : [], truncated: false })),
+      getCommitDetail: vi.fn(async (hash: string) => ({ commits: [{ hash, parents: [] }] })),
+      getCommitFiles: vi.fn(async () => []),
+      getCurrentBranch: vi.fn(async () => "main"),
+    }) as any;
+    const alpha = service("/w/alpha");
+    const beta = service("/w/beta");
+    const handled: Array<[string, string]> = [];
+    const previous = CompareBranchesPanel.logActionHandler;
+    CompareBranchesPanel.logActionHandler = async (msg, gitService) => { handled.push([msg.type, gitService.workspaceRoot]); };
+    try {
+      CompareBranchesPanel.show({ fsPath: "/extension" } as any, alpha, "feature", "main", [alpha, beta]);
+      const panel = panels[panels.length - 1];
+      await panel.dispatch({ type: "webview-ready" });
+      const repositoryRoot = "/w/beta";
+      await panel.dispatch({ type: "apply-selected-changes", hash: s1, filePaths: ["f.txt"], reverse: true, repositoryRoot });
+      await panel.dispatch({ type: "apply-selected-changes", hash: s1, filePaths: ["f.txt"], reverse: false, repositoryRoot });
+      await panel.dispatch({ type: "open-diff-in-new-tab", hash: s1, filePath: "f.txt", repositoryRoot });
+      await panel.dispatch({ type: "diff-before-with-local", hash: s1, filePath: "f.txt", repositoryRoot });
+      await panel.dispatch({ type: "edit-source", filePath: "f.txt", repositoryRoot });
+      expect(handled).toEqual([
+        ["apply-selected-changes", "/w/beta"], ["apply-selected-changes", "/w/beta"], ["open-diff-in-new-tab", "/w/beta"],
+        ["diff-before-with-local", "/w/beta"], ["edit-source", "/w/beta"],
+      ]);
+      // Without the row's repository the commit of both clones is refused, not run in one of them.
+      await panel.dispatch({ type: "apply-selected-changes", hash: s1, filePaths: ["f.txt"], reverse: true });
+      expect(handled).toHaveLength(5);
+      expect(showErrorMessage).toHaveBeenLastCalledWith(expect.stringMatching(/several repositories/));
+    } finally {
+      CompareBranchesPanel.logActionHandler = previous;
+    }
+  });
+});
+
+describe("C12: Show Diff with Working Tree of several repositories", () => {
+  afterEach(() => {
+    for (const panel of panels.splice(0)) panel.dispose();
+  });
+
+  it("one Changes Between tab with each repository's files under its folder", async () => {
+    const { BranchDiffPanel } = await import("../providers/BranchDiffPanel");
+    const service = (root: string, files: any[]) => ({
+      workspaceRoot: root,
+      compareWithWorkingTree: vi.fn(async () => files),
+      getCurrentBranch: vi.fn(async () => "main"),
+    }) as any;
+    const alpha = service("/w/alpha", [{ path: "README.md", status: "modified" }]);
+    const beta = service("/w/beta", [{ path: "src/b.ts", oldPath: "src/a.ts", status: "renamed" }]);
+    BranchDiffPanel.show({ fsPath: "/extension" } as any, alpha, "feature/common", undefined, undefined, [alpha, beta]);
+    const panel = panels[panels.length - 1];
+    await panel.dispatch({ type: "webview-ready" });
+    const loaded = panel.webview.postMessage.mock.calls.map(([message]) => message).find((message) => message.type === "branch-diff-loaded");
+    expect(loaded.files).toEqual([
+      { path: "alpha/README.md", status: "modified" },
+      { path: "beta/src/b.ts", oldPath: "beta/src/a.ts", status: "renamed" },
+    ]);
+    expect(loaded.repositoryName).toBe("w");
+  });
+});

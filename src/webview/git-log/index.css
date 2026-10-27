@@ -917,9 +917,8 @@ body.vscode-light .filter-chip-clear {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--ig-fg-muted);
+  color: var(--ig-fg);
   padding: 0 4px;
-  font-size: 11px;
 }
 
 .commit-row.selected .col-author,
@@ -928,13 +927,12 @@ body.vscode-light .filter-chip-clear {
   opacity: 0.85;
 }
 
+/* VcsLogStringCellRenderer: the Date column uses the UI font like the others. */
 .col-date {
   width: 130px;
   flex-shrink: 0;
-  color: var(--ig-fg-dim);
-  font-size: 11px;
-  font-family: var(--ig-font-mono);
-  font-feature-settings: "tnum";
+  overflow: hidden;
+  color: var(--ig-fg);
   white-space: nowrap;
 }
 
@@ -1324,9 +1322,10 @@ body.vscode-light .filter-chip-clear {
 .cmp-commit-row {
   display: flex;
   align-items: center;
-  height: 22px;
-  padding: 0 14px;
-  font-size: 11.5px;
+  /* Same table as the Log: 24px rows, one 13px UI font. */
+  height: 24px;
+  padding: 0 6px;
+  font-size: 13px;
   cursor: pointer;
   color: var(--ig-fg);
 }
@@ -1347,10 +1346,10 @@ body.vscode-light .filter-chip-clear {
 }
 .cmp-col-graph {
   flex-shrink: 0;
-  width: 18px;
+  height: 100%;
   display: inline-flex;
   align-items: center;
-  justify-content: center;
+  overflow: hidden;
 }
 .cmp-col-graph .graph-svg {
   display: block;
@@ -1375,6 +1374,19 @@ body.vscode-light .filter-chip-clear {
   text-overflow: ellipsis;
   white-space: nowrap;
   padding-right: 8px;
+  display: flex;
+  align-items: center;
+}
+.cmp-subject-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1 1 auto;
+  min-width: 24px;
+}
+.cmp-pane-warning {
+  color: var(--ig-warn);
+  flex-shrink: 0;
 }
 .cmp-col-author {
   flex-shrink: 0;
@@ -1382,16 +1394,15 @@ body.vscode-light .filter-chip-clear {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--ig-fg-muted);
-  font-size: 11px;
+  color: var(--ig-fg);
+}
+.cmp-col-author.my-commit {
+  font-weight: 600;
 }
 .cmp-col-date {
   flex-shrink: 0;
   width: 130px;
-  font-family: var(--ig-font-mono);
-  font-feature-settings: "tnum";
-  color: var(--ig-fg-dim);
-  font-size: 10.5px;
+  color: var(--ig-fg);
 }
 
 /* ── Detail file tree ────────────────────────────────────────── */
@@ -1452,17 +1463,16 @@ body.vscode-light .filter-chip-clear {
 }
 
 .dir-name {
-  font-weight: 500;
-  font-size: 12px;
+  font-size: 13px;
   color: var(--ig-fg);
 }
 
+/* ChangesBrowserNode: the file count follows the name in gray (UI font). */
 .file-count {
-  font-size: 10px;
+  font-size: 13px;
   color: var(--ig-fg-dim);
-  margin-left: auto;
-  font-family: var(--ig-font-mono);
-  font-feature-settings: "tnum";
+  margin-left: 4px;
+  white-space: nowrap;
 }
 
 .file-node {
@@ -1488,9 +1498,40 @@ body.vscode-light .filter-chip-clear {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-family: var(--ig-font-mono);
-  font-size: 11.5px;
+  font-size: 13px;
   color: var(--ig-fg);
+}
+
+/* TreeModelBuilder.createTagNode / ParentTag nodes of a merge commit's changes. */
+.tree-tag-node {
+  height: 22px;
+  display: flex;
+  align-items: center;
+  padding-left: 22px;
+  color: var(--ig-fg-dim);
+  font-size: 13px;
+}
+
+.tree-parent-node .dir-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Change.getOriginText: "- renamed from …" / "- moved from …" in gray. */
+.file-origin {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-left: 4px;
+  color: var(--ig-fg-dim);
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.file-node .file-name {
+  flex-shrink: 0;
+  max-width: 100%;
 }
 
 /* File status colors: IntelliJ FileStatus (renamed/copied are MODIFIED). */
@@ -1535,9 +1576,12 @@ body.vscode-light {
 
 .file-dir-hint {
   color: var(--ig-fg-dim);
-  font-size: 10.5px;
-  margin-left: 6px;
-  font-family: var(--ig-font-mono);
+  font-size: 13px;
+  margin-left: 4px;
+  white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .dart-file-icon {
@@ -1617,7 +1661,8 @@ body.vscode-light {
 /* ── Context menu ────────────────────────────────────────────── */
 .context-menu {
   position: fixed;
-  z-index: 1000;
+  /* Above .modal-overlay: dialogs open menus too (Push ▾, remote link). */
+  z-index: 3000;
   min-width: 220px;
   max-height: calc(100vh - 16px);
   overflow-y: auto;
@@ -2003,93 +2048,100 @@ body.vscode-light .op-btn-resolve {
   border-color: var(--ig-accent);
 }
 
-/* ── Console panel ───────────────────────────────────────────── */
+/* ── Console tab (VcsConsoleTabService / ConsoleViewImpl) ─────── */
+.console-tab {
+  gap: 4px;
+}
+
+/* Log / History contents of the Git tool window (closable, title shortened). */
+.view-tab {
+  gap: 4px;
+  max-width: 320px;
+  min-width: 0;
+}
+
+.view-tab-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Vcs.Log.ToolWindow.TabActions: "Open New Git Log Tab" after the tabs. */
+.toolwindow-tabs .tw-tab-action {
+  margin-left: 2px;
+  flex-shrink: 0;
+}
+
+.toolwindow-tabs {
+  overflow: hidden;
+}
+
+.tw-tab-close {
+  font-size: 12px;
+  border-radius: 3px;
+  opacity: 0.7;
+}
+
+.tw-tab-close:hover {
+  opacity: 1;
+  background: var(--ig-hover);
+}
+
 .console-panel {
   flex: 1;
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
+  min-height: 0;
   overflow: hidden;
   background: var(--ig-bg);
 }
 
+/* SimpleToolWindowPanel(vertical = false): the console actions on the left. */
 .console-toolbar {
   display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 1px;
-  height: 30px;
-  padding: 0 6px;
-  border-bottom: 1px solid var(--ig-border-soft);
+  gap: 2px;
+  width: 30px;
+  padding: 4px 0;
+  border-right: 1px solid var(--ig-border-soft);
   background: var(--ig-bg);
   flex-shrink: 0;
 }
 
-.console-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  height: 24px;
-  padding: 0 12px;
-  font-size: 9.5px;
-  font-weight: 700;
-  letter-spacing: 0.07em;
-  text-transform: uppercase;
-  color: var(--ig-fg-dim);
-  border-bottom: 1px solid var(--ig-border-soft);
-  background: var(--ig-bg);
+.console-toolbar .icon-btn.selected {
+  background: var(--ig-selection-inactive, var(--ig-hover));
+  color: var(--ig-fg);
 }
 
-.console-output,
-.console-body {
+.console-output {
   flex: 1;
-  overflow-y: auto;
+  overflow: auto;
   font-family: var(--ig-font-mono);
-  font-size: 11.5px;
-  padding: 4px 0;
-}
-
-.console-entry {
-  padding: 3px 12px;
-  border-bottom: 1px solid var(--ig-row-divider);
-}
-
-.console-entry-command,
-.console-cmd {
-  color: var(--ig-info);
-  font-weight: 500;
-  white-space: pre-wrap;
-  word-break: break-all;
-}
-
-.console-entry-output,
-.console-out {
-  white-space: pre-wrap;
-  word-break: break-all;
-  color: var(--ig-fg-muted);
-  max-height: 200px;
-  overflow-y: auto;
-  margin-top: 4px;
-  font-family: var(--ig-font-mono);
-  font-size: 11.5px;
-}
-
-.console-entry-error,
-.console-error .console-cmd {
-  color: var(--ig-del);
-}
-
-.console-entry-time,
-.console-time {
-  font-size: 10px;
-  color: var(--ig-fg-dim);
-  margin-right: 8px;
-  font-family: var(--ig-font-mono);
-}
-
-.console-empty {
-  padding: 24px;
-  text-align: center;
-  color: var(--ig-fg-dim);
   font-size: 12px;
+  line-height: 1.5;
+  padding: 4px 8px;
+  outline: none;
+}
+
+.console-line {
+  white-space: pre;
+  color: var(--ig-fg);
+}
+
+.console-output.soft-wrap .console-line {
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+/* ConsoleViewContentType.SYSTEM_OUTPUT: the command lines. */
+.console-line.console-system {
+  color: var(--ig-info);
+}
+
+/* ConsoleViewContentType.ERROR_OUTPUT: stderr. */
+.console-line.console-stderr {
+  color: var(--ig-del);
 }
 
 /* ── GPG signature badge ─────────────────────────────────────── */
@@ -2381,6 +2433,11 @@ body.vscode-light .modal-dialog {
   color: var(--ig-fg-muted);
 }
 
+/* GitPushTargetPanel error text (SimpleTextAttributes.ERROR_ATTRIBUTES). */
+.push-error {
+  color: var(--vscode-errorForeground, #f85149);
+}
+
 .push-remote-link {
   padding: 0;
   border: none;
@@ -2484,6 +2541,12 @@ body.vscode-light .modal-dialog {
   border-left: 1px solid rgba(255, 255, 255, 0.25);
   border-top-left-radius: 0;
   border-bottom-left-radius: 0;
+}
+
+/* No remote ("Define remote"): VcsPushDialog disables the Push button. */
+.push-split-button .btn:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 /* ── Interactive rebase dialog (GitInteractiveRebaseDialog) ───── */
@@ -2767,7 +2830,8 @@ body.vscode-light .modal-dialog {
   color: var(--ig-fg);
 }
 
-.reset-target code {
+.reset-target code,
+.reset-target .reset-author {
   font-family: var(--ig-font-mono, var(--vscode-editor-font-family));
 }
 
@@ -3011,6 +3075,42 @@ body.vscode-light .modal-dialog {
   font-size: 12px;
 }
 
+/* SearchTextField: the magnifier opens the history, × clears the field. */
+.text-filter-history,
+.text-filter-clear {
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ig-fg-dim);
+  cursor: pointer;
+}
+
+.text-filter-history .codicon-search {
+  font-size: 12px;
+}
+
+.text-filter-history .codicon-triangle-down {
+  font-size: 8px;
+  margin-left: -1px;
+}
+
+.text-filter-clear .codicon {
+  font-size: 12px;
+}
+
+.text-filter-history:hover,
+.text-filter-clear:hover {
+  color: var(--ig-fg);
+}
+
+.text-filter-clear[hidden] {
+  display: none;
+}
+
 .text-filter-input {
   flex: 1;
   min-width: 30px;
@@ -3047,18 +3147,23 @@ body.vscode-light .modal-dialog {
 }
 
 .filter-popup-strip {
+  flex: 1 1 auto;
   min-width: 0;
   display: flex;
   align-items: center;
-  gap: 3px;
+  gap: 2px;
   overflow: hidden;
+}
+
+/* ActionToolbar overflow: components that do not fit move into ">". */
+.filter-popup-strip [hidden],
+.filter-overflow-btn[hidden] {
+  display: none !important;
 }
 
 /* FilterComponent (new UI): grey name, value, then ▾ or × (clear). */
 .filter-chip {
   height: 22px;
-  min-width: 0;
-  max-width: 220px;
   display: inline-flex;
   align-items: center;
   gap: 2px;
@@ -3068,7 +3173,7 @@ body.vscode-light .modal-dialog {
   font-size: 12px;
   white-space: nowrap;
   cursor: pointer;
-  flex-shrink: 1;
+  flex-shrink: 0;
   user-select: none;
 }
 
@@ -3088,9 +3193,6 @@ body.vscode-light .modal-dialog {
 }
 
 .filter-chip .chip-value {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
   color: var(--ig-fg);
 }
 
@@ -3107,8 +3209,10 @@ body.vscode-light .modal-dialog {
   background: var(--ig-border);
 }
 
-.graph-options-btn {
+.graph-options-btn,
+.filter-overflow-btn {
   position: relative;
+  flex-shrink: 0;
 }
 
 .icon-btn .inline-icon {
@@ -3249,14 +3353,40 @@ body.vscode-light .modal-dialog {
   z-index: 1;
 }
 
+/* VcsLogGraphTable: InvisibleResizableHeader — no visible column titles, the
+   column borders stay draggable over the rows. */
+.commit-list .commit-list-header {
+  height: 0;
+  border-bottom: 0;
+  overflow: visible;
+  position: relative;
+  z-index: 3;
+  align-items: flex-start;
+}
+
+.commit-list .commit-list-header > :not(.col-resizer) {
+  visibility: hidden;
+  height: 0;
+}
+
+.commit-list .commit-list-header .col-resizer {
+  align-self: flex-start;
+  height: 100vh;
+}
+
+.commit-list .commit-list-header .col-resizer:hover {
+  background: transparent;
+}
+
 .commit-list .virtual-scroll {
-  height: calc(100% - 24px) !important;
+  height: 100% !important;
 }
 
 .commit-row {
   padding: 0 6px;
   border-bottom: 0;
-  font-size: 12px;
+  /* GraphCommitCellRenderer / VcsLogStringCellRenderer: one table font (Inter 13). */
+  font-size: 13px;
 }
 
 .col-subject {
@@ -3282,6 +3412,12 @@ body.vscode-light .modal-dialog {
   overflow: hidden;
 }
 
+/* GraphCommitCellController: dotted edges and arrows react to the mouse (hand cursor). */
+.graph-svg .graph-hit {
+  cursor: pointer;
+  pointer-events: stroke;
+}
+
 .graph-svg .graph-head-gap {
   fill: var(--ig-row-bg, var(--ig-bg));
 }
@@ -3305,9 +3441,7 @@ body.vscode-light .modal-dialog {
   padding-left: 4px;
   overflow: hidden;
   white-space: nowrap;
-  color: var(--ig-fg-dim);
-  font-size: 11px;
-  font-family: var(--ig-font-mono);
+  color: var(--ig-fg);
 }
 
 .commit-row.selected .col-hash {
@@ -3333,7 +3467,8 @@ body.vscode-light .modal-dialog {
   overflow: hidden;
   white-space: nowrap;
   font-family: var(--ig-font-ui);
-  font-size: 11px;
+  /* LabelPainter.getReferenceFont: the table font minus one point. */
+  font-size: 12px;
   color: var(--ig-ref-fg);
 }
 
@@ -3531,16 +3666,22 @@ body.vscode-light .modal-dialog {
   word-wrap: break-word;
 }
 
+/* CommitDetailsPanel: the message in the editor font (FontUtil.getCommitMessageFont),
+   bold subject, an empty line before the body; the metadata in the UI font. */
+.commit-details-panel .detail-message {
+  font-family: var(--vscode-editor-font-family, var(--ig-font-mono));
+}
+
 .commit-details-panel .detail-subject {
   margin: 0;
-  font-size: 12px;
-  font-weight: 600;
+  font-size: 13px;
+  font-weight: 700;
   color: var(--ig-fg);
 }
 
 .commit-details-panel .detail-body {
-  margin: 0;
-  font-size: 12px;
+  margin: 1.45em 0 0;
+  font-size: 13px;
   color: var(--ig-fg);
   white-space: pre-wrap;
   line-height: 1.45;
@@ -3549,7 +3690,7 @@ body.vscode-light .modal-dialog {
 .detail-hash-author {
   margin-bottom: 10px;
   color: var(--ig-fg);
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1.5;
   word-wrap: break-word;
 }
@@ -3604,7 +3745,7 @@ body.vscode-light .modal-dialog {
 .detail-containing {
   padding-bottom: 14px;
   color: var(--ig-fg);
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .containing-line {
@@ -3647,6 +3788,8 @@ body.vscode-light .modal-dialog {
   height: 100%;
   min-height: 40px;
   display: flex;
+  /* StatusText lines stack: "No merged conflicts." above its link. */
+  flex-direction: column;
   align-items: center;
   justify-content: center;
   padding: 12px;
@@ -3688,12 +3831,19 @@ body.vscode-light .modal-dialog {
   flex-direction: column;
 }
 
+/* GitCompareBranchesUi panes: the changes above the commit details, as in the Log. */
 .compare-layout .detail-meta {
-  order: 1;
+  order: 2;
 }
 
 .compare-layout .detail-files {
-  order: 2;
+  order: 1;
+  min-height: 50%;
+}
+
+.compare-layout .detail-meta {
+  min-height: 0;
+  overflow: auto;
 }
 
 .stash-manager-dialog .modal-body {
@@ -3829,24 +3979,8 @@ body.vscode-light .modal-dialog {
   font-size: 12px;
 }
 
-.compact-filter-btn {
-  display: none;
-}
-
-.log-main.toolbar-compact .filter-chip .chip-value {
-  max-width: 60px;
-}
-
 .log-main.toolbar-compact .filter-popup-control.path-control {
   display: none;
-}
-
-.log-main.toolbar-very-compact .filter-popup-strip {
-  display: none;
-}
-
-.log-main.toolbar-very-compact .compact-filter-btn {
-  display: inline-flex;
 }
 
 .context-menu-item.disabled,
@@ -4251,6 +4385,7 @@ body.vscode-light {
   color: var(--ig-ref-icon);
 }
 
+.context-menu .favorite-ref-icon,
 .branch-tree .current-ref-icon,
 .branch-tree .favorite-ref-icon,
 .tree-node-label.selected .current-ref-icon,
@@ -4300,7 +4435,9 @@ body.vscode-light {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  overflow: visible;
+  /* Scroll inside the body on a short panel instead of painting under the
+     footer; the Modify options popup is attached to .modal-dialog. */
+  overflow-y: auto;
 }
 
 .ij-dialog {
@@ -4374,6 +4511,27 @@ textarea.ij-input {
   line-height: 1.45;
 }
 
+/* GitStashDialog keeps its minimum size (DialogWrapper window; the message editor is
+   JBUI.size(400, 60)): a panel shorter than the dialog scrolls the whole dialog. */
+#ij-stash-message {
+  min-height: 60px;
+  flex-shrink: 0;
+}
+
+#ij-stash-dialog.modal-overlay {
+  align-items: safe center;
+  overflow-y: auto;
+}
+
+#ij-stash-dialog .modal-dialog {
+  max-height: none !important;
+  flex-shrink: 0;
+}
+
+#ij-stash-dialog .modal-body {
+  overflow: visible;
+}
+
 .ij-select {
   padding-right: 4px;
 }
@@ -4407,8 +4565,16 @@ textarea.ij-input {
   display: none;
 }
 
+/* A plain JLabel value ("Current Branch: main"). */
 .ij-form-value {
-  font-weight: 600;
+  font-weight: normal;
+}
+
+/* GitResetDialog's Reset Type combo keeps its preferred width. */
+.ij-form-field > .ij-select-compact {
+  flex: 0 0 auto;
+  width: auto;
+  min-width: 90px;
 }
 
 /* GitMergeDialog / GitPullDialog / GitRebaseDialog: CmdLabel + fields in one row. */
@@ -4422,18 +4588,25 @@ textarea.ij-input {
   margin-left: -1px;
 }
 
+/* CmdLabel: a plain JLabel 6px in, in a 100px outlined box (UI font, default color). */
 .ij-cmd-label {
   display: inline-flex;
   align-items: center;
+  box-sizing: border-box;
   height: 26px;
-  padding: 0 10px;
+  min-width: 100px;
+  padding: 0 6px;
   border: 1px solid var(--vscode-input-border, var(--ig-border));
-  background: var(--ig-header, var(--ig-panel));
-  color: var(--ig-fg-muted);
-  font-family: var(--ig-font-mono);
-  font-size: 12px;
+  background: transparent;
+  color: var(--ig-fg);
+  font-size: 13px;
   white-space: nowrap;
   flex-shrink: 0;
+}
+
+/* GitRebaseDialog: "--onto" only while the ONTO option is on (branches #12). */
+.ij-cmd-label[hidden] {
+  display: none;
 }
 
 .ij-cmd-row > :first-child {
@@ -4679,4 +4852,1301 @@ textarea.ij-input {
 
 .cmp-pane-header code {
   font-family: var(--ig-font-mono);
+}
+
+/* ── Several Git roots (VcsLogRootColumn, StructureFilterPopupComponent "Roots") ── */
+/* RepositoryColors.NEW_UI_REPOSITORY_COLORS, as in the Commit view: light / dark values. */
+body {
+  --repo-color-0: #ff6285; --repo-color-1: #89c398; --repo-color-2: #6d5ff3; --repo-color-3: #f2b181;
+  --repo-color-4: #32e0d9; --repo-color-5: #fed277; --repo-color-6: #f95cff; --repo-color-7: #be906d;
+  --repo-color-8: #4ff2b7; --repo-color-9: #a177f4; --repo-color-10: #3fb3b8; --repo-color-11: #b979b9;
+  --repo-color-12: #ecca88; --repo-color-13: #c9ccd6;
+}
+body.vscode-dark,
+body.vscode-high-contrast:not(.vscode-high-contrast-light) {
+  --repo-color-0: #865762; --repo-color-1: #436946; --repo-color-2: #5b53af; --repo-color-3: #825845;
+  --repo-color-4: #389895; --repo-color-5: #826a41; --repo-color-6: #88458a; --repo-color-7: #947259;
+  --repo-color-8: #178e63; --repo-color-9: #583d7a; --repo-color-10: #227985; --repo-color-11: #875887;
+  --repo-color-12: #8c7b58; --repo-color-13: #5a5d6b;
+}
+.repo-color-bg-0 { background: var(--repo-color-0); }
+.repo-color-bg-1 { background: var(--repo-color-1); }
+.repo-color-bg-2 { background: var(--repo-color-2); }
+.repo-color-bg-3 { background: var(--repo-color-3); }
+.repo-color-bg-4 { background: var(--repo-color-4); }
+.repo-color-bg-5 { background: var(--repo-color-5); }
+.repo-color-bg-6 { background: var(--repo-color-6); }
+.repo-color-bg-7 { background: var(--repo-color-7); }
+.repo-color-bg-8 { background: var(--repo-color-8); }
+.repo-color-bg-9 { background: var(--repo-color-9); }
+.repo-color-bg-10 { background: var(--repo-color-10); }
+.repo-color-bg-11 { background: var(--repo-color-11); }
+.repo-color-bg-12 { background: var(--repo-color-12); }
+.repo-color-bg-13 { background: var(--repo-color-13); }
+.col-root {
+  flex: none;
+  align-self: stretch;
+  position: relative;
+  margin-left: -6px;
+  cursor: pointer;
+}
+.commit-list-header .col-root { margin-left: 0; }
+/* RepositoryColorStripe: 2px gap, rounded ends of each run. */
+.root-stripe {
+  position: absolute;
+  left: 2px;
+  right: 2px;
+  top: 0;
+  bottom: 0;
+}
+.root-stripe.start { top: 0; border-radius: 3px 3px 0 0; }
+.root-stripe.end { bottom: 2px; border-radius: 0 0 3px 3px; }
+.root-stripe.single { bottom: 2px; border-radius: 3px; }
+.root-name {
+  display: block;
+  height: 100%;
+  padding: 0 6px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  line-height: 22px;
+  color: var(--ig-fg);
+}
+.commit-row .col-root + .col-subject { padding-left: 6px; }
+.root-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  box-sizing: border-box;
+}
+.root-check.checked { color: #fff; }
+/* Deselected: an outline in the root's color. */
+.root-check:not(.checked)::after {
+  content: "";
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  background: var(--vscode-menu-background, var(--ig-bg));
+}
+.root-check .codicon { font-size: 12px; }
+
+/* PushLog of several repositories: a check box and the repository name before each target. */
+.push-repo-row .push-repo-check {
+  margin: 0 4px 0 0;
+}
+.push-repo-name {
+  flex: 0 1 140px;
+  min-width: 40px;
+  margin-right: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.push-repo-target {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+/* UpdateOptionsDialog: GitUpdateOptionsPanel's radio buttons, one per row. */
+.ij-update-methods {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 4px 0 8px;
+}
+
+/* TooltipReferencesPanel (IdeTooltip below the labels): one reference per line. */
+.refs-tooltip {
+  position: fixed;
+  z-index: 3500;
+  padding: 6px 10px;
+  background: var(--vscode-editorHoverWidget-background, var(--ig-bg));
+  color: var(--vscode-editorHoverWidget-foreground, var(--ig-fg));
+  border: 1px solid var(--vscode-editorHoverWidget-border, var(--ig-border));
+  border-radius: 6px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+  font-size: 12px;
+  pointer-events: none;
+}
+
+.refs-tooltip-line {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 20px;
+  white-space: nowrap;
+}
+
+.refs-tooltip-icon {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.refs-tooltip-more {
+  color: var(--ig-fg-dim);
+}
+
+/* ── B6: Interactive Rebase changes + details (GitInteractiveRebaseDialog) ── */
+.ir-right {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border-left: 1px solid var(--ig-border);
+}
+
+.ir-changes {
+  display: flex;
+  flex-direction: column;
+  flex: 3 1 0;
+  min-height: 0;
+  border-bottom: 1px solid var(--ig-border);
+}
+
+.ir-changes-tree {
+  overflow: auto;
+}
+
+.ir-right .ir-details {
+  flex: 2 1 0;
+}
+
+.ir-details-subject {
+  font-weight: 600;
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.5;
+  margin-bottom: 10px;
+}
+
+.ir-details-info {
+  line-height: 1.5;
+}
+
+/* ── B6: Changes Between dialog (CompareWithLocalDialog) ── */
+.changes-between-dialog {
+  width: 560px;
+  max-width: calc(100vw - 24px);
+}
+
+.changes-between-dialog .modal-body.changes-between-body {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  height: min(380px, calc(100vh - 140px));
+  overflow: hidden;
+}
+
+/* ── B6: MessageDialogBuilder (warning + "Don't ask again") ── */
+.ij-message-dialog {
+  display: flex;
+  gap: 14px;
+  align-items: flex-start;
+}
+
+.ij-message-icon.codicon {
+  font-size: 32px;
+  color: var(--vscode-editorWarning-foreground, #e2a031);
+}
+
+.ij-message-content {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.ij-message-title {
+  font-weight: 600;
+}
+
+/* ── B6: Commit Changes dialog of Fixup… / Squash Into… (CommitChangeListDialog) ── */
+.ac-dialog {
+  width: 900px;
+  max-width: calc(100vw - 24px);
+}
+
+.ac-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ac-tree {
+  min-height: 90px;
+  max-height: 180px;
+  border: 1px solid var(--ig-border);
+  border-radius: 4px;
+}
+
+.ac-module,
+.ac-file {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  cursor: default;
+}
+
+.ac-file {
+  padding-left: 22px;
+}
+
+.ac-tree input[type="checkbox"] {
+  width: 13px;
+  height: 13px;
+  margin: 0 2px 0 4px;
+  accent-color: var(--ig-accent);
+}
+
+.ac-summary {
+  font-size: 12px;
+  color: var(--vscode-textLink-foreground);
+  min-height: 16px;
+}
+
+.ij-titled-separator {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--ig-fg);
+}
+
+.ij-titled-separator::after {
+  content: "";
+  flex: 1;
+  border-top: 1px solid var(--ig-border);
+}
+
+.ac-message {
+  font-family: var(--ig-font-mono);
+}
+
+.ac-commit-button .btn-primary.ir-option-arrow {
+  border-left: 1px solid rgba(255, 255, 255, 0.35);
+}
+
+.context-menu:focus {
+  outline: none;
+}
+
+.ac-commit-button #ac-commit {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+/* A short panel scrolls these dialogs' content instead of drawing it under the footer. */
+.ac-dialog .modal-body.ac-body,
+#ij-extract-changes-dialog .modal-body {
+  overflow-y: auto;
+}
+
+.ac-dialog .ac-tree,
+.ac-dialog .ac-message {
+  flex-shrink: 0;
+}
+
+/* ── B7: operation banner in a narrow Log (branches #27) ── */
+.operation-banner {
+  flex-wrap: wrap;
+}
+
+.op-actions {
+  flex-wrap: wrap;
+}
+
+.op-btn {
+  white-space: nowrap;
+}
+
+/* ── Push dialog: GitPushTargetPanel links (branches #32), changes browser (#11) ── */
+.push-remote-link,
+.push-target {
+  color: var(--vscode-textLink-foreground, var(--ig-accent));
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.push-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  border: 1px solid var(--ig-border-soft);
+  min-height: 240px;
+  max-height: 50vh;
+}
+
+.push-body > .push-log {
+  border: none;
+  max-height: none;
+  min-height: 0;
+}
+
+.push-changes {
+  border-left: 1px solid var(--ig-border-soft);
+  overflow: auto;
+  font-size: 12px;
+  padding: 4px 0;
+  background: var(--ig-bg);
+}
+
+.push-changes .tree-dir,
+.push-changes .file-node {
+  cursor: default;
+}
+
+.push-changes-empty {
+  padding: 8px 12px;
+  color: var(--ig-fg-muted);
+}
+
+.push-commit-row.selected,
+.push-branch-row.selected {
+  background: var(--ig-selection-inactive, var(--ig-hover));
+}
+
+.push-log:focus-within .push-commit-row.selected,
+.push-log:focus-within .push-branch-row.selected {
+  background: var(--ig-selection, var(--vscode-list-activeSelectionBackground));
+}
+
+/* ── Messages.showInputDialog (question icon, label, field) ── */
+.ij-message-dialog {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+}
+
+.ij-message-icon {
+  font-size: 28px !important;
+  color: var(--vscode-textLink-foreground, var(--ig-accent));
+}
+
+.ij-message-content {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* ── Worktrees tab (GitWorktreesTabPanel) ── */
+.worktrees-panel {
+  flex: 1;
+  display: flex;
+  flex-direction: row;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--ig-bg);
+}
+
+.worktrees-toolbar {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  width: 30px;
+  padding: 4px 0;
+  border-right: 1px solid var(--ig-border-soft);
+  flex-shrink: 0;
+}
+
+.worktrees-list {
+  flex: 1;
+  overflow: auto;
+  outline: none;
+  padding: 2px 0;
+}
+
+.worktree-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 4px 10px;
+  cursor: default;
+}
+
+.worktree-row:hover {
+  background: var(--ig-hover);
+}
+
+.worktree-row.selected {
+  background: var(--ig-selection-inactive, var(--ig-hover));
+}
+
+.worktrees-list:focus .worktree-row.selected {
+  background: var(--ig-selection, var(--vscode-list-activeSelectionBackground));
+  color: var(--vscode-list-activeSelectionForeground, var(--ig-fg));
+}
+
+.worktree-row.prunable {
+  color: var(--ig-fg-muted);
+}
+
+.worktree-current {
+  width: 16px;
+  margin-top: 1px;
+  flex-shrink: 0;
+}
+
+.worktree-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.worktree-name-line,
+.worktree-branch-line {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.worktree-name.main {
+  font-weight: 600;
+}
+
+.worktree-branch-line {
+  color: var(--ig-fg-muted);
+  font-size: 11.5px;
+}
+
+.worktree-status-text {
+  color: var(--ig-fg-muted);
+  font-size: 11px;
+}
+
+.worktrees-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 24px 12px;
+  color: var(--ig-fg-muted);
+}
+
+.worktrees-empty .link-button {
+  border: none;
+  background: none;
+  padding: 0;
+  font: inherit;
+  color: var(--vscode-textLink-foreground, var(--ig-accent));
+  cursor: pointer;
+}
+
+/* PushLog.createStrategyPanel: "Edit all targets" under the repositories. */
+.push-log-column {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+}
+
+.push-log-column > .push-log {
+  flex: 1;
+  border: none;
+  max-height: none;
+  min-height: 0;
+}
+
+.push-strategy-panel {
+  display: flex;
+  justify-content: flex-end;
+  padding: 2px 6px;
+  background: var(--ig-bg);
+}
+
+.push-edit-all-targets {
+  border: none;
+  background: none;
+  padding: 2px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--vscode-textLink-foreground, var(--ig-accent));
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.push-edit-all-targets:disabled {
+  text-decoration: none;
+  cursor: default;
+  opacity: 0.6;
+}
+
+.ij-message-warning {
+  color: var(--vscode-editorWarning-foreground, #e2a000);
+}
+
+.ij-message-text {
+  white-space: pre-wrap;
+  line-height: 1.5;
+}
+
+/* ToolbarDecorator + JBTable (GitConfigureRemotesDialog) */
+.ij-table-panel {
+  border: 1px solid var(--ig-border-soft);
+  background: var(--ig-bg);
+}
+
+.ij-table-toolbar {
+  display: flex;
+  gap: 2px;
+  padding: 2px 4px;
+  border-bottom: 1px solid var(--ig-border-soft);
+}
+
+.ij-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.ij-table th {
+  text-align: left;
+  font-weight: normal;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--ig-border-soft);
+}
+
+.ij-table th + th,
+.ij-table td + td {
+  border-left: 1px solid var(--ig-border-soft);
+}
+
+.ij-table td {
+  padding: 3px 8px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 460px;
+}
+
+.ij-table tbody tr {
+  cursor: default;
+}
+
+.ij-table tbody tr.selected {
+  background: var(--ig-selection, var(--vscode-list-activeSelectionBackground));
+  color: var(--vscode-list-activeSelectionForeground, var(--ig-fg));
+}
+
+.ij-table-panel {
+  min-height: 140px;
+}
+
+/* ── Clone Repository panel (CloneDvcsDialog) ── */
+body.ig-clone-panel {
+  padding: 24px 16px;
+  background: var(--ig-bg);
+}
+
+.clone-dialog {
+  width: 800px;
+  max-width: 100%;
+  margin: 0 auto;
+  box-sizing: border-box;
+  height: min(560px, calc(100vh - 48px));
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--ig-border-soft);
+  background: var(--ig-panel, var(--ig-bg));
+}
+
+.clone-body {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+
+.clone-sources {
+  width: min(200px, 30%);
+  flex-shrink: 0;
+  border-right: 1px solid var(--ig-border-soft);
+  padding: 4px 0;
+}
+
+.clone-source {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  font-weight: 600;
+}
+
+.clone-source.selected {
+  background: var(--ig-selection-inactive, var(--ig-hover));
+}
+
+.clone-form {
+  flex: 1;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.clone-vcs {
+  width: 140px;
+}
+
+.clone-shallow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.clone-depth {
+  width: 64px;
+}
+
+/* DialogWrapper: a disabled OK action (Create Tag, Rebase, Clone… without input) is grayed. */
+.modal-footer .btn:disabled,
+.clone-dialog .btn:disabled,
+.ir-toolbar .btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* ── History for Selection (VcsSelectionHistoryDialog) ── */
+body.ig-selection-history-panel {
+  padding: 0;
+  margin: 0;
+  height: 100vh;
+  overflow: hidden;
+  background: var(--ig-bg);
+  /* Islands Light diff colors (Diff.Modified / Inserted / Deleted, the line background a lighter tint). */
+  --sh-editor-bg: var(--vscode-editor-background, #ffffff);
+  --sh-modified: #c2d8f2;
+  --sh-inserted: #bee6be;
+  --sh-deleted: #d6d6d6;
+  --sh-modified-line: #e7effa;
+  --sh-inserted-line: #e5f5e5;
+  --sh-deleted-line: #efefef;
+}
+
+body.vscode-dark.ig-selection-history-panel,
+body.vscode-high-contrast.ig-selection-history-panel {
+  --sh-modified: #385570;
+  --sh-inserted: #294436;
+  --sh-deleted: #484a4a;
+  --sh-modified-line: #2a3a4c;
+  --sh-inserted-line: #23332b;
+  --sh-deleted-line: #343637;
+}
+
+.sh-window {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  min-height: 0;
+}
+
+.sh-diff {
+  flex: 0 0 50%;
+  display: flex;
+  flex-direction: column;
+  min-height: 60px;
+  background: var(--sh-editor-bg);
+}
+
+.sh-diff-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 32px;
+  padding: 0 8px;
+  flex-shrink: 0;
+  background: var(--ig-bg);
+}
+
+.sh-diff-count {
+  font-size: 12px;
+  color: var(--ig-fg);
+  padding-right: 4px;
+}
+
+.sh-diff-titles {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  flex-shrink: 0;
+  background: var(--ig-bg);
+}
+
+.sh-diff-title {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  height: 22px;
+  padding: 0 8px;
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--ig-fg);
+}
+
+.sh-diff-title .codicon {
+  font-size: 12px;
+  color: var(--ig-fg-muted);
+}
+
+.sh-diff-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  font-family: var(--vscode-editor-font-family, Menlo, monospace);
+  font-size: var(--vscode-editor-font-size, 12px);
+  line-height: 22px;
+  outline: none;
+}
+
+.sh-diff-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 44px 44px minmax(0, 1fr);
+}
+
+.sh-code {
+  min-width: 0;
+  padding: 0 8px;
+  white-space: pre;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--vscode-editor-foreground, var(--ig-fg));
+}
+
+.sh-code.sh-modified { background: var(--sh-modified-line); }
+.sh-code.sh-inserted { background: var(--sh-inserted-line); }
+.sh-code.sh-deleted { background: var(--sh-deleted-line); }
+.sh-code.sh-filler.sh-modified,
+.sh-code.sh-filler.sh-inserted,
+.sh-code.sh-filler.sh-deleted { background: transparent; }
+
+.sh-word-inserted { background: var(--sh-inserted); }
+.sh-word-deleted { background: var(--sh-deleted); }
+.sh-word-modified { background: var(--sh-modified); }
+.sh-word-empty { display: inline-block; width: 2px; height: 1.1em; vertical-align: text-bottom; background: var(--sh-inserted); }
+
+.sh-gutter {
+  text-align: right;
+  padding-right: 8px;
+  color: var(--ig-fg-dim);
+  background: var(--sh-editor-bg);
+  user-select: none;
+}
+
+.sh-gutter:nth-child(2) { border-left: 1px solid var(--ig-border-soft); }
+.sh-gutter:nth-child(3) { border-right: 1px solid var(--ig-border-soft); }
+.sh-gutter.sh-modified { background: var(--sh-modified); }
+.sh-gutter.sh-inserted { background: var(--sh-inserted); }
+.sh-gutter.sh-deleted { background: var(--sh-deleted); }
+
+.sh-diff-message {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ig-fg-muted);
+  font-size: 12px;
+}
+
+.sh-splitter {
+  flex: 0 0 4px;
+  cursor: row-resize;
+  background: var(--ig-border-soft);
+}
+
+.sh-bottom {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 0 16px 16px;
+  background: var(--ig-bg);
+}
+
+.sh-separator-row {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  min-height: 30px;
+}
+
+.sh-status {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ig-fg);
+}
+
+.sh-status tt { font-family: var(--vscode-editor-font-family, monospace); }
+.sh-error { color: var(--ig-del); }
+
+.sh-table {
+  flex: 4;
+  min-height: 60px;
+  overflow: auto;
+  border: 1px solid var(--ig-border-soft);
+  background: var(--ig-bg);
+  outline: none;
+  font-size: 13px;
+}
+
+.sh-row {
+  display: grid;
+  grid-template-columns: 90px 95px 120px minmax(0, 1fr);
+  height: 25px;
+  align-items: center;
+  border-bottom: 1px solid var(--ig-border-soft);
+  cursor: default;
+  user-select: none;
+}
+
+.sh-row.sh-header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--ig-bg);
+}
+
+.sh-cell {
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  padding: 0 6px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border-right: 1px solid var(--ig-border-soft);
+  color: var(--ig-fg);
+}
+
+.sh-cell:last-child { border-right: none; }
+.sh-row.selected { background: var(--ig-hover); }
+.sh-table:focus .sh-row.selected { background: var(--ig-sel-bg); color: var(--ig-sel-fg); }
+
+.sh-empty {
+  padding: 24px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--ig-fg-muted);
+}
+
+.sh-comments {
+  flex: 1;
+  min-height: 48px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 8px;
+}
+
+.sh-comments-label {
+  font-size: 13px;
+  color: var(--ig-fg);
+}
+
+.sh-comments-text {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 2px 4px;
+  white-space: pre-wrap;
+  font-size: 13px;
+  color: var(--ig-fg);
+  background: var(--ig-panel);
+  border: 1px solid var(--ig-border-soft);
+}
+
+/* ── Log settings (VcsLogConfigurable) ── */
+.log-settings-breadcrumb {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 600;
+  margin-bottom: 10px;
+}
+
+.log-settings-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.log-settings-group > .dialog-checkbox,
+.log-settings-subgroup {
+  margin-left: 16px;
+}
+
+.log-settings-indent {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-left: 32px;
+}
+
+/* BranchNodeDescriptor.Repository: the repository's color (VcsRepositoryIconsProvider). */
+.repository-node-icon {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  margin: 0 2px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+/* ── C12: Commit Changes dialog: the Git options column and the Diff preview (ij/b6-ij-dlg-fixup.png) ── */
+.ac-dialog {
+  --sh-editor-bg: var(--vscode-editor-background, #ffffff);
+  --sh-modified: #c2d8f2;
+  --sh-inserted: #bee6be;
+  --sh-deleted: #d6d6d6;
+  --sh-modified-line: #e7effa;
+  --sh-inserted-line: #e5f5e5;
+  --sh-deleted-line: #efefef;
+}
+
+body.vscode-dark .ac-dialog,
+body.vscode-high-contrast .ac-dialog {
+  --sh-modified: #385570;
+  --sh-inserted: #294436;
+  --sh-deleted: #484a4a;
+  --sh-modified-line: #2a3a4c;
+  --sh-inserted-line: #23332b;
+  --sh-deleted-line: #343637;
+}
+
+.ac-top {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 250px;
+  gap: 16px;
+  flex-shrink: 0;
+}
+
+.ac-left {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ac-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.ac-option-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-left: 12px;
+}
+
+.ac-option-row input[type="checkbox"] {
+  margin: 0;
+  accent-color: var(--ig-accent);
+}
+
+.ac-author-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.ac-checks-title {
+  margin-top: 12px;
+}
+
+.ac-file.selected {
+  background: var(--ig-selection-inactive, var(--vscode-list-inactiveSelectionBackground));
+}
+
+.ac-diff-section {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+}
+
+.ac-diff-toggle {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--ig-fg);
+  font: inherit;
+  cursor: pointer;
+}
+
+.ac-diff-toggle .ij-titled-separator {
+  flex: 1;
+}
+
+.ac-diff {
+  flex: none;
+  height: 220px;
+  margin-top: 4px;
+  border: 1px solid var(--ig-border);
+}
+
+.ac-diff[hidden] {
+  display: none;
+}
+
+.ac-diff-path {
+  margin-left: 6px;
+  color: var(--ig-fg-muted);
+}
+
+/* ── C12: Compare (GitCompareBranchesUi): each pane is a full log with its own changes and details (ij/c12-ij-compare.png) ── */
+.cmp-pane-row {
+  display: flex;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.cmp-pane-row .cmp-pane {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.cmp-pane-row .cmp-detail-panel {
+  display: flex;
+  height: auto;
+  min-height: 0;
+  max-height: none;
+  border-top: 0;
+  border-left: 1px solid var(--ig-border);
+}
+
+.cmp-pane-row .cmp-detail-panel .commit-detail {
+  flex: 1;
+  min-width: 0;
+}
+
+.cmp-pane-row .cmp-detail-resize {
+  flex: 0 0 4px;
+  cursor: col-resize;
+}
+
+.cmp-pane-toolbar .cmp-text-filter {
+  flex: 0 1 220px;
+}
+
+.cmp-pane-toolbar .cmp-text-filter .cmp-filter-input {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+  height: 20px;
+  border: 0;
+  padding: 0 2px;
+  background: transparent;
+}
+
+.cmp-pane-toolbar .cmp-chip-strip {
+  flex: 1 1 auto;
+}
+
+.cmp-pane-toolbar .cmp-text-filter {
+  min-width: 110px;
+}
+
+.cmp-commit-row.my-commit-row .cmp-col-author {
+  font-weight: 600;
+}
+
+.ac-tree-toolbar {
+  display: flex;
+  align-items: center;
+  height: 24px;
+}
+
+.ac-files[hidden] {
+  display: none;
+}
+
+.ac-group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  cursor: default;
+}
+
+.ac-file.selected,
+.ac-group.selected {
+  background: var(--ig-selection-inactive, var(--vscode-list-inactiveSelectionBackground));
+}
+
+/* "Commit Message" separator with Vcs.ShowMessageHistory on its right. */
+.ac-message-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ac-message-header .ij-titled-separator {
+  flex: 1;
+}
+
+.ac-rollback-tree {
+  min-height: 120px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.cmp-commit-row .cmp-col-author,
+.cmp-commit-row .cmp-col-date {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* BranchesTree: a ref of only some repositories, " (alpha)" in gray (SimpleTextAttributes.GRAYED_ATTRIBUTES). */
+.tree-node-repos {
+  color: var(--ig-fg-muted);
+  white-space: pre;
+}
+
+/* R-12: the "New" label is gray with the text color (branches-ij-push-new.png), not a branch color. */
+.push-new-badge {
+  background: rgba(128, 128, 128, 0.18);
+  color: var(--ig-fg);
+}
+
+/* The root column of a Compare of several repositories (as in the Log). */
+.cmp-col-root {
+  flex: 0 0 4px;
+  align-self: stretch;
+  margin: 2px 6px 2px 0;
+  border-radius: 1px;
+}
+
+/* commitMessageWithLabelAndToolbar: the label above a full-width editor (GitStashDialog). */
+.ij-form .ij-form-span {
+  grid-column: 1 / -1;
+}
+
+/* PushLog changes side: PushLogChangesBrowser toolbar, changes, commit details below. */
+.push-changes-column {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-left: 1px solid var(--ig-border-soft);
+  background: var(--ig-bg);
+}
+
+.push-changes-column > .push-changes {
+  flex: 2 1 0;
+  min-height: 0;
+  border-left: none;
+}
+
+.push-changes-column > .push-details {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: auto;
+  border-top: 1px solid var(--ig-border-soft);
+  padding: 8px 12px;
+  font-size: 12px;
+}
+
+/* ComboBoxWithAutoCompletion: the drop-down arrow is IntelliJ's chevron, not the native triangle. */
+.ij-input[list]::-webkit-calendar-picker-indicator {
+  color: transparent;
+  width: 16px;
+  height: 16px;
+  opacity: 0.8;
+  background: no-repeat center / 12px url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 6l4 4 4-4' fill='none' stroke='%236c707e' stroke-width='1.3'/%3E%3C/svg%3E");
+}
+
+/* GitGpgConfigDialog: the key list indented under its checkbox, ContextHelp text in the south panel. */
+.gpg-dialog {
+  width: 440px;
+}
+
+.gpg-key-row {
+  padding-left: 22px;
+}
+
+.gpg-key-row .ij-select {
+  width: 100%;
+}
+
+.gpg-synced {
+  color: var(--vscode-descriptionForeground);
+}
+
+/* CommitLegendComponent: each chunk in its FileStatus color, "   " between chunks. */
+.ac-summary {
+  color: var(--ig-fg);
+}
+
+.ac-summary > span + span {
+  margin-left: 0.8em;
+}
+
+.ac-legend-added {
+  color: var(--ig-status-added);
+}
+
+.ac-legend-modified {
+  color: var(--ig-status-modified);
+}
+
+.ac-legend-deleted {
+  color: var(--ig-status-deleted);
+}
+
+/* RollbackChangesDialog: the browser fills the dialog (380x546 in IntelliJ), legend and option below. */
+.ac-rollback-dialog .modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ac-rollback-dialog .ac-rollback-tree {
+  min-height: 160px;
+  max-height: none;
+  /* IntelliJ: 380x546, most of it the tree. */
+  height: min(360px, calc(100vh - 200px));
+  flex: none;
+  overflow-y: auto;
+}
+
+.ac-rollback-dialog.modal-dialog {
+  min-width: min(380px, calc(100vw - 24px));
+}
+
+.ac-rollback-legend[hidden] {
+  display: none;
+}
+
+/* C17: the Commit Changes dialog fits its window by giving the Diff preview less height
+   (CommitChangeListDialog is resizable, the diff panel takes what is left), not by scrolling. */
+.ac-dialog .ac-diff-section {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.ac-dialog .ac-diff {
+  flex: 1 1 220px;
+  height: auto;
+  min-height: 96px;
+  max-height: 220px;
+  overflow: auto;
 }

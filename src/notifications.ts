@@ -77,19 +77,57 @@ export async function pushAndDescribe(
   service: GitService,
   ...args: Parameters<GitService["pushBranch"]>
 ): Promise<string> {
-  const [remote, branch, force, , remoteBranch, upToHash] = args;
+  const [remote, branch, force, , remoteBranch, upToHash, options] = args;
   const target = remoteBranch || branch;
-  const [exists, commits] = await Promise.all([
+  const [exists, commits, tags] = await Promise.all([
     service.remoteBranchExists(remote, target).catch(() => true),
     service.getAheadCommits(remote, branch, target, upToHash).catch(() => undefined),
+    options?.tags ? tagsToPush(service, remote, options.tags, upToHash || branch).catch(() => [] as string[]) : Promise.resolve([] as string[]),
   ]);
   await service.pushBranch(...args);
   const targetName = `${remote}/${target}`;
-  if (!exists) return pushedToNewBranch(upToHash ? upToHash.substring(0, 8) : branch, targetName);
+  if (!exists) return withPushedTags(pushedToNewBranch(upToHash ? upToHash.substring(0, 8) : branch, targetName), tags, remote);
   if (force) return forcePushed(upToHash ? upToHash.substring(0, 8) : branch, targetName);
   if (commits === undefined) return `Pushed ${branch} to ${targetName}`;
-  if (commits.length === 0) return EVERYTHING_UP_TO_DATE;
-  return pushedCommits(commits.length, targetName);
+  if (commits.length === 0) {
+    // push.notification.description.pushed.single.tag / pushed.many.tags
+    if (tags.length === 1) return `Pushed tag ${tags[0]} to ${remote}`;
+    if (tags.length > 1) return `Pushed ${tags.length} tags to ${remote}`;
+    return EVERYTHING_UP_TO_DATE;
+  }
+  return withPushedTags(pushedCommits(commits.length, targetName), tags, remote);
+}
+
+/**
+ * push.notification.description.*.with.single.tag / with.many.tags: ", and tag v2.0 to origin",
+ * ", and 2 tags to origin".
+ */
+export function withPushedTags(message: string, tags: string[], remote: string): string {
+  if (tags.length === 1) return `${message}, and tag ${tags[0]} to ${remote}`;
+  if (tags.length > 1) return `${message}, and ${tags.length} tags to ${remote}`;
+  return message;
+}
+
+/** The tags `git push --tags` / `--follow-tags` sends: local ones the remote does not have. */
+export async function tagsToPush(
+  service: GitService,
+  remote: string,
+  mode: "--tags" | "--follow-tags",
+  revision: string,
+): Promise<string[]> {
+  const remoteTags = new Set((await service.gitAllowNonZero(["ls-remote", "--tags", "--", remote]))
+    .split("\n")
+    .map((line) => line.split("\t")[1]?.replace(/^refs\/tags\//, "").replace(/\^\{\}$/, ""))
+    .filter((name): name is string => !!name));
+  // --follow-tags: the annotated tags reachable from what is pushed.
+  const local = (await service.gitAllowNonZero(mode === "--tags"
+    ? ["for-each-ref", "--format=%(objecttype) %(refname:short)", "refs/tags"]
+    : ["for-each-ref", "--format=%(objecttype) %(refname:short)", `--merged=${revision}`, "refs/tags"]))
+    .split("\n")
+    .map((line) => line.trim().split(" "))
+    .filter(([type, name]) => !!name && (mode === "--tags" || type === "tag"))
+    .map(([, name]) => name);
+  return local.filter((name) => !remoteTags.has(name));
 }
 
 /** GitMergeAction / GitUpdateSession result of a pull or update. */

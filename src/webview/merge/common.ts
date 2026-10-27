@@ -87,6 +87,8 @@ export interface PopupItem {
   disabled?: boolean;
   checked?: boolean;
   separator?: boolean;
+  /** The action's shortcut, right-aligned. */
+  kbd?: string;
   action?: () => void;
 }
 
@@ -109,7 +111,7 @@ export function showPopup(x: number, y: number, items: PopupItem[]): void {
     }
     const row = el("div", `ig-popup-item${item.disabled ? " disabled" : ""}`);
     row.setAttribute("role", "menuitem");
-    row.innerHTML = `<span class="ig-popup-icon">${item.checked ? '<span class="codicon codicon-check"></span>' : item.icon ? `<span class="codicon codicon-${item.icon}"></span>` : ""}</span><span class="ig-popup-label">${escapeHtml(item.label)}</span>`;
+    row.innerHTML = `<span class="ig-popup-icon">${item.checked ? '<span class="codicon codicon-check"></span>' : item.icon ? `<span class="codicon codicon-${item.icon}"></span>` : ""}</span><span class="ig-popup-label">${escapeHtml(item.label)}</span>${item.kbd ? `<span class="ig-popup-kbd">${escapeHtml(item.kbd)}</span>` : ""}`;
     if (!item.disabled) {
       row.addEventListener("click", (event) => {
         event.stopPropagation();

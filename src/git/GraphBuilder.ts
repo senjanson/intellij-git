@@ -13,6 +13,19 @@ const MAX_GRAPH_WIDTH = 6;
 export interface GraphOptions {
   /** Vcs.Log.ShowLongEdges (MainVcsLogUiProperties.SHOW_LONG_EDGES, default off). */
   showLongEdges?: boolean;
+  /** Vcs.Log.CollapseAll: rows hidden in collapsed fragments and the dotted edges replacing them. */
+  collapsed?: CollapsedGraph;
+}
+
+/**
+ * CollapsedGraph: hidden commits and the dotted edges (child → parents) over them, by
+ * graphCommitKey (the hash with one repository).
+ */
+export interface CollapsedGraph {
+  hidden: Set<string>;
+  dotted: Map<string, string[]>;
+  /** The hidden commits of each dotted edge ("upHash>downHash"). */
+  fragments?: Map<string, string[]>;
 }
 
 type Edge = {
@@ -22,6 +35,9 @@ type Edge = {
   /** Row of the parent commit; Infinity while the parent is not loaded. */
   down: number;
   color: number;
+  dotted?: boolean;
+  upHash?: string;
+  downHash?: string;
 };
 
 type RowElement = { node: true } | { node: false; edge: Edge };
@@ -48,6 +64,243 @@ function bestHeadRef(refs: RefTag[]): RefTag | undefined {
 }
 
 /**
+ * A node of the graph: CommitId(hash, root). In a log of several roots one hash can be a commit
+ * of several of them (clones, shared history); each root's graph is its own, so a commit's
+ * parents are looked up in its root. With one repository (no root) the key is the hash. The root
+ * is URI-encoded: a key appears in the webview's data attributes and in "up>down" fragment ids.
+ */
+export function graphCommitKey(commit: { hash: string; root?: string }): string {
+  return commit.root ? `${commit.hash}@${encodeURIComponent(commit.root)}` : commit.hash;
+}
+
+/** The key of a parent of `child`: the parent commit in the child's repository. */
+function parentKey(child: { root?: string }, parent: string): string {
+  return graphCommitKey({ hash: parent, root: child.root });
+}
+
+/** The hash and repository of a graphCommitKey (jump targets of arrows). */
+export function parseGraphCommitKey(key: string): { hash: string; root?: string } {
+  const at = key.indexOf("@");
+  return at < 0 ? { hash: key } : { hash: key.slice(0, at), root: decodeURIComponent(key.slice(at + 1)) };
+}
+
+/** Loaded parents (down nodes) of every row; parents are always below their children. */
+function downNodes(commits: CommitInfo[]): number[][] {
+  const rowOf = new Map<string, number>();
+  commits.forEach((commit, row) => rowOf.set(graphCommitKey(commit), row));
+  return commits.map((commit, row) => commit.parents
+    .map((parent) => rowOf.get(parentKey(commit, parent)))
+    .filter((parentRow): parentRow is number => parentRow !== undefined && parentRow > row));
+}
+
+/**
+ * GraphLayoutBuilder + GraphColorGetterByHead + GraphColorManagerImpl: heads
+ * (rows without loaded children and branch heads) are walked depth-first in
+ * GitBranchLayoutComparator order; each walk path gets a layout index. A
+ * head's own path is colored by its best ref name, other paths by their
+ * layout index. An edge takes the color of its end with the larger index.
+ */
+function layoutColors(commits: CommitInfo[], down: number[][]): { layout: number[]; node: number[]; edge: (up: number, down: number | undefined) => number } {
+  const n = commits.length;
+  const hasChild = new Array<boolean>(n).fill(false);
+  down.forEach((parents) => parents.forEach((parent) => (hasChild[parent] = true)));
+  const bestRefs = commits.map((commit) => bestHeadRef(commit.refs));
+  const heads: number[] = [];
+  for (let row = 0; row < n; row++) {
+    if (!hasChild[row] || commits[row].refs.some((ref) => ref.type !== "tag")) heads.push(row);
+  }
+  // HeadCommitsComparator: heads with refs by their best ref, the others by row.
+  heads.sort((a, b) => {
+    const refA = bestRefs[a];
+    const refB = bestRefs[b];
+    if (!refA || !refB) return refA ? -1 : refB ? 1 : a - b;
+    return layoutRank(refA) - layoutRank(refB) || refA.name.localeCompare(refB.name) || a - b;
+  });
+
+  const layout = new Array<number>(n).fill(0);
+  const importantHeads: number[] = [];
+  let current = 1;
+  for (const head of heads) {
+    if (layout[head] !== 0) continue;
+    importantHeads.push(head);
+    const stack = [head];
+    while (stack.length > 0) {
+      const node = stack[stack.length - 1];
+      const firstVisit = layout[node] === 0;
+      if (firstVisit) layout[node] = current;
+      const next = down[node].find((parent) => layout[parent] === 0);
+      if (next === undefined) {
+        if (firstVisit) current++;
+        stack.pop();
+      } else {
+        stack.push(next);
+      }
+    }
+  }
+
+  // GraphLayoutImpl.getOneOfHeadNodeIndex: the head whose walk reached the row first.
+  const headLayouts = importantHeads.map((head) => layout[head]);
+  const headOf = (row: number): number => {
+    let low = 0;
+    let high = headLayouts.length - 1;
+    while (low < high) {
+      const middle = (low + high + 1) >> 1;
+      if (headLayouts[middle] <= layout[row]) low = middle;
+      else high = middle - 1;
+    }
+    return importantHeads[low];
+  };
+  const node = commits.map((_, row) => {
+    const head = headOf(row);
+    if (layout[row] !== layout[head]) return layout[row];
+    const ref = bestRefs[head];
+    return ref ? javaHashCode(ref.name) : 0; // GraphColorManagerImpl.DEFAULT_COLOR
+  });
+  const edge = (up: number, downRow: number | undefined) =>
+    downRow === undefined || layout[up] >= layout[downRow] ? node[up] : node[downRow];
+  return { layout, node, edge };
+}
+
+/**
+ * GraphElementComparatorByLayoutIndex: the order of a row's elements (its node
+ * and the edges passing through it), by the layout index of the nodes they
+ * touch. Edges whose parent is not loaded compare by their child only.
+ */
+function compareRowElements(a: RowElement, b: RowElement, row: number, li: (row: number) => number): number {
+  const isNormal = (edge: Edge) => Number.isFinite(edge.down);
+  const edgeVsNode = (edge: Edge, nodeRow: number): number => {
+    if (!isNormal(edge)) return li(edge.up) - li(nodeRow);
+    const edgeLi = Math.max(li(edge.up), li(edge.down));
+    const nodeLi = li(nodeRow);
+    return edgeLi !== nodeLi ? edgeLi - nodeLi : edge.up - nodeRow;
+  };
+  if (a.node && b.node) return 0;
+  if (a.node) return -edgeVsNode((b as { edge: Edge }).edge, row);
+  if (b.node) return edgeVsNode(a.edge, row);
+  const e1 = a.edge;
+  const e2 = (b as { edge: Edge }).edge;
+  if (!isNormal(e1)) return -edgeVsNode(e2, e1.up);
+  if (!isNormal(e2)) return edgeVsNode(e1, e2.up);
+  if (e1.up === e2.up) return e1.down < e2.down ? -edgeVsNode(e2, e1.down) : edgeVsNode(e1, e2.down);
+  return e1.up < e2.up ? edgeVsNode(e1, e2.up) : -edgeVsNode(e2, e1.up);
+}
+
+/** LinearFragmentGenerator.SHORT_FRAGMENT_MAX_SIZE */
+const SHORT_FRAGMENT_MAX_SIZE = 10;
+
+/**
+ * CollapsedActionManager.COLLAPSE_ALL ("Collapse Linear Branches"): every long
+ * fragment (LinearFragmentGenerator.getLongDownFragment) is hidden behind a
+ * dotted edge from its top to its bottom commit. Branch heads stay visible.
+ */
+export function collapseLinearBranches(commits: CommitInfo[]): CollapsedGraph {
+  const n = commits.length;
+  const down = downNodes(commits);
+  const up: number[][] = commits.map(() => []);
+  down.forEach((parents, row) => parents.forEach((parent) => up[parent].push(row)));
+  const pinned = new Set<number>();
+  commits.forEach((commit, row) => {
+    if (commit.refs.some((ref) => ref.type !== "tag")) pinned.add(row);
+  });
+
+  type Fragment = { up: number; down: number };
+  const getFragment = (start: number, next: number[][], prev: number[][], isDown: boolean): Fragment | null => {
+    const black = new Set([start]);
+    const gray = new Set(next[start]);
+    let end = -1;
+    while (black.size < SHORT_FRAGMENT_MAX_SIZE) {
+      let nextBlack = -1;
+      for (const node of gray) {
+        if (prev[node].every((other) => black.has(other))) {
+          nextBlack = node;
+          break;
+        }
+      }
+      if (nextBlack === -1) return null;
+      if (gray.size === 1) {
+        end = nextBlack;
+        break;
+      }
+      const nextGray = next[nextBlack];
+      if (nextGray.length === 0 || pinned.has(nextBlack)) return null;
+      black.add(nextBlack);
+      gray.delete(nextBlack);
+      nextGray.forEach((node) => gray.add(node));
+    }
+    if (end === -1) return null;
+    return isDown ? { up: start, down: end } : { up: end, down: start };
+  };
+  const getDownFragment = (row: number) => getFragment(row, down, up, true);
+  const getUpFragment = (row: number) => getFragment(row, up, down, false);
+  const getLongDownFragment = (row: number): Fragment | null => {
+    const start = getDownFragment(row);
+    if (!start) return null;
+    let maxDown = start.down;
+    for (let fragment = getDownFragment(maxDown); fragment && !pinned.has(maxDown); fragment = getDownFragment(maxDown)) {
+      maxDown = fragment.down;
+    }
+    let maxUp = start.up;
+    for (let fragment = getUpFragment(maxUp); fragment && !pinned.has(maxUp); fragment = getUpFragment(maxUp)) {
+      maxUp = fragment.up;
+    }
+    if (maxUp !== start.up || maxDown !== start.down) return { up: maxUp, down: maxDown };
+    return down[start.up].length !== 1 ? start : null;
+  };
+  // FragmentGenerator.getMiddleNodes(up, down, strict = true)
+  const walk = (start: number, next: number[][], stop: (row: number) => boolean): Set<number> => {
+    const result = new Set<number>();
+    const stack = [start];
+    while (stack.length > 0) {
+      const row = stack.pop()!;
+      if (result.has(row) || stop(row)) continue;
+      result.add(row);
+      stack.push(...next[row]);
+    }
+    return result;
+  };
+  const middleNodes = (fragment: Fragment): number[] => {
+    const upWalk = walk(fragment.down, up, (row) => row < fragment.up);
+    return [...walk(fragment.up, down, (row) => row > fragment.down)]
+      .filter((row) => upWalk.has(row) && row !== fragment.up && row !== fragment.down);
+  };
+
+  const hidden = new Set<string>();
+  const dotted = new Map<string, string[]>();
+  const fragments = new Map<string, string[]>();
+  for (let row = 0; row < n; row++) {
+    if (hidden.has(graphCommitKey(commits[row]))) continue;
+    const fragment = getLongDownFragment(row);
+    if (!fragment) continue;
+    const middles = middleNodes(fragment).map((middle) => graphCommitKey(commits[middle]));
+    for (const middle of middles) hidden.add(middle);
+    const from = graphCommitKey(commits[fragment.up]);
+    const to = graphCommitKey(commits[fragment.down]);
+    dotted.set(from, [...(dotted.get(from) ?? []), to]);
+    fragments.set(`${from}>${to}`, middles);
+  }
+  return { hidden, dotted, fragments };
+}
+
+/**
+ * CollapsedActionManager.LINEAR_EXPAND_CASE: a click on a dotted edge shows
+ * the commits of that one fragment and removes the edge.
+ */
+export function expandCollapsedFragment(collapsed: CollapsedGraph, fragment: string): CollapsedGraph {
+  const middles = collapsed.fragments?.get(fragment);
+  const [from, to] = fragment.split(">");
+  if (!middles || !from || !to) return collapsed;
+  const hidden = new Set(collapsed.hidden);
+  for (const middle of middles) hidden.delete(middle);
+  const dotted = new Map(collapsed.dotted);
+  const targets = (dotted.get(from) ?? []).filter((target) => target !== to);
+  if (targets.length > 0) dotted.set(from, targets);
+  else dotted.delete(from);
+  const fragments = new Map(collapsed.fragments);
+  fragments.delete(fragment);
+  return { hidden, dotted, fragments };
+}
+
+/**
  * Builds IntelliJ-style commit graph rows (PrintElementGeneratorImpl):
  * every row lists its visible elements (the commit node and the edges that
  * pass through it) in a stable order, so lanes close up when edges end.
@@ -56,42 +309,33 @@ function bestHeadRef(refs: RefTag[]): RefTag | undefined {
  * unless `showLongEdges` is set.
  */
 export class GraphBuilder {
-  static buildGraph(commits: CommitInfo[], options: GraphOptions = {}): CommitInfo[] {
-    const n = commits.length;
-    if (n === 0) {
-      return commits;
+  /** Lays out `allCommits` and returns the rows that are shown (all of them unless `collapsed`). */
+  static buildGraph(allCommits: CommitInfo[], options: GraphOptions = {}): CommitInfo[] {
+    if (allCommits.length === 0) {
+      return allCommits;
     }
     const longEdgeSize = options.showLongEdges ? VERY_LONG_EDGE_SIZE : LONG_EDGE_SIZE;
     const visiblePartSize = options.showLongEdges ? VERY_LONG_EDGE_PART_SIZE : LONG_EDGE_PART_SIZE;
     const edgeWithArrowSize = options.showLongEdges ? LONG_EDGE_SIZE : Number.POSITIVE_INFINITY;
 
-    const rowOf = new Map<string, number>();
-    commits.forEach((commit, row) => rowOf.set(commit.hash, row));
+    // ── Colors come from the permanent (uncollapsed) graph.
+    const allRowOf = new Map<string, number>();
+    // Rows are CommitIds (graphCommitKey): the roots of a log of several roots are separate graphs.
+    allCommits.forEach((commit, row) => allRowOf.set(graphCommitKey(commit), row));
+    const colors = layoutColors(allCommits, downNodes(allCommits));
+    const colorOfRow = (commit: CommitInfo) => colors.node[allRowOf.get(graphCommitKey(commit))!];
+    const colorOfEdge = (child: CommitInfo, parent: string) => {
+      const parentRow = allRowOf.get(parent);
+      return colors.edge(allRowOf.get(graphCommitKey(child))!, parentRow);
+    };
 
-    // ── Colors: first-parent chains, named after the best ref at their tip
-    // (GraphColorManagerImpl: ref name hash; other fragments by their tip).
-    const firstParentChildren: number[][] = commits.map(() => []);
-    commits.forEach((commit, row) => {
-      const parentRow = commit.parents.length > 0 ? rowOf.get(commit.parents[0]) : undefined;
-      if (parentRow !== undefined && parentRow > row) firstParentChildren[parentRow].push(row);
-    });
-    const chainColor: number[] = new Array(n);
-    const chainRank: number[] = new Array(n);
-    for (let row = 0; row < n; row++) {
-      const children = firstParentChildren[row];
-      if (children.length > 0) {
-        let best = children[0];
-        for (const child of children) {
-          if (chainRank[child] < chainRank[best]) best = child;
-        }
-        chainColor[row] = chainColor[best];
-        chainRank[row] = chainRank[best];
-        continue;
-      }
-      const ref = bestHeadRef(commits[row].refs);
-      chainColor[row] = javaHashCode(ref ? ref.name : commits[row].hash);
-      chainRank[row] = ref ? layoutRank(ref) : 7;
-    }
+    const collapsed = options.collapsed;
+    const commits = collapsed ? allCommits.filter((commit) => !collapsed.hidden.has(graphCommitKey(commit))) : allCommits;
+    const n = commits.length;
+    const rowOf = collapsed ? new Map<string, number>() : allRowOf;
+    if (collapsed) commits.forEach((commit, row) => rowOf.set(graphCommitKey(commit), row));
+    // Layout indices come from the permanent graph too.
+    const layoutOf = (row: number) => colors.layout[allRowOf.get(graphCommitKey(commits[row]))!];
 
     // ── Visible elements per row.
     const isVisible = (edge: Edge, row: number) => {
@@ -138,7 +382,9 @@ export class GraphBuilder {
         { node: true },
         ...passing.slice(nodeIndex).map((edge): RowElement => ({ node: false, edge })),
       ];
-      const visible = all.filter((element) => element.node || isVisible(element.edge, row));
+      // PrintElementGeneratorImpl.getSortedVisibleElementsInRow
+      const visible = all.filter((element) => element.node || isVisible(element.edge, row))
+        .sort((a, b) => compareRowElements(a, b, row, layoutOf));
       const positions = new Map<number, number>();
       visible.forEach((element, position) => {
         if (element.node) nodePositions[row] = position;
@@ -149,13 +395,19 @@ export class GraphBuilder {
       incomingByRow[row] = incoming;
       rowEdges[row] = passing;
 
-      const outgoing = commit.parents.map((parent, index): Edge => {
+      // Edge ends are graphCommitKeys: the parent in the child's own repository.
+      const targets = [
+        ...commit.parents.map((parent) => parentKey(commit, parent)).filter((parent) => !collapsed?.hidden.has(parent))
+          .map((parent) => ({ parent, dotted: false })),
+        ...(collapsed?.dotted.get(graphCommitKey(commit)) ?? []).map((parent) => ({ parent, dotted: true })),
+      ];
+      const outgoing = targets.map(({ parent, dotted }): Edge => {
         const parentRow = rowOf.get(parent);
         const down = parentRow !== undefined && parentRow > row ? parentRow : Number.POSITIVE_INFINITY;
-        const color = index === 0
-          ? chainColor[row]
-          : parentRow !== undefined ? chainColor[parentRow] : javaHashCode(parent);
-        return { id: nextEdgeId++, up: row, down, color };
+        return {
+          id: nextEdgeId++, up: row, down, color: colorOfEdge(commit, parent), upHash: graphCommitKey(commit), downHash: parent,
+          ...(dotted ? { dotted } : {}),
+        };
       });
       outgoingByRow[row] = outgoing;
       active = [...passing.slice(0, nodeIndex), ...outgoing, ...passing.slice(nodeIndex)];
@@ -179,37 +431,44 @@ export class GraphBuilder {
         maxPosition = Math.max(maxPosition, line.from, (line.from + line.to) / 2);
       };
 
+      const style = (edge: Edge) => (edge.dotted
+        ? { color: edge.color, dotted: true, fragment: `${edge.upHash}>${edge.downHash}` }
+        : { color: edge.color });
       for (const edge of outgoingByRow[row]) {
         const to = positionIn(row + 1, edge);
-        if (to !== undefined) add({ from: node, to, dir: 1, color: edge.color });
-        else if (row === n - 1) add({ from: node, to: node, dir: 1, color: edge.color, terminal: true });
+        if (to !== undefined) add({ from: node, to, dir: 1, ...style(edge) });
+        else if (row === n - 1) add({ from: node, to: node, dir: 1, ...style(edge), terminal: true });
       }
       for (const edge of incomingByRow[row]) {
         const to = positionIn(row - 1, edge);
-        if (to !== undefined) add({ from: node, to, dir: -1, color: edge.color });
+        if (to !== undefined) add({ from: node, to, dir: -1, ...style(edge) });
       }
       for (const edge of rowEdges[row]) {
         if (!isVisible(edge, row)) continue;
         const from = edgePositions[row].get(edge.id)!;
         const arrow = arrowType(edge, row);
         const down = positionIn(row + 1, edge);
-        if (down !== undefined) add({ from, to: down, dir: 1, color: edge.color, arrow: arrow === 1 || undefined });
-        else if (arrow === 1) add({ from, to: from, dir: 1, color: edge.color, terminal: true, arrow: true });
-        else if (row === n - 1) add({ from, to: from, dir: 1, color: edge.color, terminal: true });
+        // An arrow jumps to the other end of its edge (GraphAnswer.getCommitToJump).
+        const jumpDown = arrow === 1 ? { jump: edge.downHash } : {};
+        const jumpUp = arrow === -1 ? { jump: edge.upHash } : {};
+        if (down !== undefined) add({ from, to: down, dir: 1, ...style(edge), arrow: arrow === 1 || undefined, ...jumpDown });
+        else if (arrow === 1) add({ from, to: from, dir: 1, ...style(edge), terminal: true, arrow: true, ...jumpDown });
+        else if (row === n - 1) add({ from, to: from, dir: 1, ...style(edge), terminal: true });
         const up = positionIn(row - 1, edge);
-        if (up !== undefined) add({ from, to: up, dir: -1, color: edge.color, arrow: arrow === -1 || undefined });
-        else if (arrow === -1) add({ from, to: from, dir: -1, color: edge.color, terminal: true, arrow: true });
+        if (up !== undefined) add({ from, to: up, dir: -1, ...style(edge), arrow: arrow === -1 || undefined, ...jumpUp });
+        else if (arrow === -1) add({ from, to: from, dir: -1, ...style(edge), terminal: true, arrow: true, ...jumpUp });
       }
 
+      const color = colorOfRow(commits[row]);
       const graphRow: GraphRow = {
         node,
-        color: chainColor[row],
+        color,
         width: Math.max(maxPosition + 1, recommendedWidth),
         lines,
       };
       commits[row].graphRow = graphRow;
       commits[row].graphLane = node;
-      commits[row].graphColor = chainColor[row];
+      commits[row].graphColor = color;
     }
 
     return commits;

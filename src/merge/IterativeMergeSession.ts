@@ -6,6 +6,7 @@
  */
 import { MergeConflictModel, SIDE_LEFT, SIDE_RIGHT, type FileConflictType, type MergeModelSnapshot, type Side } from "./MergeModel";
 import type { ComparisonPolicy } from "./mergeDiffAdapter";
+import { encodeTextSync, hasMixedLineSeparators, LosslessContentError, verbatim, type FaithfulBytes } from "../git/contentFidelity";
 
 /** A conflicted file's versions, decoded for the text merge. */
 export interface MergeFileContents {
@@ -20,6 +21,11 @@ export interface MergeFileContents {
   bom: boolean;
   /** latin1 for content that is not valid UTF-8: every byte survives the round trip. */
   encoding: "utf8" | "latin1";
+  /**
+   * A version separates its lines in more than one way ("\r\n" and "\n", a lone "\r"): the merged
+   * text has one separator, so it cannot be written without changing lines nobody edited.
+   */
+  mixedLineSeparators?: boolean;
   /** The original bytes of yours and theirs (null: deleted), written when a side is accepted as a whole. */
   raw: [Buffer | null, Buffer | null];
 }
@@ -29,7 +35,7 @@ export interface MergeSessionBackend {
   /** MergeSessionEx.acceptFilesRevisions + markFilesProcessed: checkout a side and mark the files resolved. */
   acceptSide(paths: string[], side: Side): Promise<void>;
   /** markConflictResolved with the merged text, or a deletion (null). */
-  writeResolved(path: string, content: Buffer | null): Promise<void>;
+  writeResolved(path: string, content: FaithfulBytes | null): Promise<void>;
 }
 
 /** MergeSession.Resolution: how a file was resolved. */
@@ -57,7 +63,16 @@ interface FileEntry {
   model: MergeConflictModel | null;
 }
 
-export function encodeMergeResult(text: string, contents: Pick<MergeFileContents, "lineSeparator" | "bom"> & { encoding?: MergeFileContents["encoding"] }): Buffer {
+export function encodeMergeResult(
+  text: string,
+  contents: Pick<MergeFileContents, "lineSeparator" | "bom"> & { encoding?: MergeFileContents["encoding"]; mixedLineSeparators?: boolean },
+): FaithfulBytes {
+  if (contents.mixedLineSeparators) {
+    throw new LosslessContentError(
+      "The versions of this file separate their lines in more than one way: writing the merged text would change the line separators of lines nobody edited. " +
+        "Accept one side, or resolve the conflict in an editor.",
+    );
+  }
   const body = contents.lineSeparator === "\r\n" ? text.replace(/\n/g, "\r\n") : text;
   const encoding = contents.encoding ?? "utf8";
   // Content that is not UTF-8 is kept byte for byte (latin1); a character
@@ -68,7 +83,7 @@ export function encodeMergeResult(text: string, contents: Pick<MergeFileContents
         "Remove them, or accept one side and edit the file afterwards.",
     );
   }
-  return Buffer.from((contents.bom && encoding === "utf8" ? "﻿" : "") + body, encoding);
+  return encodeTextSync(body, encoding, contents.bom && encoding === "utf8" ? Uint8Array.from([0xef, 0xbb, 0xbf]) : new Uint8Array(0), "The result");
 }
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
@@ -101,6 +116,7 @@ export function decodeMergeContents(
   const crlf = (sample.match(/\r\n/g) ?? []).length;
   const lf = (sample.match(/\n/g) ?? []).length;
   const lineSeparator = crlf > 0 && crlf * 2 >= lf ? "\r\n" : "\n";
+  const mixedLineSeparators = buffers.some((buffer) => buffer !== null && hasMixedLineSeparators(buffer.toString(encoding)));
   const decode = (buffer: Buffer | null) => {
     let text = (buffer ?? Buffer.alloc(0)).toString(encoding);
     if (encoding === "utf8" && text.charCodeAt(0) === 0xfeff) text = text.slice(1);
@@ -114,6 +130,7 @@ export function decodeMergeContents(
     lineSeparator,
     bom,
     encoding,
+    ...(mixedLineSeparators ? { mixedLineSeparators } : {}),
     raw: [versions.yours, versions.theirs],
   };
 }
@@ -376,7 +393,8 @@ export class IterativeMergeSession {
     // A side accepted as a whole (and not edited since) is written as it is in
     // Git; markConflictResolved removes the file when that side deleted it.
     if (side !== null) {
-      await this._backend.writeResolved(path, entry.contents.raw[side]);
+      const raw = entry.contents.raw[side];
+      await this._backend.writeResolved(path, raw === null ? null : verbatim(raw));
       return;
     }
     await this._backend.writeResolved(path, encodeMergeResult(model.output.text, entry.contents));

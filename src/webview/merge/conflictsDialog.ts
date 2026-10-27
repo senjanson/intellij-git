@@ -2,8 +2,10 @@
  * The Conflicts dialog in IntelliJ's iterative flow
  * (MultipleFileMergeDialog + IterativeMergeFlowDelegate).
  */
+import { fileTypeCodicon } from "../shared/fileIcons";
 import type { ConflictsDialogFile, ConflictsDialogState } from "../../merge/protocol";
 import { closePopup, escapeHtml, post, showPopup } from "./common";
+import { descriptionHtml } from "./titles";
 
 let state: ConflictsDialogState | null = null;
 let selected = new Set<string>();
@@ -101,7 +103,7 @@ function render(): void {
 
   root.innerHTML = `
     <div class="cd-dialog">
-      <div class="cd-description${reviewed ? " cd-description-success" : ""}">${reviewed ? '<span class="codicon codicon-pass-filled"></span>All conflicts have been resolved' : escapeHtml(current.description)}</div>
+      <div class="cd-description${reviewed ? " cd-description-success" : ""}">${reviewed ? '<span class="codicon codicon-pass-filled"></span>All conflicts have been resolved' : `<span>${descriptionHtml(current.description)}</span>`}</div>
       <div class="cd-toolbar">
         <button class="ig-button cd-resolve-auto" type="button" ${resolveEnabled && !current.resolvingConflicts ? "" : "disabled"}
           title="${current.resolvingConflicts ? "" : resolveEnabled ? "Apply all non-conflicting changes and resolve simple conflicts (ones that can be resolved through static analysis) across all files" : "There are no simple conflicts to resolve"}">
@@ -175,7 +177,7 @@ function renderRow(row: Row): string {
   const side = (column: "yours" | "theirs", value: string) =>
     `<span class="cd-col-side"><span class="cd-side-label">${escapeHtml(value)}</span>${file.resolved ? "" : `<button class="cd-inline-accept" data-side="${column}" type="button" tabindex="-1">Accept</button>`}</span>`;
   return `<div class="cd-row cd-file" role="row" data-path="${escapeHtml(file.path)}" title="${escapeHtml(changesTooltip(file))}" ${indent}>
-      <span class="cd-col-name"><span class="codicon codicon-${file.binary ? "file-binary" : "file"}"></span><span class="cd-name">${escapeHtml(name)}</span>${badge}${dir && !grouped ? `<span class="cd-dir-hint">${escapeHtml(dir)}</span>` : ""}</span>
+      <span class="cd-col-name"><span class="codicon codicon-${file.binary ? "file-binary" : fileTypeCodicon(name)}"></span><span class="cd-name">${escapeHtml(name)}</span>${badge}${dir && !grouped ? `<span class="cd-dir-hint">${escapeHtml(dir)}</span>` : ""}</span>
       ${side("yours", file.yours)}${side("theirs", file.theirs)}
     </div>`;
 }

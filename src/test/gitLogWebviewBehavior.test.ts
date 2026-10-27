@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import * as compareFilterModule from "../webview/git-log/compareFilter";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { runInNewContext } from "node:vm";
@@ -15,7 +16,11 @@ const script = ts.transpileModule(
     globalThis.testApi = {
       state, selectCommit, openCommitFirstDiff, showDangerConfirmDialog, debounce,
       rebaseMessageTargets, showInteractiveRebaseDialog,
+      buildCommitRefOperationItems, showFileContextMenu, affectedChanges, showLogTabActions,
+      commitLegendHtml, renderInclusionTree, commitDialogGrouping, showAutosquashRollbackDialog,
+      lastMenu: () => globalThis.lastMenu,
     };
+    showContextMenu = (_x, _y, items) => { globalThis.lastMenu = items; };
   `,
   { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS } },
 ).outputText;
@@ -74,6 +79,7 @@ function harness() {
     exports: {}, document, HTMLElement: Element, Event,
     require: (name: string) => {
       if (name === "../../git/GraphBuilder") return { GraphBuilder };
+      if (name === "./compareFilter") return compareFilterModule;
       throw new Error(`Unexpected runtime dependency: ${name}`);
     },
     window: { addEventListener: (type: string, cb: (e: any) => void) => windowListeners.set(type, cb) },
@@ -215,6 +221,17 @@ describe("Git Log webview behavior", () => {
     }));
   });
 
+  it("Push dialog changes side has the PushLogChangesBrowser toolbar; one repository has no root handle", () => {
+    const h = harness();
+    h.message({ type: "push-preview-loaded", remote: "origin", branch: "main", remoteBranch: "main", upstream: "origin/main", commits: [] });
+    const dialog = h.document.body.children.at(-1).innerHTML;
+    const tools = [...dialog.matchAll(/data-push-tool="(\w+)"/g)].map((match: RegExpMatchArray) => match[1]);
+    expect(tools).toEqual(["diff", "options", "edit", "details", "expand", "collapse"]);
+    expect(dialog).toContain('class="push-details" hidden');
+    // PushLog: setShowsRootHandles(root.getChildCount() > 1)
+    expect(h.elements.get("push-branch-row").innerHTML).not.toContain("push-expander");
+  });
+
   it("shows the branch the push updates, not the upstream of a fork setup", () => {
     const h = harness();
     h.message({
@@ -226,6 +243,36 @@ describe("Git Log webview behavior", () => {
     expect(target).toContain(">fork</button>");
     expect(target).toContain('id="push-target" tabindex="0" role="button" title="Edit target branch">main<');
     expect(target).not.toContain("origin");
+  });
+
+  it("a fresh repository shows 'main → Empty repository' and cannot push (GitPushTargetPanel)", () => {
+    const h = harness();
+    h.message({ type: "push-preview-loaded", remote: "", branch: "main", remoteBranch: "main", commits: [], emptyRepository: true });
+    const row = h.elements.get("push-branch-row").innerHTML;
+    expect(row).toContain('<span class="push-source">main</span>');
+    expect(row).toContain('<span class="push-error">Empty repository</span>');
+    const dialog = h.document.body.children.at(-1);
+    expect(dialog.innerHTML).toContain('id="btn-exec-push" disabled>Push');
+    expect(dialog.innerHTML).not.toContain("No commits to push");
+    h.elements.get("btn-exec-push").click();
+    expect(h.postMessage).not.toHaveBeenCalledWith(expect.objectContaining({ type: "execute-push" }));
+  });
+
+  it("a detached HEAD pushes its short hash to origin : detached (GitPushSource.DetachedHead)", () => {
+    const h = harness();
+    const hash = "6357ccc1aaaabbbbccccddddeeeeffff00001111";
+    h.message({
+      type: "push-preview-loaded", remote: "origin", branch: "6357ccc1", remoteBranch: "detached",
+      commits: [], upToHash: hash, detached: true,
+    });
+    const row = h.elements.get("push-branch-row").innerHTML;
+    expect(row).toContain('<span class="push-source">6357ccc1</span>');
+    expect(row).toContain(">detached<");
+    expect(row).toContain("New");
+    h.elements.get("btn-exec-push").click();
+    expect(h.postMessage).toHaveBeenCalledWith(expect.objectContaining({
+      type: "execute-push", remote: "origin", branch: "6357ccc1", upToHash: hash, targetBranch: "detached", setUpstream: false,
+    }));
   });
 
   it("keeps the amend! message as fixup -C in the rebase dialog", () => {
@@ -251,5 +298,119 @@ describe("Git Log webview behavior", () => {
         { action: "squash", hash: "cccc3333", message: undefined },
       ],
     }));
+  });
+
+  it("Tag 'x' has only Merge and Delete; branches are ordered like labelsOrderComparator (B6 LA-15, LA-19)", () => {
+    const h = harness();
+    h.state.currentBranch = "main";
+    const items = h.buildCommitRefOperationItems({
+      ...commit("aaaa"),
+      refs: [
+        { name: "origin/feature", type: "remote", remote: "origin" },
+        { name: "feature", type: "local" },
+        { name: "v1.0", type: "tag" },
+      ],
+    });
+    expect(items.map((item: any) => item.label)).toEqual(["Branch 'feature'", "Branch 'origin/feature'", "Tag 'v1.0'"]);
+    expect(items[2].items.map((item: any) => item.label)).toEqual(["Merge 'v1.0' into 'main'", "Delete"]);
+  });
+
+  it("Log 标签下拉：Open New Git Log Editor Tab、Show History for <文件>、Show VCS Console Tab | Settings（Vcs.Log.ToolWindow.TabActions.DropDown）", () => {
+    const h = harness();
+    h.state.consoleTabOpen = false;
+    h.showLogTabActions({ x: 0, y: 0 }, "calc.ts");
+    let items = h.lastMenu();
+    expect(items.map((item: any) => item.kind === "separator" ? "---" : item.label)).toEqual([
+      "Open New Git Log Editor Tab", "Show History for calc.ts", "Show VCS Console Tab", "---", "Settings",
+    ]);
+    items[0].action();
+    expect(h.postMessage).toHaveBeenCalledWith({ type: "open-log-editor-tab" });
+    items[1].action();
+    expect(h.postMessage).toHaveBeenCalledWith({ type: "show-active-file-history" });
+    h.state.consoleTabOpen = true;
+    h.showLogTabActions({ x: 0, y: 0 });
+    items = h.lastMenu();
+    expect(items.map((item: any) => item.kind === "separator" ? "---" : item.label)).toEqual(["Open New Git Log Editor Tab", "---", "Settings"]);
+  });
+
+  it("详情区文件菜单最后一项是 Show Changes to Parents，普通提交也显示（BooleanPropertyToggleAction 只看 Log 属性）", () => {
+    const h = harness();
+    h.state.commits = [commit("aaaa", ["pppp"])];
+    h.showFileContextMenu({ clientX: 0, clientY: 0 }, "aaaa", "a.txt", undefined, "modified", { paths: ["a.txt"], total: 1, singleCommit: true });
+    const labels = h.lastMenu().map((item: any) => item.label);
+    expect(labels.at(-1)).toBe("Show Changes to Parents");
+    h.state.fileHistoryMode = true;
+    h.showFileContextMenu({ clientX: 0, clientY: 0 }, "aaaa", "a.txt", undefined, "modified", { paths: ["a.txt"], total: 1, singleCommit: true });
+    expect(h.lastMenu().map((item: any) => item.label)).not.toContain("Show Changes to Parents");
+  });
+
+  it("Extract / Drop Selected Changes take the selection and need some unselected change (B6)", () => {
+    const h = harness();
+    const target = commit("aaaa", ["pppp"]);
+    h.state.commits = [target];
+    const menu = (paths: string[], total: number, singleCommit = true) => {
+      h.showFileContextMenu({ clientX: 0, clientY: 0 }, "aaaa", paths[0], undefined, "modified", { paths, total, singleCommit });
+      return h.lastMenu();
+    };
+    const find = (items: any[], label: string) => items.find((item: any) => item.label === label);
+    let items = menu(["a.txt", "b.txt"], 3);
+    expect(items.map((item: any) => item.label).slice(7, 11)).toEqual([
+      "Revert Selected Changes", "Cherry-Pick Selected Changes",
+      "Extract Selected Changes to Separate Commit…", "Drop Selected Changes",
+    ]);
+    expect(find(items, "Extract Selected Changes to Separate Commit…").disabled).toBe(false);
+    expect(find(items, "History Up to Here").disabled).toBe(true);
+    find(items, "Drop Selected Changes").action();
+    expect(h.postMessage).toHaveBeenCalledWith({ type: "drop-selected-changes", hash: "aaaa", filePaths: ["a.txt", "b.txt"] });
+    find(items, "Cherry-Pick Selected Changes").action();
+    expect(h.postMessage).toHaveBeenCalledWith({ type: "apply-selected-changes", hash: "aaaa", filePaths: ["a.txt", "b.txt"], reverse: false });
+
+    items = menu(["a.txt", "b.txt", "c.txt"], 3);
+    expect(find(items, "Extract Selected Changes to Separate Commit…")).toMatchObject({
+      disabled: true, description: "Unable to extract all changes from the commit",
+    });
+    expect(find(items, "Drop Selected Changes")).toMatchObject({ disabled: true, description: "Unable to drop all changes from the commit" });
+    expect(find(menu(["a.txt"], 3, false), "Drop Selected Changes")).toBeUndefined();
+  });
+
+  it("Show Only Affected Changes keeps the changes under the Paths filter (B6)", () => {
+    const h = harness();
+    const files = [{ path: "src/a.ts" }, { path: "src/ab.ts" }, { path: "docs/x.md", oldPath: "src/x.md" }, { path: "other.txt" }];
+    expect(h.affectedChanges(files, ["src/a.ts", "docs/"]).map((file: any) => file.path)).toEqual(["src/a.ts", "docs/x.md"]);
+    expect(h.affectedChanges(files, ["src"]).map((file: any) => file.path)).toEqual(["src/a.ts", "src/ab.ts", "docs/x.md"]);
+  });
+});
+
+describe("C17 RollbackChangesDialog over the Commit Changes dialog", () => {
+  const change = (path: string, status: string) => ({ path, status });
+  const changes = [change("src/new.ts", "added"), change("src/util.ts", "modified"), change("a.txt", "modified"), change("gone.txt", "deleted"), change("u.txt", "untracked")];
+
+  it("CommitLegendComponent: N added (new+unversioned), N modified, N deleted in FileStatus colors", () => {
+    const h = harness();
+    expect(h.commitLegendHtml(changes, new Set(["src/util.ts"]))).toBe('<span class="ac-legend-modified">1 modified</span>');
+    expect(h.commitLegendHtml(changes, new Set(changes.map((c) => c.path)))).toBe(
+      '<span class="ac-legend-added">1+1 added</span> <span class="ac-legend-modified">2 modified</span> <span class="ac-legend-deleted">1 deleted</span>');
+    expect(h.commitLegendHtml(changes, new Set(["u.txt"]))).toBe('<span class="ac-legend-added">1 added</span>');
+    expect(h.commitLegendHtml(changes, new Set())).toBe("");
+  });
+
+  it("the tree groups by Module and Directory with three-state group checkboxes over their files", () => {
+    const h = harness();
+    const tree = h.document.createElement("div");
+    h.renderInclusionTree(tree, changes.slice(0, 3), new Set(["src/util.ts"]), "c17", { onInclusion: () => {} });
+    const html: string = tree.innerHTML;
+    const groups = [...html.matchAll(/class="ac-check-group" data-paths="([^"]*)"/g)].map((m) => m[1].replace(/&quot;/g, '"'));
+    expect(groups).toEqual(['["src/new.ts","src/util.ts","a.txt"]', '["src/new.ts","src/util.ts"]']);
+    const files = [...html.matchAll(/class="ac-check" data-path="([^"]*)"( checked)?/g)].map((m) => m[1] + (m[2] ? "[x]" : "[ ]"));
+    expect(files).toEqual(["src/new.ts[ ]", "src/util.ts[x]", "a.txt[ ]"]);
+    expect(html).toContain("c17</span>");
+    expect(html).toContain("3 files");
+    h.commitDialogGrouping.directory = false;
+    h.renderInclusionTree(tree, changes.slice(0, 3), new Set(), "c17", { onInclusion: () => {} });
+    expect(tree.innerHTML).not.toContain("codicon-folder\"");
+    expect(tree.innerHTML).toContain('<span class="file-dir-hint">src</span>');
+    h.commitDialogGrouping.module = false;
+    h.renderInclusionTree(tree, changes.slice(0, 3), new Set(), "c17", { onInclusion: () => {} });
+    expect(tree.innerHTML).not.toContain("ac-group");
   });
 });

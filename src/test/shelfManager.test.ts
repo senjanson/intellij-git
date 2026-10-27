@@ -256,6 +256,7 @@ describe("ShelfManager", () => {
 
   it("有效 JSON 但错误结构的条目被隔离，不影响列表", () => {
     const shelfDir = path.join(workspaceRoot, ".git", "intellij-git", "shelf");
+    fs.mkdirSync(shelfDir, { recursive: true });
     fs.writeFileSync(path.join(shelfDir, "bad.json"), "null");
     expect(manager.getEntries()).toEqual([]);
     expect(manager.getEntry("bad")).toBeNull();
@@ -296,14 +297,105 @@ describe("ShelfManager", () => {
     );
   });
 
-  it("unshelve deleteAfter=true 后条目被删除", async () => {
+  it("unshelve removeFromShelf=true 后条目变为 Already Unshelved（recycled），不删除", async () => {
     gitService.getStatus.mockResolvedValue({
       staged: [],
       unstaged: [{ path: "del.ts", status: "modified", staged: false } as FileChange],
     });
     const entry = await manager.shelveFiles(["del.ts"], "Delete Me");
     await manager.unshelve(entry.id, true);
+    const entries = manager.getEntries();
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({ id: entry.id, recycled: true });
+  });
+
+  it("只 unshelve 部分文件并移除：剩余文件留在原条目，已应用的进 recycled 副本", async () => {
+    gitService.getStatus.mockResolvedValue({
+      staged: [],
+      unstaged: [
+        { path: "a.ts", status: "modified", staged: false } as FileChange,
+        { path: "b.ts", status: "modified", staged: false } as FileChange,
+      ],
+    });
+    const entry = await manager.shelveFiles(["a.ts", "b.ts"], "Two");
+    gitService.git.mockClear();
+    await manager.unshelve(entry.id, true, ["a.ts"]);
+    const applyCalls = gitService.git.mock.calls.filter((call: string[][]) => call[0][0] === "apply" && call[0][1] !== "--check");
+    expect(applyCalls).toHaveLength(1);
+    const original = manager.getEntry(entry.id)!;
+    expect(Object.keys(original.patches)).toEqual(["b.ts"]);
+    expect(original.files.map((file) => file.path)).toEqual(["b.ts"]);
+    expect(original.recycled).toBeFalsy();
+    const copy = manager.getEntries().find((candidate) => candidate.id !== entry.id)!;
+    expect(copy).toMatchObject({ name: "Two", recycled: true });
+    expect(Object.keys(copy.patches)).toEqual(["a.ts"]);
+  });
+
+  it("只 unshelve 部分文件但不移除（Unshelve）时条目不变", async () => {
+    gitService.getStatus.mockResolvedValue({
+      staged: [],
+      unstaged: [
+        { path: "a.ts", status: "modified", staged: false } as FileChange,
+        { path: "b.ts", status: "modified", staged: false } as FileChange,
+      ],
+    });
+    const entry = await manager.shelveFiles(["a.ts", "b.ts"], "Two");
+    await manager.unshelve(entry.id, false, ["b.ts"]);
+    expect(manager.getEntries()).toHaveLength(1);
+    expect(Object.keys(manager.getEntry(entry.id)!.patches)).toEqual(["a.ts", "b.ts"]);
+  });
+
+  it("deleteShelf 先进 Recently Deleted，Restore/Undo 恢复，再删一次才彻底删除", async () => {
+    gitService.getStatus.mockResolvedValue({
+      staged: [],
+      unstaged: [{ path: "d.ts", status: "modified", staged: false } as FileChange],
+    });
+    const entry = await manager.shelveFiles(["d.ts"], "Delete");
+    const originalDate = manager.getEntry(entry.id)!.createdAt;
+    expect(manager.deleteShelf(entry.id)).toBe(originalDate);
+    expect(manager.getEntry(entry.id)).toMatchObject({ deleted: true });
+    manager.restoreEntry(entry.id, originalDate);
+    expect(manager.getEntry(entry.id)).toMatchObject({ deleted: false, createdAt: originalDate });
+    manager.deleteShelf(entry.id);
+    expect(manager.deleteShelf(entry.id)).toBeUndefined();
     expect(manager.getEntries()).toHaveLength(0);
+  });
+
+  it("Import Patches：每个补丁文件一个条目，名字取文件名（_ 换空格），非补丁文件报失败", async () => {
+    const patchFile = path.join(workspaceRoot, "my_fix.patch");
+    fs.writeFileSync(patchFile, [
+      "Index: src/a.ts",
+      "===================================================================",
+      "diff --git a/src/a.ts b/src/a.ts",
+      "--- a/src/a.ts\t(revision 1)",
+      "+++ b/src/a.ts\t(date 1)",
+      "@@ -1 +1 @@",
+      "-old",
+      "+new",
+      "diff --git a/n.txt b/n.txt",
+      "new file mode 100644",
+      "--- /dev/null",
+      "+++ b/n.txt",
+      "@@ -0,0 +1 @@",
+      "+hello",
+      "",
+    ].join("\n"));
+    const notPatch = path.join(workspaceRoot, "readme.txt");
+    fs.writeFileSync(notPatch, "hello");
+    const { imported, failed } = manager.importPatches([patchFile, notPatch]);
+    expect(failed).toEqual([notPatch]);
+    expect(imported).toHaveLength(1);
+    expect(imported[0].name).toBe("my fix");
+    expect(imported[0].files).toEqual([
+      { path: "src/a.ts", oldPath: undefined, status: "modified", staged: false },
+      { path: "n.txt", oldPath: undefined, status: "added", staged: false },
+    ]);
+    expect(manager.getEntries()).toHaveLength(1);
+    // The local file is the base of an imported patch without blob ids.
+    fs.mkdirSync(path.join(workspaceRoot, "src"));
+    fs.writeFileSync(path.join(workspaceRoot, "src/a.ts"), "old\n");
+    await expect(manager.getFileVersions(imported[0].id, "src/a.ts")).resolves.toEqual({ before: "old\n", after: "new\n" });
+    await expect(manager.getFileVersions(imported[0].id, "n.txt")).resolves.toEqual({ before: "", after: "hello\n" });
   });
 
   it("unshelve untracked 文件恢复文件内容", async () => {

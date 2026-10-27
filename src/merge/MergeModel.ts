@@ -201,6 +201,8 @@ export class MergeConflictModel {
   chosenSide: Side | null = null;
   /** The ignore policy of the last {@link rediff}. */
   policy: ComparisonPolicy = "DEFAULT";
+  /** A HEAD | Staged | Local diff (ThreeSideDiffColors.LEFT_TO_RIGHT): chunks are never conflicts. */
+  leftToRight = false;
   /** Set by a host replaying its undo history (MergeModelBase skips manual-edit handling then). */
   undoOrRedoInProgress = false;
 
@@ -232,7 +234,7 @@ export class MergeConflictModel {
 
   /** MergeConflictModel.rediff: diff the versions and reset the result to the base. */
   rediff(policy: ComparisonPolicy = "DEFAULT"): void {
-    const fragments = computeMergeFragments(this.contents, policy);
+    const fragments = computeMergeFragments(this.contents, policy, this.leftToRight);
     this.policy = policy;
     this._setChanges([]);
     this._trackingSuspended = true;
@@ -266,7 +268,7 @@ export class MergeConflictModel {
    */
   restoreSnapshot(snapshot: MergeModelSnapshot): void {
     const policy = snapshot.policy ?? "DEFAULT";
-    const changeCount = policy === this.policy ? this._changes.length : computeMergeFragments(this.contents, policy).length;
+    const changeCount = policy === this.policy ? this._changes.length : computeMergeFragments(this.contents, policy, this.leftToRight).length;
     if (snapshot.states.length !== changeCount || snapshot.states.some((state, index) => state.index !== index)) {
       throw new Error("The merge result does not match the conflicts of the file");
     }

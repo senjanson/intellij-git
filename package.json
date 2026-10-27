@@ -36,6 +36,11 @@
           "id": "intellij-git-panel",
           "title": "Git",
           "icon": "resources/icons/git-branch.svg"
+        },
+        {
+          "id": "intellij-git-repositories",
+          "title": "Repositories",
+          "icon": "resources/icons/git-branch.svg"
         }
       ]
     },
@@ -53,6 +58,33 @@
           "id": "intellijGit.gitLog",
           "name": "Log"
         }
+      ],
+      "intellij-git-repositories": [
+        {
+          "id": "intellijGit.repositoryBrowser",
+          "name": "Repository",
+          "when": "intellijGit.repositoryBrowserOpen"
+        },
+        {
+          "id": "intellijGit.repositoryBrowser2",
+          "name": "Repository",
+          "when": "intellijGit.repositoryBrowserOpen2"
+        },
+        {
+          "id": "intellijGit.repositoryBrowser3",
+          "name": "Repository",
+          "when": "intellijGit.repositoryBrowserOpen3"
+        },
+        {
+          "id": "intellijGit.repositoryBrowser4",
+          "name": "Repository",
+          "when": "intellijGit.repositoryBrowserOpen4"
+        },
+        {
+          "id": "intellijGit.repositoryBrowser5",
+          "name": "Repository",
+          "when": "intellijGit.repositoryBrowserOpen5"
+        }
       ]
     },
     "commands": [
@@ -69,6 +101,21 @@
         "icon": "$(git-branch)"
       },
       {
+        "command": "intellijGit.branchesPopup.toggleFavorite",
+        "title": "Branches Popup: Mark/Unmark As Favorite",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.branchesPopup.right",
+        "title": "Branches Popup: Open Selected",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.branchesPopup.left",
+        "title": "Branches Popup: Collapse or Back",
+        "category": "IntelliJ Git"
+      },
+      {
         "command": "intellijGit.commit",
         "title": "Commit…",
         "category": "IntelliJ Git",
@@ -82,7 +129,8 @@
       {
         "command": "intellijGit.toggleBlame",
         "title": "Annotate with Git Blame",
-        "category": "IntelliJ Git"
+        "category": "IntelliJ Git",
+        "enablement": "resourcePath not in intellijGit.unannotatableResources"
       },
       {
         "command": "intellijGit.showFileHistory",
@@ -146,6 +194,36 @@
       {
         "command": "intellijGit.completeMerge",
         "title": "Commit merge",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.commitAll.enable",
+        "title": "Commit All when Nothing Is Staged",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.stage.enable",
+        "title": "Staging Area",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.stage.enabled",
+        "title": "✓ Staging Area",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.stage.disable",
+        "title": "Changelists",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.stage.disabled",
+        "title": "✓ Changelists",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.commitAll.disable",
+        "title": "✓ Commit All when Nothing Is Staged",
         "category": "IntelliJ Git"
       },
       {
@@ -241,26 +319,6 @@
         "category": "IntelliJ Git"
       },
       {
-        "command": "intellijGit.bisectStart",
-        "title": "Bisect Start",
-        "category": "IntelliJ Git"
-      },
-      {
-        "command": "intellijGit.bisectGood",
-        "title": "Bisect Good",
-        "category": "IntelliJ Git"
-      },
-      {
-        "command": "intellijGit.bisectBad",
-        "title": "Bisect Bad",
-        "category": "IntelliJ Git"
-      },
-      {
-        "command": "intellijGit.bisectReset",
-        "title": "Bisect Reset",
-        "category": "IntelliJ Git"
-      },
-      {
         "command": "intellijGit.submoduleUpdate",
         "title": "Submodule Update (Init)",
         "category": "IntelliJ Git"
@@ -271,8 +329,74 @@
         "category": "IntelliJ Git"
       },
       {
+        "command": "intellijGit.stageAllTracked",
+        "title": "Stage All Tracked",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.copyCurrentBranchName",
+        "title": "Copy Branch Name",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.stagedShowLocal",
+        "title": "Show Local Version",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.stagedCompareHead",
+        "title": "Compare with HEAD Version",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.stagedCompareLocal",
+        "title": "Compare with Local Version",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.stagedCompareThree",
+        "title": "Compare HEAD, Staged and Local Versions",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.showShelf",
+        "title": "Show Shelf",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.saveToShelf",
+        "title": "Save to Shelf",
+        "category": "IntelliJ Git",
+        "enablement": "!config.intellijGit.enableStagingArea"
+      },
+      {
+        "command": "intellijGit.showStash",
+        "title": "Show Git Stash",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.refreshStashes",
+        "title": "Refresh Stashes",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.copyPathFromRepositoryRoot",
+        "title": "Copy Path From Repository Root",
+        "category": "IntelliJ Git"
+      },
+      {
         "command": "intellijGit.applyPatch",
         "title": "Apply Patch…",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.applyPatchFromClipboard",
+        "title": "Apply Patch from Clipboard…",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.createPatchFromLocalChanges",
+        "title": "Create Patch from Local Changes…",
         "category": "IntelliJ Git"
       },
       {
@@ -288,7 +412,8 @@
       {
         "command": "intellijGit.showDiffFromAnnotation",
         "title": "Show Diff",
-        "category": "IntelliJ Git"
+        "category": "IntelliJ Git",
+        "enablement": "editorLineNumber not in intellijGit.blameUnannotatedLines"
       },
       {
         "command": "intellijGit.copyRevisionNumber",
@@ -308,7 +433,8 @@
       {
         "command": "intellijGit.annotateRevision",
         "title": "Annotate Revision",
-        "category": "IntelliJ Git"
+        "category": "IntelliJ Git",
+        "enablement": "editorLineNumber not in intellijGit.blameUnannotatedLines"
       },
       {
         "command": "intellijGit.annotatePreviousRevision",
@@ -322,8 +448,9 @@
       },
       {
         "command": "intellijGit.compareWithSameVersion",
-        "title": "Compare with Same Repository Version",
-        "category": "IntelliJ Git"
+        "title": "Show Diff",
+        "category": "IntelliJ Git",
+        "enablement": "!explorerResourceIsFolder"
       },
       {
         "command": "intellijGit.compareWithRevision",
@@ -349,6 +476,468 @@
         "command": "intellijGit.showConsole",
         "title": "Show VCS Console Tab",
         "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.addToVcs",
+        "title": "Add",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.showCurrentRevision",
+        "title": "Show Current Revision",
+        "category": "IntelliJ Git",
+        "enablement": "!explorerResourceIsFolder"
+      },
+      {
+        "command": "intellijGit.rollbackFile",
+        "title": "Rollback…",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.rollbackChanges",
+        "title": "Rollback…",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.showStagedVersion",
+        "title": "Show Staged Version",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.compareWithStagedVersion",
+        "title": "Compare with Staged Version",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.commitFile",
+        "title": "Commit File…",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.commitDirectory",
+        "title": "Commit Directory…",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.compareThreeVersions",
+        "title": "Compare HEAD, Staged and Local Versions",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.createBranch",
+        "title": "New Branch…",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.ignore.gitignore",
+        "title": ".gitignore",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.ignore.exclude",
+        "title": ".git/info/exclude",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.revertResolved",
+        "title": "Revert Resolved",
+        "category": "IntelliJ Git",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "intellijGit.toggleBlame.checked",
+        "title": "✓ Annotate with Git Blame",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.ignoreWhitespaces.enable",
+        "title": "Ignore Whitespaces",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.ignoreWhitespaces.disable",
+        "title": "✓ Ignore Whitespaces",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.lineStatus.rollback",
+        "title": "Rollback",
+        "category": "IntelliJ Git",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "intellijGit.lineStatus.showDiff",
+        "title": "Show Diff",
+        "category": "IntelliJ Git",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "intellijGit.lineStatus.copy",
+        "title": "Copy",
+        "category": "IntelliJ Git",
+        "icon": "$(copy)"
+      },
+      {
+        "command": "intellijGit.lineStatus.stage",
+        "title": "Stage",
+        "category": "IntelliJ Git",
+        "icon": "$(add)"
+      },
+      {
+        "command": "intellijGit.lineStatus.unstage",
+        "title": "Unstage",
+        "category": "IntelliJ Git",
+        "icon": "$(remove)"
+      },
+      {
+        "command": "intellijGit.diff.stageSelected",
+        "title": "Stage",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.diff.revertSelected",
+        "title": "Revert",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.diff.unstageSelected",
+        "title": "Unstage",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.diff.appendToStaged",
+        "title": "Append to the Left",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.diff.appendToLocal",
+        "title": "Append to the Right",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.diff.appendHeadToStaged",
+        "title": "Append",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.rollbackLines",
+        "title": "Rollback Lines",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.resolveFileConflicts",
+        "title": "Resolve conflicts…",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.log.manageRemotes",
+        "title": "Manage Remotes…",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.log.newBranch",
+        "title": "New Branch…",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.log.saveFilter",
+        "title": "Save Current Filter…",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.log.loadFilter",
+        "title": "Load Saved Filter…",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.log.clearFilters",
+        "title": "Clear All Filters",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.log.stashes",
+        "title": "Stashes…",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.log.worktrees",
+        "title": "Worktrees…",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.log.submodules",
+        "title": "Submodules…",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.log.gpgSigning",
+        "title": "GPG Signing…",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.repositoryBrowser.compareWithLocal",
+        "title": "Compare with Local",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.repositoryBrowser.close",
+        "title": "Close",
+        "icon": "$(close)",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.repositoryBrowser.close2",
+        "title": "Close",
+        "icon": "$(close)",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.repositoryBrowser.close3",
+        "title": "Close",
+        "icon": "$(close)",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.repositoryBrowser.close4",
+        "title": "Close",
+        "icon": "$(close)",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.repositoryBrowser.close5",
+        "title": "Close",
+        "icon": "$(close)",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.view.revision",
+        "title": "Revision",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.view.revision.checked",
+        "title": "✓ Revision",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.view.date",
+        "title": "Date",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.view.date.checked",
+        "title": "✓ Date",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.view.author",
+        "title": "Author",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.view.author.checked",
+        "title": "✓ Author",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.view.commitNumber",
+        "title": "Commit number",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.view.commitNumber.checked",
+        "title": "✓ Commit number",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.view.showDiffOnHover",
+        "title": "Show Diff On Hover",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.view.showDiffOnHover.checked",
+        "title": "✓ Show Diff On Hover",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.colors.author",
+        "title": "Author",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.colors.author.checked",
+        "title": "✓ Author",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.colors.order",
+        "title": "Order",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.colors.order.checked",
+        "title": "✓ Order",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.colors.hide",
+        "title": "Hide",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.colors.hide.checked",
+        "title": "✓ Hide",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.names.initials",
+        "title": "Initials",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.names.initials.checked",
+        "title": "✓ Initials",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.names.lastname",
+        "title": "Last Name",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.names.lastname.checked",
+        "title": "✓ Last Name",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.names.firstname",
+        "title": "First Name",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.names.firstname.checked",
+        "title": "✓ First Name",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.names.full",
+        "title": "Full Name",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.names.full.checked",
+        "title": "✓ Full Name",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.names.email",
+        "title": "Email",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.names.email.checked",
+        "title": "✓ Email",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.options.detectWithinFile",
+        "title": "Detect Movements Within File",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.options.detectWithinFile.checked",
+        "title": "✓ Detect Movements Within File",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.options.detectAcrossFiles",
+        "title": "Detect Movements Across Files",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.options.detectAcrossFiles.checked",
+        "title": "✓ Detect Movements Across Files",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.options.showCommitTimestamp",
+        "title": "Show Commit Timestamp",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotate.options.showCommitTimestamp.checked",
+        "title": "✓ Show Commit Timestamp",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.annotatedLineOperations",
+        "title": "Annotated Line Operations",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.showAffectedFilesFromAnnotation",
+        "title": "Show Affected Files",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.changeUnderCaret",
+        "title": "Change Under Caret",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.nextChangeMarker",
+        "title": "Next Change",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.previousChangeMarker",
+        "title": "Previous Change",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.showDiffForLines",
+        "title": "Show Diff for Lines",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.commit.doubleClick.diff",
+        "title": "Diff",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.commit.doubleClick.diff.checked",
+        "title": "✓ Diff",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.commit.doubleClick.source",
+        "title": "Source",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.commit.doubleClick.source.checked",
+        "title": "✓ Source",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.openExternalLog",
+        "title": "Open External Git Repository Log…",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.log.openInEditor",
+        "title": "Open New Git Log Editor Tab",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.log.settings",
+        "title": "VCS Log Settings",
+        "category": "IntelliJ Git"
+      },
+      {
+        "command": "intellijGit.moveLinesToChangelist",
+        "title": "Move Lines to Another Changelist…",
+        "category": "IntelliJ Git"
       }
     ],
     "submenus": [
@@ -357,14 +946,70 @@
         "label": "Git"
       },
       {
+        "id": "intellijGit.configureLocalChanges",
+        "label": "Configure Local Changes"
+      },
+      {
+        "id": "intellijGit.stagedFileMenu",
+        "label": "Git"
+      },
+      {
         "id": "intellijGit.annotationViewMenu",
         "label": "View"
+      },
+      {
+        "id": "intellijGit.annotationOptionsMenu",
+        "label": "Options"
+      },
+      {
+        "id": "intellijGit.annotationColorsMenu",
+        "label": "Colors"
+      },
+      {
+        "id": "intellijGit.annotationNamesMenu",
+        "label": "Names"
+      },
+      {
+        "id": "intellijGit.ignoreMenu",
+        "label": "Add to .gitignore"
+      },
+      {
+        "id": "intellijGit.showOnDoubleClickMenu",
+        "label": "Show on Double-Click"
       }
     ],
     "menus": {
       "commandPalette": [
         {
+          "command": "intellijGit.stagedShowLocal",
+          "when": "intellijGit.stagedVersionEditor"
+        },
+        {
+          "command": "intellijGit.stagedCompareHead",
+          "when": "intellijGit.stagedVersionEditor"
+        },
+        {
+          "command": "intellijGit.stagedCompareLocal",
+          "when": "intellijGit.stagedVersionEditor"
+        },
+        {
+          "command": "intellijGit.stagedCompareThree",
+          "when": "intellijGit.stagedVersionEditor"
+        },
+        {
           "command": "intellijGit.openCommitInLog",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.branchesPopup.toggleFavorite",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.branchesPopup.right",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.branchesPopup.left",
           "when": "false"
         },
         {
@@ -465,7 +1110,7 @@
         },
         {
           "command": "intellijGit.shelveChanges",
-          "when": "workspaceFolderCount > 0"
+          "when": "workspaceFolderCount > 0 && !config.intellijGit.enableStagingArea"
         },
         {
           "command": "intellijGit.unshelveChanges",
@@ -536,22 +1181,6 @@
           "when": "workspaceFolderCount > 0"
         },
         {
-          "command": "intellijGit.bisectStart",
-          "when": "workspaceFolderCount > 0"
-        },
-        {
-          "command": "intellijGit.bisectGood",
-          "when": "workspaceFolderCount > 0"
-        },
-        {
-          "command": "intellijGit.bisectBad",
-          "when": "workspaceFolderCount > 0"
-        },
-        {
-          "command": "intellijGit.bisectReset",
-          "when": "workspaceFolderCount > 0"
-        },
-        {
           "command": "intellijGit.submoduleUpdate",
           "when": "workspaceFolderCount > 0"
         },
@@ -560,7 +1189,23 @@
           "when": "workspaceFolderCount > 0"
         },
         {
+          "command": "intellijGit.stageAllTracked",
+          "when": "workspaceFolderCount > 0"
+        },
+        {
+          "command": "intellijGit.copyCurrentBranchName",
+          "when": "workspaceFolderCount > 0"
+        },
+        {
           "command": "intellijGit.applyPatch",
+          "when": "workspaceFolderCount > 0"
+        },
+        {
+          "command": "intellijGit.applyPatchFromClipboard",
+          "when": "workspaceFolderCount > 0"
+        },
+        {
+          "command": "intellijGit.createPatchFromLocalChanges",
           "when": "workspaceFolderCount > 0"
         },
         {
@@ -586,13 +1231,456 @@
         {
           "command": "intellijGit.revertAbort",
           "when": "intellijGit.repoState == 'revert'"
+        },
+        {
+          "command": "intellijGit.commitAll.enable",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.commitAll.disable",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.stage.enabled",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.stage.disabled",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.addToVcs",
+          "when": "workspaceFolderCount > 0"
+        },
+        {
+          "command": "intellijGit.showCurrentRevision",
+          "when": "workspaceFolderCount > 0"
+        },
+        {
+          "command": "intellijGit.rollbackFile",
+          "when": "workspaceFolderCount > 0"
+        },
+        {
+          "command": "intellijGit.rollbackChanges",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.showStagedVersion",
+          "when": "workspaceFolderCount > 0"
+        },
+        {
+          "command": "intellijGit.compareWithStagedVersion",
+          "when": "workspaceFolderCount > 0"
+        },
+        {
+          "command": "intellijGit.compareThreeVersions",
+          "when": "workspaceFolderCount > 0"
+        },
+        {
+          "command": "intellijGit.createBranch",
+          "when": "workspaceFolderCount > 0"
+        },
+        {
+          "command": "intellijGit.toggleBlame.checked",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.ignoreWhitespaces.enable",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.ignoreWhitespaces.disable",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.lineStatus.rollback",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.lineStatus.showDiff",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.lineStatus.copy",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.lineStatus.stage",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.lineStatus.unstage",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.rollbackLines",
+          "when": "intellijGit.lineStatusMarkers && resourceScheme == file"
+        },
+        {
+          "command": "intellijGit.resolveFileConflicts",
+          "when": "resourcePath in intellijGit.conflictedResources"
+        },
+        {
+          "command": "intellijGit.log.manageRemotes",
+          "when": "workspaceFolderCount > 0"
+        },
+        {
+          "command": "intellijGit.log.newBranch",
+          "when": "workspaceFolderCount > 0"
+        },
+        {
+          "command": "intellijGit.log.saveFilter",
+          "when": "workspaceFolderCount > 0"
+        },
+        {
+          "command": "intellijGit.log.loadFilter",
+          "when": "workspaceFolderCount > 0"
+        },
+        {
+          "command": "intellijGit.log.clearFilters",
+          "when": "workspaceFolderCount > 0"
+        },
+        {
+          "command": "intellijGit.log.stashes",
+          "when": "workspaceFolderCount > 0"
+        },
+        {
+          "command": "intellijGit.log.worktrees",
+          "when": "workspaceFolderCount > 0"
+        },
+        {
+          "command": "intellijGit.log.submodules",
+          "when": "workspaceFolderCount > 0"
+        },
+        {
+          "command": "intellijGit.log.gpgSigning",
+          "when": "workspaceFolderCount > 0"
+        },
+        {
+          "command": "intellijGit.repositoryBrowser.compareWithLocal",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.repositoryBrowser.close",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.repositoryBrowser.close2",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.repositoryBrowser.close3",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.repositoryBrowser.close4",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.repositoryBrowser.close5",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.view.revision",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.view.revision.checked",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.view.date",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.view.date.checked",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.view.author",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.view.author.checked",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.view.commitNumber",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.view.commitNumber.checked",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.view.showDiffOnHover",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.view.showDiffOnHover.checked",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.colors.author",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.colors.author.checked",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.colors.order",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.colors.order.checked",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.colors.hide",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.colors.hide.checked",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.names.initials",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.names.initials.checked",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.names.lastname",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.names.lastname.checked",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.names.firstname",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.names.firstname.checked",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.names.full",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.names.full.checked",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.names.email",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.names.email.checked",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.options.detectWithinFile",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.options.detectWithinFile.checked",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.options.detectAcrossFiles",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.options.detectAcrossFiles.checked",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.options.showCommitTimestamp",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotate.options.showCommitTimestamp.checked",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.ignore.gitignore",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.ignore.exclude",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.revertResolved",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.annotatedLineOperations",
+          "when": "intellijGit.blameActive"
+        },
+        {
+          "command": "intellijGit.showAffectedFilesFromAnnotation",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.changeUnderCaret",
+          "when": "intellijGit.lineStatusMarkers && resourceScheme == file"
+        },
+        {
+          "command": "intellijGit.nextChangeMarker",
+          "when": "intellijGit.lineStatusMarkers && resourceScheme == file"
+        },
+        {
+          "command": "intellijGit.previousChangeMarker",
+          "when": "intellijGit.lineStatusMarkers && resourceScheme == file"
+        },
+        {
+          "command": "intellijGit.showDiffForLines",
+          "when": "intellijGit.lineStatusMarkers && resourceScheme == file"
+        },
+        {
+          "command": "intellijGit.commit.doubleClick.diff",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.commit.doubleClick.diff.checked",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.commit.doubleClick.source",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.commit.doubleClick.source.checked",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.log.settings",
+          "when": "workspaceFolderCount > 0"
+        },
+        {
+          "command": "intellijGit.moveLinesToChangelist",
+          "when": "!config.intellijGit.enableStagingArea && resourceScheme == file"
+        },
+        {
+          "command": "intellijGit.commitFile",
+          "when": "!config.intellijGit.enableStagingArea && editorIsOpen"
+        },
+        {
+          "command": "intellijGit.commitDirectory",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.diff.stageSelected",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.diff.revertSelected",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.diff.unstageSelected",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.diff.appendToStaged",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.diff.appendToLocal",
+          "when": "false"
+        },
+        {
+          "command": "intellijGit.diff.appendHeadToStaged",
+          "when": "false"
         }
       ],
       "editor/context": [
         {
+          "command": "intellijGit.diff.stageSelected",
+          "group": "0_intellijGit_diff@1",
+          "when": "isInDiffEditor && isInDiffRightEditor && intellijGit.stageDiff == stagedLocal"
+        },
+        {
+          "command": "intellijGit.diff.revertSelected",
+          "group": "0_intellijGit_diff@1",
+          "when": "isInDiffEditor && !isInDiffRightEditor && intellijGit.stageDiff == stagedLocal"
+        },
+        {
+          "command": "intellijGit.diff.unstageSelected",
+          "group": "0_intellijGit_diff@1",
+          "when": "isInDiffEditor && intellijGit.stageDiff == headStaged"
+        },
+        {
+          "command": "intellijGit.diff.appendToStaged",
+          "group": "0_intellijGit_diff@2",
+          "when": "isInDiffEditor && isInDiffRightEditor && intellijGit.stageDiff == stagedLocal"
+        },
+        {
+          "command": "intellijGit.diff.appendToLocal",
+          "group": "0_intellijGit_diff@2",
+          "when": "isInDiffEditor && !isInDiffRightEditor && intellijGit.stageDiff == stagedLocal"
+        },
+        {
+          "command": "intellijGit.diff.appendHeadToStaged",
+          "group": "0_intellijGit_diff@2",
+          "when": "isInDiffEditor && intellijGit.stageDiff == headStaged"
+        },
+        {
           "submenu": "intellijGit.gitMenu",
           "group": "9_intellijGit@1",
           "when": "resourceScheme == file && workspaceFolderCount > 0"
+        },
+        {
+          "submenu": "intellijGit.stagedFileMenu",
+          "group": "9_intellijGit@1",
+          "when": "resourceScheme == intellij-git && intellijGit.stagedVersionEditor"
+        }
+      ],
+      "intellijGit.stagedFileMenu": [
+        {
+          "command": "intellijGit.stagedShowLocal",
+          "group": "1_staged@1"
+        },
+        {
+          "command": "intellijGit.stagedCompareHead",
+          "group": "1_staged@2"
+        },
+        {
+          "command": "intellijGit.stagedCompareLocal",
+          "group": "1_staged@3"
+        },
+        {
+          "command": "intellijGit.stagedCompareThree",
+          "group": "1_staged@4"
+        }
+      ],
+      "intellijGit.configureLocalChanges": [
+        {
+          "command": "intellijGit.stage.enabled",
+          "when": "config.intellijGit.enableStagingArea",
+          "group": "1_display@1"
+        },
+        {
+          "command": "intellijGit.stage.enable",
+          "when": "!config.intellijGit.enableStagingArea",
+          "group": "1_display@1"
+        },
+        {
+          "command": "intellijGit.stage.disable",
+          "when": "config.intellijGit.enableStagingArea",
+          "group": "1_display@2"
+        },
+        {
+          "command": "intellijGit.stage.disabled",
+          "when": "!config.intellijGit.enableStagingArea",
+          "group": "1_display@2"
         }
       ],
       "explorer/context": [
@@ -600,6 +1688,16 @@
           "submenu": "intellijGit.gitMenu",
           "group": "9_intellijGit@1",
           "when": "resourceScheme == file && workspaceFolderCount > 0"
+        },
+        {
+          "command": "intellijGit.copyPathFromRepositoryRoot",
+          "group": "6_copypath@9",
+          "when": "resourceScheme == file && workspaceFolderCount > 0"
+        },
+        {
+          "command": "intellijGit.applyPatch",
+          "group": "9_intellijGit@0",
+          "when": "resourceScheme == file && workspaceFolderCount > 0 && resourceExtname =~ /^\\.(patch|diff)$/"
         }
       ],
       "editor/lineNumber/context": [
@@ -611,7 +1709,7 @@
         {
           "command": "intellijGit.showDiffFromAnnotation",
           "group": "0_intellijGit_1annotate@1",
-          "when": "intellijGit.blameActive && editorLineNumber not in intellijGit.blameUnannotatedLines"
+          "when": "intellijGit.blameActive"
         },
         {
           "submenu": "intellijGit.annotationViewMenu",
@@ -626,64 +1724,139 @@
         {
           "command": "intellijGit.annotateRevision",
           "group": "0_intellijGit_2revision@1",
-          "when": "intellijGit.blameActive && editorLineNumber not in intellijGit.blameUnannotatedLines"
+          "when": "intellijGit.blameActive"
         },
         {
           "command": "intellijGit.annotatePreviousRevision",
           "group": "0_intellijGit_2revision@2",
-          "when": "intellijGit.blameActive && editorLineNumber not in intellijGit.blameUnannotatedLines"
+          "when": "intellijGit.blameActive"
         },
         {
           "command": "intellijGit.showInFileHistory",
-          "group": "0_intellijGit_3history@1",
+          "group": "0_intellijGit_2revision@3",
           "when": "intellijGit.blameActive && editorLineNumber not in intellijGit.blameUnannotatedLines"
         },
         {
           "command": "intellijGit.closeAnnotations",
-          "group": "0_intellijGit_3history@9",
+          "group": "0_intellijGit_1annotate@0",
+          "when": "intellijGit.blameActive"
+        },
+        {
+          "submenu": "intellijGit.annotationOptionsMenu",
+          "group": "0_intellijGit_2revision@4",
           "when": "intellijGit.blameActive"
         }
       ],
       "intellijGit.annotationViewMenu": [
         {
-          "command": "intellijGit.annotationColors",
-          "group": "1_view@1"
+          "command": "intellijGit.annotate.view.revision",
+          "group": "1_columns@1",
+          "when": "!config.intellijGit.annotate.showRevision"
         },
         {
-          "command": "intellijGit.annotationNames",
-          "group": "1_view@2"
+          "command": "intellijGit.annotate.view.revision.checked",
+          "group": "1_columns@1",
+          "when": "config.intellijGit.annotate.showRevision"
+        },
+        {
+          "command": "intellijGit.annotate.view.date",
+          "group": "1_columns@2",
+          "when": "!config.intellijGit.annotate.showDate"
+        },
+        {
+          "command": "intellijGit.annotate.view.date.checked",
+          "group": "1_columns@2",
+          "when": "config.intellijGit.annotate.showDate"
+        },
+        {
+          "command": "intellijGit.annotate.view.author",
+          "group": "1_columns@3",
+          "when": "!config.intellijGit.annotate.showAuthor"
+        },
+        {
+          "command": "intellijGit.annotate.view.author.checked",
+          "group": "1_columns@3",
+          "when": "config.intellijGit.annotate.showAuthor"
+        },
+        {
+          "command": "intellijGit.annotate.view.commitNumber",
+          "group": "1_columns@4",
+          "when": "!config.intellijGit.annotate.showCommitNumber"
+        },
+        {
+          "command": "intellijGit.annotate.view.commitNumber.checked",
+          "group": "1_columns@4",
+          "when": "config.intellijGit.annotate.showCommitNumber"
+        },
+        {
+          "submenu": "intellijGit.annotationColorsMenu",
+          "group": "2_presentation@1"
+        },
+        {
+          "submenu": "intellijGit.annotationNamesMenu",
+          "group": "2_presentation@2"
+        },
+        {
+          "command": "intellijGit.annotate.view.showDiffOnHover",
+          "group": "3_hover@1",
+          "when": "!config.intellijGit.annotate.showDiffOnHover"
+        },
+        {
+          "command": "intellijGit.annotate.view.showDiffOnHover.checked",
+          "group": "3_hover@1",
+          "when": "config.intellijGit.annotate.showDiffOnHover"
         }
       ],
       "intellijGit.gitMenu": [
         {
-          "command": "intellijGit.toggleBlame",
-          "group": "2_file@1",
-          "when": "editorTextFocus && !intellijGit.blameActive"
+          "command": "intellijGit.commitFile",
+          "group": "0_commit@1",
+          "when": "!config.intellijGit.enableStagingArea && !explorerResourceIsFolder"
         },
         {
-          "command": "intellijGit.closeAnnotations",
+          "command": "intellijGit.commitDirectory",
+          "group": "0_commit@1",
+          "when": "!config.intellijGit.enableStagingArea && explorerResourceIsFolder"
+        },
+        {
+          "command": "intellijGit.addToVcs",
+          "group": "1_add@1"
+        },
+        {
+          "submenu": "intellijGit.ignoreMenu",
+          "group": "1_add@2",
+          "when": "resourcePath in intellijGit.unversionedResources"
+        },
+        {
+          "command": "intellijGit.ignore.exclude",
+          "group": "1_add@2",
+          "when": "resourcePath in intellijGit.unversionedRoots"
+        },
+        {
+          "command": "intellijGit.toggleBlame",
+          "group": "2_file@1",
+          "when": "!explorerResourceIsFolder && !editorTextFocus || !explorerResourceIsFolder && !intellijGit.blameActive"
+        },
+        {
+          "command": "intellijGit.toggleBlame.checked",
           "group": "2_file@1",
           "when": "editorTextFocus && intellijGit.blameActive"
         },
         {
           "command": "intellijGit.compareWithSameVersion",
-          "group": "2_file@2",
-          "when": "!explorerResourceIsFolder"
+          "group": "2_file@2"
         },
         {
           "command": "intellijGit.compareWithRevision",
-          "group": "2_file@3",
-          "when": "!explorerResourceIsFolder"
+          "group": "2_file@3"
         },
         {
           "command": "intellijGit.compareWithBranch",
-          "group": "2_file@4",
-          "when": "!explorerResourceIsFolder"
+          "group": "2_file@4"
         },
         {
           "command": "intellijGit.showFileHistory",
-          "group": "2_file@5",
-          "when": "!explorerResourceIsFolder"
+          "group": "2_file@5"
         },
         {
           "command": "intellijGit.showBlockHistory",
@@ -691,9 +1864,37 @@
           "when": "editorTextFocus"
         },
         {
+          "command": "intellijGit.showCurrentRevision",
+          "group": "2_file@7"
+        },
+        {
+          "command": "intellijGit.rollbackFile",
+          "group": "2_file@8"
+        },
+        {
+          "command": "intellijGit.showStagedVersion",
+          "group": "2_file@9",
+          "when": "!explorerResourceIsFolder"
+        },
+        {
+          "command": "intellijGit.compareWithStagedVersion",
+          "group": "2_file@10",
+          "when": "!explorerResourceIsFolder"
+        },
+        {
+          "command": "intellijGit.compareThreeVersions",
+          "group": "2_file@11",
+          "when": "!explorerResourceIsFolder"
+        },
+        {
           "command": "intellijGit.resolveConflicts",
           "group": "3_conflicts@1",
           "when": "intellijGit.hasConflicts"
+        },
+        {
+          "command": "intellijGit.revertResolved",
+          "group": "3_conflicts@2",
+          "when": "resourcePath in intellijGit.resolvedConflictResources"
         },
         {
           "command": "intellijGit.push",
@@ -745,6 +1946,10 @@
           "group": "6_branches@1"
         },
         {
+          "command": "intellijGit.createBranch",
+          "group": "6_branches@2"
+        },
+        {
           "command": "intellijGit.createTag",
           "group": "6_branches@3"
         },
@@ -783,6 +1988,332 @@
           "group": "9_sequencer@3",
           "when": "intellijGit.repoState == 'cherry-pick'"
         }
+      ],
+      "view/title": [
+        {
+          "command": "intellijGit.commitAll.enable",
+          "when": "view == intellijGit.commitPanel && !intellijGit.commitAllEnabled",
+          "group": "1_commit@2"
+        },
+        {
+          "command": "intellijGit.commitAll.disable",
+          "when": "view == intellijGit.commitPanel && intellijGit.commitAllEnabled",
+          "group": "1_commit@2"
+        },
+        {
+          "submenu": "intellijGit.configureLocalChanges",
+          "when": "view == intellijGit.commitPanel",
+          "group": "1_commit@1"
+        },
+        {
+          "command": "intellijGit.fetch",
+          "when": "view == intellijGit.gitLog",
+          "group": "1_repository@1"
+        },
+        {
+          "command": "intellijGit.pull",
+          "when": "view == intellijGit.gitLog",
+          "group": "1_repository@2"
+        },
+        {
+          "command": "intellijGit.push",
+          "when": "view == intellijGit.gitLog",
+          "group": "1_repository@3"
+        },
+        {
+          "command": "intellijGit.log.manageRemotes",
+          "when": "view == intellijGit.gitLog",
+          "group": "1_repository@4"
+        },
+        {
+          "command": "intellijGit.log.newBranch",
+          "when": "view == intellijGit.gitLog",
+          "group": "2_branches@1"
+        },
+        {
+          "command": "intellijGit.mergeBranch",
+          "when": "view == intellijGit.gitLog",
+          "group": "2_branches@2"
+        },
+        {
+          "command": "intellijGit.updateProject",
+          "when": "view == intellijGit.gitLog",
+          "group": "2_branches@3"
+        },
+        {
+          "command": "intellijGit.cleanupMergedBranches",
+          "when": "view == intellijGit.gitLog",
+          "group": "2_branches@4"
+        },
+        {
+          "command": "intellijGit.log.saveFilter",
+          "when": "view == intellijGit.gitLog",
+          "group": "3_filters@1"
+        },
+        {
+          "command": "intellijGit.log.loadFilter",
+          "when": "view == intellijGit.gitLog",
+          "group": "3_filters@2"
+        },
+        {
+          "command": "intellijGit.log.clearFilters",
+          "when": "view == intellijGit.gitLog",
+          "group": "3_filters@3"
+        },
+        {
+          "command": "intellijGit.showConsole",
+          "when": "view == intellijGit.gitLog",
+          "group": "4_tools@1"
+        },
+        {
+          "command": "intellijGit.log.stashes",
+          "when": "view == intellijGit.gitLog",
+          "group": "4_tools@2"
+        },
+        {
+          "command": "intellijGit.log.worktrees",
+          "when": "view == intellijGit.gitLog",
+          "group": "4_tools@3"
+        },
+        {
+          "command": "intellijGit.log.submodules",
+          "when": "view == intellijGit.gitLog",
+          "group": "4_tools@4"
+        },
+        {
+          "command": "intellijGit.log.gpgSigning",
+          "when": "view == intellijGit.gitLog",
+          "group": "4_tools@5"
+        },
+        {
+          "command": "intellijGit.repositoryBrowser.close",
+          "when": "view == intellijGit.repositoryBrowser",
+          "group": "navigation"
+        },
+        {
+          "command": "intellijGit.repositoryBrowser.close2",
+          "when": "view == intellijGit.repositoryBrowser2",
+          "group": "navigation"
+        },
+        {
+          "command": "intellijGit.repositoryBrowser.close3",
+          "when": "view == intellijGit.repositoryBrowser3",
+          "group": "navigation"
+        },
+        {
+          "command": "intellijGit.repositoryBrowser.close4",
+          "when": "view == intellijGit.repositoryBrowser4",
+          "group": "navigation"
+        },
+        {
+          "command": "intellijGit.repositoryBrowser.close5",
+          "when": "view == intellijGit.repositoryBrowser5",
+          "group": "navigation"
+        },
+        {
+          "submenu": "intellijGit.showOnDoubleClickMenu",
+          "when": "view == intellijGit.commitPanel",
+          "group": "1_commit@0"
+        }
+      ],
+      "intellijGit.annotationOptionsMenu": [
+        {
+          "command": "intellijGit.annotate.ignoreWhitespaces.enable",
+          "group": "1_options@1",
+          "when": "!config.intellijGit.annotate.ignoreWhitespaces"
+        },
+        {
+          "command": "intellijGit.annotate.ignoreWhitespaces.disable",
+          "group": "1_options@1",
+          "when": "config.intellijGit.annotate.ignoreWhitespaces"
+        },
+        {
+          "command": "intellijGit.annotate.options.detectWithinFile",
+          "group": "1_options@2",
+          "when": "config.intellijGit.annotate.detectMovements == 'none'"
+        },
+        {
+          "command": "intellijGit.annotate.options.detectWithinFile.checked",
+          "group": "1_options@2",
+          "when": "config.intellijGit.annotate.detectMovements != 'none'"
+        },
+        {
+          "command": "intellijGit.annotate.options.detectAcrossFiles",
+          "group": "1_options@3",
+          "when": "config.intellijGit.annotate.detectMovements != 'outer'"
+        },
+        {
+          "command": "intellijGit.annotate.options.detectAcrossFiles.checked",
+          "group": "1_options@3",
+          "when": "config.intellijGit.annotate.detectMovements == 'outer'"
+        },
+        {
+          "command": "intellijGit.annotate.options.showCommitTimestamp",
+          "group": "1_options@4",
+          "when": "!config.intellijGit.annotate.showCommitTimestamp"
+        },
+        {
+          "command": "intellijGit.annotate.options.showCommitTimestamp.checked",
+          "group": "1_options@4",
+          "when": "config.intellijGit.annotate.showCommitTimestamp"
+        }
+      ],
+      "scm/change/title": [
+        {
+          "command": "intellijGit.lineStatus.unstage",
+          "group": "navigation@1",
+          "when": "originalResourceScheme == intellij-git && resourcePath in intellijGit.stagedResources"
+        },
+        {
+          "command": "intellijGit.lineStatus.stage",
+          "group": "navigation@2",
+          "when": "originalResourceScheme == intellij-git"
+        },
+        {
+          "command": "intellijGit.lineStatus.copy",
+          "group": "navigation@3",
+          "when": "originalResourceScheme == intellij-git"
+        },
+        {
+          "command": "intellijGit.lineStatus.showDiff",
+          "group": "navigation@4",
+          "when": "originalResourceScheme == intellij-git"
+        },
+        {
+          "command": "intellijGit.lineStatus.rollback",
+          "group": "navigation@5",
+          "when": "originalResourceScheme == intellij-git"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "intellijGit.resolveFileConflicts",
+          "group": "navigation",
+          "when": "resourceScheme == file && resourcePath in intellijGit.conflictedResources"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "intellijGit.repositoryBrowser.compareWithLocal",
+          "when": "view =~ /^intellijGit\\.repositoryBrowser[2-5]?$/ && viewItem == repositoryFile",
+          "group": "1_compare"
+        }
+      ],
+      "intellijGit.annotationColorsMenu": [
+        {
+          "command": "intellijGit.annotate.colors.author",
+          "group": "1_colors@1",
+          "when": "config.intellijGit.annotate.colors != 'author'"
+        },
+        {
+          "command": "intellijGit.annotate.colors.author.checked",
+          "group": "1_colors@1",
+          "when": "config.intellijGit.annotate.colors == 'author'"
+        },
+        {
+          "command": "intellijGit.annotate.colors.order",
+          "group": "1_colors@2",
+          "when": "config.intellijGit.annotate.colors != 'order'"
+        },
+        {
+          "command": "intellijGit.annotate.colors.order.checked",
+          "group": "1_colors@2",
+          "when": "config.intellijGit.annotate.colors == 'order'"
+        },
+        {
+          "command": "intellijGit.annotate.colors.hide",
+          "group": "1_colors@3",
+          "when": "config.intellijGit.annotate.colors != 'none'"
+        },
+        {
+          "command": "intellijGit.annotate.colors.hide.checked",
+          "group": "1_colors@3",
+          "when": "config.intellijGit.annotate.colors == 'none'"
+        }
+      ],
+      "intellijGit.annotationNamesMenu": [
+        {
+          "command": "intellijGit.annotate.names.initials",
+          "group": "1_names@1",
+          "when": "config.intellijGit.annotate.names != 'initials'"
+        },
+        {
+          "command": "intellijGit.annotate.names.initials.checked",
+          "group": "1_names@1",
+          "when": "config.intellijGit.annotate.names == 'initials'"
+        },
+        {
+          "command": "intellijGit.annotate.names.lastname",
+          "group": "1_names@2",
+          "when": "config.intellijGit.annotate.names != 'lastname'"
+        },
+        {
+          "command": "intellijGit.annotate.names.lastname.checked",
+          "group": "1_names@2",
+          "when": "config.intellijGit.annotate.names == 'lastname'"
+        },
+        {
+          "command": "intellijGit.annotate.names.firstname",
+          "group": "1_names@3",
+          "when": "config.intellijGit.annotate.names != 'firstname'"
+        },
+        {
+          "command": "intellijGit.annotate.names.firstname.checked",
+          "group": "1_names@3",
+          "when": "config.intellijGit.annotate.names == 'firstname'"
+        },
+        {
+          "command": "intellijGit.annotate.names.full",
+          "group": "1_names@4",
+          "when": "config.intellijGit.annotate.names != 'full'"
+        },
+        {
+          "command": "intellijGit.annotate.names.full.checked",
+          "group": "1_names@4",
+          "when": "config.intellijGit.annotate.names == 'full'"
+        },
+        {
+          "command": "intellijGit.annotate.names.email",
+          "group": "1_names@5",
+          "when": "config.intellijGit.annotate.names != 'email'"
+        },
+        {
+          "command": "intellijGit.annotate.names.email.checked",
+          "group": "1_names@5",
+          "when": "config.intellijGit.annotate.names == 'email'"
+        }
+      ],
+      "intellijGit.ignoreMenu": [
+        {
+          "command": "intellijGit.ignore.gitignore",
+          "group": "1_ignore@1"
+        },
+        {
+          "command": "intellijGit.ignore.exclude",
+          "group": "1_ignore@2"
+        }
+      ],
+      "intellijGit.showOnDoubleClickMenu": [
+        {
+          "command": "intellijGit.commit.doubleClick.diff",
+          "when": "!config.intellijGit.commit.showDiffOnDoubleClick",
+          "group": "1_show@1"
+        },
+        {
+          "command": "intellijGit.commit.doubleClick.diff.checked",
+          "when": "config.intellijGit.commit.showDiffOnDoubleClick",
+          "group": "1_show@1"
+        },
+        {
+          "command": "intellijGit.commit.doubleClick.source",
+          "when": "config.intellijGit.commit.showDiffOnDoubleClick",
+          "group": "1_show@2"
+        },
+        {
+          "command": "intellijGit.commit.doubleClick.source.checked",
+          "when": "!config.intellijGit.commit.showDiffOnDoubleClick",
+          "group": "1_show@2"
+        }
       ]
     },
     "keybindings": [
@@ -790,36 +2321,24 @@
         "command": "intellijGit.commit",
         "key": "ctrl+k",
         "mac": "cmd+k",
-        "when": "workspaceFolderCount > 0 && !inputFocus"
+        "when": "workspaceFolderCount > 0 && !inputFocus && (focusedView == intellijGit.commitPanel || focusedView == intellijGit.gitLog)"
       },
       {
         "command": "intellijGit.push",
         "key": "ctrl+shift+k",
         "mac": "cmd+shift+k",
-        "when": "workspaceFolderCount > 0 && !inputFocus"
+        "when": "workspaceFolderCount > 0 && (!inputFocus || editorTextFocus)"
       },
       {
-        "command": "intellijGit.fetch",
+        "command": "intellijGit.updateProject",
         "key": "ctrl+t",
         "mac": "cmd+t",
-        "when": "workspaceFolderCount > 0 && !inputFocus"
-      },
-      {
-        "command": "intellijGit.pull",
-        "key": "ctrl+shift+a",
-        "mac": "cmd+shift+a",
-        "when": "workspaceFolderCount > 0 && !inputFocus"
+        "when": "workspaceFolderCount > 0 && (!inputFocus || editorTextFocus)"
       },
       {
         "command": "intellijGit.openLog",
         "key": "alt+9",
         "mac": "cmd+9"
-      },
-      {
-        "command": "intellijGit.toggleBlame",
-        "key": "alt+shift+b",
-        "mac": "alt+shift+b",
-        "when": "editorTextFocus"
       },
       {
         "command": "intellijGit.refreshLog",
@@ -837,74 +2356,492 @@
         "command": "intellijGit.vcsOperationsPopup",
         "key": "alt+`",
         "mac": "ctrl+v",
-        "when": "workspaceFolderCount > 0 && !terminalFocus && !isWindows"
+        "when": "workspaceFolderCount > 0 && !terminalFocus"
+      },
+      {
+        "command": "intellijGit.nextChangeMarker",
+        "key": "ctrl+alt+shift+down",
+        "mac": "ctrl+alt+shift+down",
+        "when": "editorTextFocus && intellijGit.lineStatusMarkers"
+      },
+      {
+        "command": "intellijGit.previousChangeMarker",
+        "key": "ctrl+alt+shift+up",
+        "mac": "ctrl+alt+shift+up",
+        "when": "editorTextFocus && intellijGit.lineStatusMarkers"
+      },
+      {
+        "command": "intellijGit.rollbackLines",
+        "key": "ctrl+alt+z",
+        "mac": "cmd+alt+z",
+        "when": "editorTextFocus && !editorReadonly && intellijGit.lineStatusMarkers"
+      },
+      {
+        "command": "intellijGit.commitPanel.focus",
+        "key": "alt+0",
+        "mac": "cmd+0",
+        "when": "workspaceFolderCount > 0"
+      },
+      {
+        "command": "intellijGit.showBranches",
+        "key": "ctrl+shift+`",
+        "when": "workspaceFolderCount > 0 && !isMac"
+      },
+      {
+        "command": "intellijGit.createBranch",
+        "key": "ctrl+alt+n",
+        "mac": "cmd+alt+n",
+        "when": "workspaceFolderCount > 0 && !inputFocus && focusedView != intellijGit.gitLog"
+      },
+      {
+        "command": "intellijGit.repositoryBrowser.compareWithLocal",
+        "key": "ctrl+d",
+        "mac": "cmd+d",
+        "when": "focusedView == intellijGit.repositoryBrowser"
+      },
+      {
+        "command": "intellijGit.branchesPopup.toggleFavorite",
+        "key": "space",
+        "when": "inQuickOpen && intellijGit.branchesPopup == 'popup' && intellijGit.branchesPopupQueryEmpty"
+      },
+      {
+        "command": "intellijGit.branchesPopup.right",
+        "key": "right",
+        "when": "inQuickOpen && intellijGit.branchesPopup =~ /^(popup|submenu)$/ && intellijGit.branchesPopupQueryEmpty"
+      },
+      {
+        "command": "intellijGit.branchesPopup.left",
+        "key": "left",
+        "when": "inQuickOpen && intellijGit.branchesPopup =~ /^(popup|submenu)$/ && intellijGit.branchesPopupQueryEmpty"
+      },
+      {
+        "command": "intellijGit.moveLinesToChangelist",
+        "key": "alt+shift+m",
+        "mac": "shift+cmd+m",
+        "when": "editorTextFocus && !config.intellijGit.enableStagingArea && resourceScheme == file"
+      },
+      {
+        "command": "intellijGit.diff.stageSelected",
+        "key": "ctrl+alt+a",
+        "mac": "ctrl+cmd+left",
+        "when": "editorTextFocus && isInDiffEditor && isInDiffRightEditor && intellijGit.stageDiff == stagedLocal"
+      },
+      {
+        "command": "intellijGit.diff.revertSelected",
+        "key": "ctrl+alt+r",
+        "mac": "ctrl+cmd+right",
+        "when": "editorTextFocus && isInDiffEditor && !isInDiffRightEditor && intellijGit.stageDiff == stagedLocal"
+      },
+      {
+        "command": "intellijGit.diff.unstageSelected",
+        "key": "ctrl+alt+r",
+        "mac": "ctrl+cmd+right",
+        "when": "editorTextFocus && isInDiffEditor && intellijGit.stageDiff == headStaged"
       }
     ],
-    "configuration": {
-      "title": "IntelliJ Git",
-      "properties": {
-        "intellijGit.maxLogCount": {
-          "type": "number",
-          "default": 1000,
-          "description": "Maximum number of commits to load in Git Log"
-        },
-        "intellijGit.dateFormat": {
-          "type": "string",
-          "default": "relative",
-          "enum": [
-            "relative",
-            "absolute",
-            "iso"
-          ],
-          "description": "Date format in commit list"
-        },
-        "intellijGit.protectedBranches": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "default": [
-            "master",
-            "main"
-          ],
-          "description": "Protected branches (regular expressions). Commits already pushed to these remote branches cannot be edited, as in IntelliJ."
-        },
-        "intellijGit.annotate.names": {
-          "type": "string",
-          "default": "lastname",
-          "enum": [
-            "initials",
-            "lastname",
-            "firstname",
-            "full",
-            "email"
-          ],
-          "enumDescriptions": [
-            "Initials",
-            "Last Name",
-            "First Name",
-            "Full Name",
-            "Email"
-          ],
-          "description": "Author names in Git blame annotations (Annotate with Git Blame ▸ View ▸ Names)."
-        },
-        "intellijGit.annotate.colors": {
-          "type": "string",
-          "default": "order",
-          "enum": [
-            "author",
-            "order",
-            "none"
-          ],
-          "enumDescriptions": [
-            "Author",
-            "Order",
-            "Hide"
-          ],
-          "description": "Background of Git blame annotations (Annotate with Git Blame ▸ View ▸ Colors)."
+    "colors": [
+      {
+        "id": "intellijGit.fileStatus.modified",
+        "description": "File status color of modified files (FileStatus.MODIFIED).",
+        "defaults": {
+          "light": "#0033B3",
+          "dark": "#70AEFF",
+          "highContrast": "#70AEFF",
+          "highContrastLight": "#0033B3"
+        }
+      },
+      {
+        "id": "intellijGit.fileStatus.added",
+        "description": "File status color of added files (FileStatus.ADDED).",
+        "defaults": {
+          "light": "#067D17",
+          "dark": "#73BD79",
+          "highContrast": "#73BD79",
+          "highContrastLight": "#067D17"
+        }
+      },
+      {
+        "id": "intellijGit.fileStatus.deleted",
+        "description": "File status color of deleted files (FileStatus.DELETED).",
+        "defaults": {
+          "light": "#6C707E",
+          "dark": "#6F737A",
+          "highContrast": "#6F737A",
+          "highContrastLight": "#6C707E"
+        }
+      },
+      {
+        "id": "intellijGit.fileStatus.unknown",
+        "description": "File status color of unversioned files (FileStatus.UNKNOWN).",
+        "defaults": {
+          "light": "#B23247",
+          "dark": "#E88F89",
+          "highContrast": "#E88F89",
+          "highContrastLight": "#B23247"
+        }
+      },
+      {
+        "id": "intellijGit.fileStatus.mergedWithConflicts",
+        "description": "File status color of files with merge conflicts (FileStatus.MERGED_WITH_CONFLICTS).",
+        "defaults": {
+          "light": "#DE1B2E",
+          "dark": "#DE6A66",
+          "highContrast": "#DE6A66",
+          "highContrastLight": "#DE1B2E"
+        }
+      },
+      {
+        "id": "intellijGit.fileStatus.ignored",
+        "description": "File status color of ignored files (FileStatus.IGNORED).",
+        "defaults": {
+          "light": "#8C4F00",
+          "dark": "#D69A6B",
+          "highContrast": "#D69A6B",
+          "highContrastLight": "#8C4F00"
         }
       }
-    }
+    ],
+    "configurationDefaults": {
+      "cursor.general.pinnedTitleActions": [
+        "intellijGit.resolveFileConflicts"
+      ],
+      "scm.diffDecorationsGutterPattern": {
+        "added": false,
+        "modified": false
+      }
+    },
+    "configuration": [
+      {
+        "title": "IntelliJ Git",
+        "properties": {
+          "intellijGit.maxLogCount": {
+            "type": "number",
+            "default": 1000,
+            "description": "Maximum number of commits to load in Git Log"
+          },
+          "intellijGit.dateFormat": {
+            "type": "string",
+            "default": "relative",
+            "enum": [
+              "relative",
+              "absolute",
+              "iso"
+            ],
+            "description": "Date format in commit list"
+          },
+          "intellijGit.annotate.names": {
+            "type": "string",
+            "default": "lastname",
+            "enum": [
+              "initials",
+              "lastname",
+              "firstname",
+              "full",
+              "email"
+            ],
+            "enumDescriptions": [
+              "Initials",
+              "Last Name",
+              "First Name",
+              "Full Name",
+              "Email"
+            ],
+            "description": "Author names in Git blame annotations (Annotate with Git Blame ▸ View ▸ Names)."
+          },
+          "intellijGit.annotate.colors": {
+            "type": "string",
+            "default": "order",
+            "enum": [
+              "author",
+              "order",
+              "none"
+            ],
+            "enumDescriptions": [
+              "Author",
+              "Order",
+              "Hide"
+            ],
+            "description": "Background of Git blame annotations (Annotate with Git Blame ▸ View ▸ Colors)."
+          },
+          "intellijGit.annotate.ignoreWhitespaces": {
+            "type": "boolean",
+            "default": true,
+            "description": "Run git blame with -w (Annotate with Git Blame ▸ Options ▸ Ignore Whitespaces)."
+          },
+          "intellijGit.annotate.showRevision": {
+            "type": "boolean",
+            "default": false,
+            "description": "Show the Revision column in Git blame annotations (Annotate with Git Blame ▸ View ▸ Revision)."
+          },
+          "intellijGit.annotate.showDate": {
+            "type": "boolean",
+            "default": true,
+            "description": "Show the Date column in Git blame annotations (Annotate with Git Blame ▸ View ▸ Date)."
+          },
+          "intellijGit.annotate.showAuthor": {
+            "type": "boolean",
+            "default": true,
+            "description": "Show the Author column in Git blame annotations (Annotate with Git Blame ▸ View ▸ Author)."
+          },
+          "intellijGit.annotate.showCommitNumber": {
+            "type": "boolean",
+            "default": false,
+            "description": "Show the Commit number column in Git blame annotations (Annotate with Git Blame ▸ View ▸ Commit number)."
+          },
+          "intellijGit.annotate.showDiffOnHover": {
+            "type": "boolean",
+            "default": true,
+            "description": "Highlight what the commit changed on a line while hovering its annotation (Annotate with Git Blame ▸ View ▸ Show Diff On Hover)."
+          },
+          "intellijGit.annotate.detectMovements": {
+            "type": "string",
+            "default": "none",
+            "enum": [
+              "none",
+              "inner",
+              "outer"
+            ],
+            "enumDescriptions": [
+              "Off",
+              "Detect Movements Within File (git blame -M)",
+              "Detect Movements Across Files (git blame -C)"
+            ],
+            "description": "Annotate with Git Blame ▸ Options ▸ Detect Movements Within File / Across Files."
+          },
+          "intellijGit.annotate.showCommitTimestamp": {
+            "type": "boolean",
+            "default": false,
+            "description": "Show the commit time instead of the author time in Git blame annotations (Annotate with Git Blame ▸ Options ▸ Show Commit Timestamp)."
+          },
+          "intellijGit.lineStatusMarkers": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "on",
+              "off"
+            ],
+            "enumDescriptions": [
+              "On unless the built-in Git extension (git.enabled) shows its own change markers",
+              "Always show IntelliJ Git's change markers",
+              "Never show IntelliJ Git's change markers"
+            ],
+            "default": "auto",
+            "description": "Change markers in the editor gutter, with Rollback, Stage, Unstage, Show Diff and Copy in their peek."
+          },
+          "intellijGit.fileStatusColors": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "on",
+              "off"
+            ],
+            "enumDescriptions": [
+              "On unless the built-in Git extension (git.enabled) shows its own file colors",
+              "Always show IntelliJ Git's file colors",
+              "Never show IntelliJ Git's file colors"
+            ],
+            "default": "auto",
+            "description": "File status colors in the Explorer, editor tabs and Quick Open."
+          }
+        }
+      },
+      {
+        "title": "Git",
+        "properties": {
+          "intellijGit.pathToGit": {
+            "type": "string",
+            "default": "",
+            "markdownDescription": "Path to Git executable: empty means `Auto-detected` (git on the PATH).",
+            "order": 1
+          },
+          "intellijGit.enableStagingArea": {
+            "type": "boolean",
+            "default": true,
+            "description": "Enable staging area. This will disable changelists support. Only for non-modal commit interface.",
+            "order": 2
+          },
+          "intellijGit.warnAboutCrlf": {
+            "type": "boolean",
+            "default": true,
+            "description": "Warn if CRLF line separators are about to be committed",
+            "order": 2
+          },
+          "intellijGit.warnAboutDetachedHead": {
+            "type": "boolean",
+            "default": true,
+            "description": "Warn when committing in detached HEAD or during rebase",
+            "order": 3
+          },
+          "intellijGit.warnAboutLargeFiles": {
+            "type": "boolean",
+            "default": true,
+            "order": 4,
+            "markdownDescription": "Warn when committing files larger than `#intellijGit.warnAboutLargeFilesLimitMb#` MB"
+          },
+          "intellijGit.warnAboutLargeFilesLimitMb": {
+            "type": "number",
+            "default": 50,
+            "minimum": 1,
+            "maximum": 100000,
+            "description": "Warn when committing files larger than: the limit in MB",
+            "order": 5
+          },
+          "intellijGit.warnAboutBadFileNames": {
+            "type": "boolean",
+            "default": true,
+            "description": "Warn when committing files with names that might cause issues on other systems",
+            "order": 6
+          },
+          "intellijGit.addSuffixToCherryPicksOfPublishedCommits": {
+            "type": "boolean",
+            "default": true,
+            "description": "Add the 'cherry-picked from <hash>' suffix when picking commits pushed to protected branches",
+            "order": 7
+          },
+          "intellijGit.autoUpdateIfPushRejected": {
+            "type": "boolean",
+            "default": false,
+            "description": "Auto-update if push of the current branch was rejected",
+            "order": 8
+          },
+          "intellijGit.previewPushOnCommitAndPush": {
+            "type": "boolean",
+            "default": true,
+            "description": "Show Push dialog for Commit and Push",
+            "order": 9
+          },
+          "intellijGit.previewPushProtectedOnly": {
+            "type": "boolean",
+            "default": false,
+            "description": "Show Push dialog only when committing to protected branches (applies while \"Show Push dialog for Commit and Push\" is on)",
+            "order": 10
+          },
+          "intellijGit.protectedBranches": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": [
+              "master",
+              "main"
+            ],
+            "description": "Protected branches: force push to these branches is prohibited, and commits already pushed to them cannot be edited (regular expressions).",
+            "order": 11
+          },
+          "intellijGit.update.method": {
+            "type": "string",
+            "enum": [
+              "merge",
+              "rebase"
+            ],
+            "enumDescriptions": [
+              "Merge incoming changes into the current branch",
+              "Rebase the current branch on top of incoming changes"
+            ],
+            "default": "merge",
+            "description": "Update Project: the update method (IntelliJ Git Update Settings). The Update Project dialog remembers the last choice here.",
+            "order": 12
+          },
+          "intellijGit.update.saveChangesPolicy": {
+            "type": "string",
+            "enum": [
+              "shelve",
+              "stash"
+            ],
+            "enumDescriptions": [
+              "Shelve",
+              "Stash"
+            ],
+            "default": "shelve",
+            "description": "Clean working tree using: how Update Project saves local changes before updating (IntelliJ Settings | Git).",
+            "order": 13
+          },
+          "intellijGit.fetchTagsMode": {
+            "type": "string",
+            "default": "auto",
+            "enum": [
+              "auto",
+              "sync",
+              "always",
+              "never"
+            ],
+            "enumItemLabels": [
+              "Auto",
+              "Sync",
+              "Always",
+              "Never"
+            ],
+            "enumDescriptions": [
+              "Follow git config",
+              "--prune-tags",
+              "--tags",
+              "--no-tags"
+            ],
+            "description": "Fetch tags:",
+            "order": 14
+          }
+        }
+      },
+      {
+        "title": "Confirmation",
+        "properties": {
+          "intellijGit.update.showOptions": {
+            "type": "boolean",
+            "default": true,
+            "description": "Show options before running commands: Update (the Update Project dialog). Its \"Don't show again\" turns this off.",
+            "order": 1
+          },
+          "intellijGit.showDropCommitDialog": {
+            "type": "boolean",
+            "default": true,
+            "description": "Ask for confirmation to drop commits",
+            "order": 2
+          }
+        }
+      },
+      {
+        "title": "Commit",
+        "properties": {
+          "intellijGit.commit.showDiffOnDoubleClick": {
+            "type": "boolean",
+            "default": true,
+            "description": "Show on Double-Click in the Commit view: the diff (on) or the source file (off).",
+            "order": 1
+          },
+          "intellijGit.commit.previewDiff": {
+            "type": "boolean",
+            "default": true,
+            "description": "Preview Diff: while the Commit view is horizontal, the selected change is shown in a diff preview.",
+            "order": 2
+          },
+          "intellijGit.stash.previewDiff": {
+            "type": "boolean",
+            "default": true,
+            "description": "Preview Diff in the Stash tab: while it is horizontal, the selected file of a stash is shown in a diff preview.",
+            "order": 3
+          },
+          "intellijGit.commitMessage.blankLineBetweenSubjectAndBody": {
+            "type": "boolean",
+            "default": false,
+            "description": "Commit message inspections: Blank line between subject and body (Reformat Commit Message adds it).",
+            "order": 4
+          },
+          "intellijGit.commitMessage.limitBodyLine": {
+            "type": "boolean",
+            "default": false,
+            "description": "Commit message inspections: Limit body line (Reformat Commit Message wraps the body at the right margin).",
+            "order": 5
+          },
+          "intellijGit.commitMessage.bodyRightMargin": {
+            "type": "number",
+            "default": 72,
+            "minimum": 1,
+            "description": "Right margin of Limit body line.",
+            "order": 6
+          }
+        }
+      }
+    ]
   },
   "scripts": {
     "build": "node esbuild.config.js",

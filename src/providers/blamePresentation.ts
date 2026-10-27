@@ -197,10 +197,33 @@ export function exactAuthor(blame: Pick<BlameInfo, "authorName" | "authorEmail">
   return `${name} <${email}>`;
 }
 
+/**
+ * The gutter columns of AnnotateToggleAction.doAnnotate in their order:
+ * GitFileAnnotation's REVISION / DATE / AUTHOR aspects, then HistoryIdColumn
+ * ("Commit number"). View ▸ toggles each (ShowHideAspectAction); Revision and
+ * Commit number are hidden by default.
+ */
+export type AnnotationColumnId = "revision" | "date" | "author" | "commitNumber";
+export const ANNOTATION_COLUMNS: readonly AnnotationColumnId[] = ["revision", "date", "author", "commitNumber"];
+export const DEFAULT_VISIBLE_COLUMNS: Record<AnnotationColumnId, boolean> = {
+  revision: false,
+  date: true,
+  author: true,
+  commitNumber: false,
+};
+
+export interface AnnotationColumn {
+  id: AnnotationColumnId;
+  /** Width in characters (the longest value). */
+  width: number;
+}
+
 export interface AnnotationLine {
   /** 0-based document line. */
   line: number;
   text: string;
+  /** Values of {@link AnnotationModel.columns}, in that order (empty for a blank line). */
+  cells: string[];
   /** Undefined for lines that are not part of any commit (left blank). */
   blame?: BlameInfo;
   bold: boolean;
@@ -212,46 +235,80 @@ export interface AnnotationModel {
   lines: AnnotationLine[];
   /** Width of the annotation column in characters. */
   width: number;
+  /** The visible columns. */
+  columns: AnnotationColumn[];
 }
 
 export interface AnnotationModelOptions {
   lineCount: number;
   kind: AnnotationThemeKind;
-  /** The file's revisions, newest first (file history). Drives Order colors and the "last commit" bold. */
+  /** The file's revisions, newest first (file history). Drives Order colors and Commit number. */
   revisions?: string[];
+  /**
+   * FileAnnotation.getCurrentRevision: the annotated revision ("Annotate
+   * Revision") whose lines get the last-commit color; revisions[0] otherwise.
+   */
+  currentRevision?: string;
   now?: Date;
   locale?: string;
   nameType?: ShortNameType;
   colorMode?: AnnotationColorMode;
+  /** View ▸ Revision / Date / Author / Commit number. */
+  columns?: Partial<Record<AnnotationColumnId, boolean>>;
+  /** Options ▸ Show Commit Timestamp (GitFileAnnotation.getDate: PREFER_COMMIT_DATE). */
+  preferCommitDate?: boolean;
+}
+
+/** GitFileAnnotation.getDate */
+export function annotationTimestamp(blame: BlameInfo, preferCommitDate?: boolean): number {
+  return preferCommitDate && blame.committerTimestamp ? blame.committerTimestamp : blame.authorTimestamp;
+}
+
+/** AnnotateToggleAction.computeLineNumbers: oldest revision is 1; none for fewer than two revisions. */
+export function computeCommitNumbers(revisions: string[]): Map<string, number> | undefined {
+  if (revisions.length < 2) return undefined;
+  return new Map(revisions.map((hash, index) => [hash, revisions.length - index]));
 }
 
 /**
- * The Date and Author columns IntelliJ shows by default (Revision is hidden),
- * padded to fixed widths so the code after the annotation stays aligned.
+ * The visible columns, each padded to its longest value so the code after
+ * the annotation stays aligned. The new UI paints the last commit's lines in
+ * ANNOTATIONS_LAST_COMMIT_COLOR with the regular font weight.
  */
 export function buildAnnotationModel(blames: BlameInfo[], options: AnnotationModelOptions): AnnotationModel {
   const byLine = new Map<number, BlameInfo>();
   for (const blame of blames) {
     if (!blame.isUncommitted) byLine.set(blame.lineNumber - 1, blame);
   }
-  if (byLine.size === 0) return { lines: [], width: 0 };
-
-  const dates = new Map<number, string>();
-  const names = new Map<number, string>();
-  let dateWidth = 0;
-  let nameWidth = 0;
-  for (const [line, blame] of byLine) {
-    const date = formatPrettyDate(blame.authorTimestamp, options.now, options.locale);
-    const name = shortenName(exactAuthor(blame), options.nameType);
-    dates.set(line, date);
-    names.set(line, name);
-    dateWidth = Math.max(dateWidth, date.length);
-    nameWidth = Math.max(nameWidth, name.length);
-  }
-  const width = dateWidth + 1 + nameWidth + 1;
+  if (byLine.size === 0) return { lines: [], width: 0, columns: [] };
 
   const revisions = options.revisions ?? [];
-  const lastCommit = revisions[0];
+  const commitNumbers = computeCommitNumbers(revisions);
+  const visible = { ...DEFAULT_VISIBLE_COLUMNS, ...options.columns };
+  const columnIds = ANNOTATION_COLUMNS.filter((id) => visible[id] && (id !== "commitNumber" || commitNumbers));
+  const numberWidth = String(revisions.length).length;
+  const value = (id: AnnotationColumnId, blame: BlameInfo): string => {
+    switch (id) {
+      case "revision": return blame.hash.substring(0, 8);
+      case "date": return formatPrettyDate(annotationTimestamp(blame, options.preferCommitDate), options.now, options.locale);
+      case "author": return shortenName(exactAuthor(blame), options.nameType);
+      case "commitNumber": {
+        const number = commitNumbers?.get(blame.hash);
+        return number === undefined ? "" : String(number).padStart(numberWidth);
+      }
+    }
+  };
+  const cellsByLine = new Map<number, string[]>();
+  const widths = columnIds.map(() => 0);
+  for (const [line, blame] of byLine) {
+    const cells = columnIds.map((id) => value(id, blame));
+    cells.forEach((cell, index) => (widths[index] = Math.max(widths[index], cell.length)));
+    cellsByLine.set(line, cells);
+  }
+  const columns = columnIds.map((id, index) => ({ id, width: widths[index] }));
+  const width = widths.reduce((sum, columnWidth) => sum + columnWidth + 1, 0);
+
+  const lastCommit = options.currentRevision ?? revisions[0];
   const palette = annotationPalette(options.kind);
   let background: Map<string, string> | undefined;
   if (options.colorMode === "author") {
@@ -265,22 +322,61 @@ export function buildAnnotationModel(blames: BlameInfo[], options: AnnotationMod
   for (let line = 0; line < options.lineCount; line++) {
     const blame = byLine.get(line);
     if (!blame) {
-      lines.push({ line, text: NBSP.repeat(width), bold: false });
+      lines.push({ line, text: NBSP.repeat(width), cells: [], bold: false });
       continue;
     }
     const isLastCommit = blame.hash === lastCommit;
-    const text = `${dates.get(line)!.padEnd(dateWidth)} ${names.get(line)!.padEnd(nameWidth)} `
-      .replace(/ /g, NBSP);
+    const cells = cellsByLine.get(line)!;
+    const text = cells.map((cell, index) => `${cell.padEnd(widths[index])} `).join("").replace(/ /g, NBSP);
     lines.push({
       line,
       text,
+      cells,
       blame,
-      bold: isLastCommit,
+      bold: false,
       color: isLastCommit ? foreground.lastCommit : foreground.normal,
       backgroundColor: background?.get(blame.hash),
     });
   }
-  return { lines, width };
+  return { lines, width, columns };
+}
+
+/** A text edit as {@link vscode.TextDocumentContentChangeEvent} reports it (0-based). */
+export interface AnnotationEdit {
+  startLine: number;
+  startCharacter: number;
+  endLine: number;
+  endCharacter: number;
+  text: string;
+}
+
+/**
+ * UpToDateLineNumberProvider while the document is edited: annotations keep
+ * following their lines, and edited or inserted lines are blank (not
+ * committed) until the next blame, so the code next to the column does not
+ * jump while typing. Edits are applied in the given order.
+ */
+export function shiftAnnotations(blames: BlameInfo[], edits: AnnotationEdit[]): BlameInfo[] {
+  let current = blames;
+  for (const edit of edits) {
+    const inserted = edit.text.split("\n").length - 1;
+    const delta = inserted - (edit.endLine - edit.startLine);
+    const wholeLines = edit.startCharacter === 0 && edit.endCharacter === 0 && (edit.text === "" || edit.text.endsWith("\n"));
+    const splitsAfter = !wholeLines && edit.startLine === edit.endLine && edit.startCharacter === edit.endCharacter &&
+      edit.text.startsWith("\n");
+    // First old line that survives unchanged after the edit, and the edited line (if any).
+    const firstKept = wholeLines ? edit.endLine : edit.endLine + 1;
+    const changedLine = wholeLines || splitsAfter ? -1 : edit.startLine;
+    const next: BlameInfo[] = [];
+    for (const blame of current) {
+      const line = blame.lineNumber - 1;
+      if (line < edit.startLine || (splitsAfter && line === edit.startLine)) next.push(blame);
+      else if (line >= firstKept) next.push({ ...blame, lineNumber: blame.lineNumber + delta });
+      else if (line === changedLine) next.push({ ...blame, isUncommitted: true });
+    }
+    current = next;
+  }
+  return current;
 }
 
 function escapeMarkdown(text: string): string {
@@ -299,12 +395,13 @@ export function buildTooltipMarkdown(
     annotatedPath?: string;
     message?: string;
     locale?: string;
+    preferCommitDate?: boolean;
   },
 ): string {
   const lines = [
     `commit [${blame.hash}](${options.commitLink})`,
     `Author: ${escapeMarkdown(exactAuthor(blame))}`,
-    `Date: ${escapeMarkdown(formatDateTime(blame.authorTimestamp, options.locale))}`,
+    `Date: ${escapeMarkdown(formatDateTime(annotationTimestamp(blame, options.preferCommitDate), options.locale))}`,
   ];
   if (blame.filename && options.annotatedPath && blame.filename !== options.annotatedPath) {
     lines.push(`Path: ${escapeMarkdown(blame.filename)}`);

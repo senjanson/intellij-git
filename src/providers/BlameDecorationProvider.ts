@@ -5,22 +5,72 @@ import type { GitService } from "../git/GitService";
 import { BlameInfo } from "../types";
 import { GitFileContentProvider } from "./GitFileContentProvider";
 import {
+  adjustChangesToCurrent,
+  createDetailsFor,
+  isWholeLineChange,
+  type InnerChangeType,
+  type LineModificationDetails,
+} from "./annotationLineDetails";
+import {
+  ANNOTATION_COLUMNS,
   AnnotationColorMode,
+  AnnotationColumnId,
   AnnotationThemeKind,
   buildAnnotationModel,
   buildTooltipMarkdown,
+  DEFAULT_VISIBLE_COLUMNS,
+  shiftAnnotations,
   ShortNameType,
 } from "./blamePresentation";
 
 /**
- * The annotation column sits before the code, like IntelliJ's gutter
- * annotation (Date and Author aspects). Each line's text, width and colors
- * come from {@link buildAnnotationModel}.
+ * The annotation sits before the code, like IntelliJ's gutter annotation:
+ * FillerColumn (left padding), then one decoration per column (REVISION /
+ * DATE / AUTHOR aspects, HistoryIdColumn) so View ▸ can toggle each. Line
+ * texts, widths and colors come from {@link buildAnnotationModel}. The new UI
+ * paints annotations in the UI font.
  */
 const BLAME_DECORATION_TYPE = vscode.window.createTextEditorDecorationType({
-  before: { margin: "0 1ch 0 0" },
+  before: { width: "8px" },
   rangeBehavior: vscode.DecorationRangeBehavior.ClosedOpen,
 });
+const COLUMN_DECORATION_TYPES: Record<AnnotationColumnId, vscode.TextEditorDecorationType> = Object.fromEntries(
+  ANNOTATION_COLUMNS.map((id) => [id, vscode.window.createTextEditorDecorationType({
+    // The API has no font family for attachments: VS Code writes textDecoration into the CSS rule as is.
+    // The workbench (unlike webviews) may not define --vscode-font-family: the system UI font then.
+    before: { textDecoration: "none; font-family: var(--vscode-font-family, -apple-system, BlinkMacSystemFont, Segoe UI, system-ui, sans-serif)" },
+    rangeBehavior: vscode.DecorationRangeBehavior.ClosedOpen,
+  })]),
+) as Record<AnnotationColumnId, vscode.TextEditorDecorationType>;
+const ALL_DECORATION_TYPES = [BLAME_DECORATION_TYPE, ...Object.values(COLUMN_DECORATION_TYPES)];
+
+/**
+ * Show Diff On Hover (InlineDiffFromAnnotation): DiffDrawUtil line
+ * highlighters (an "ignored" MODIFIED line under inner changes) in the merge
+ * viewer's diff colors (--mv-* in webview/merge/index.css).
+ */
+const HOVER_LINE_TYPES = {
+  INSERTED: vscode.window.createTextEditorDecorationType({
+    isWholeLine: true, light: { backgroundColor: "#bee6be" }, dark: { backgroundColor: "#294436" },
+  }),
+  DELETED: vscode.window.createTextEditorDecorationType({
+    isWholeLine: true, light: { backgroundColor: "#d6d6d6" }, dark: { backgroundColor: "#484a4a" },
+  }),
+  MODIFIED: vscode.window.createTextEditorDecorationType({
+    isWholeLine: true, light: { backgroundColor: "#c2d8f2" }, dark: { backgroundColor: "#385570" },
+  }),
+  IGNORED: vscode.window.createTextEditorDecorationType({
+    isWholeLine: true, light: { backgroundColor: "#c2d8f266" }, dark: { backgroundColor: "#38557066" },
+  }),
+};
+const HOVER_INNER_TYPES: Record<InnerChangeType, vscode.TextEditorDecorationType> = {
+  INSERTED: vscode.window.createTextEditorDecorationType({ light: { backgroundColor: "#92d392" }, dark: { backgroundColor: "#3b6e4c" } }),
+  DELETED: vscode.window.createTextEditorDecorationType({
+    light: { border: "1px solid #b8b8b8" }, dark: { border: "1px solid #656868" },
+  }),
+  MODIFIED: vscode.window.createTextEditorDecorationType({ light: { backgroundColor: "#9cbde6" }, dark: { backgroundColor: "#43698d" } }),
+};
+const HOVER_DECORATION_TYPES = [...Object.values(HOVER_LINE_TYPES), ...Object.values(HOVER_INNER_TYPES)];
 
 /** Active editor has annotations ("Annotate with Git Blame" ↔ "Close Annotations"). */
 export const BLAME_ACTIVE_CONTEXT = "intellijGit.blameActive";
@@ -49,11 +99,16 @@ interface AnnotationState {
   messages: Map<string, string>;
   generation: number;
   editTimer?: ReturnType<typeof setTimeout>;
+  /** Revision contents loaded for Show Diff On Hover ("hash:path"). */
+  contents: Map<string, Promise<string | undefined>>;
 }
 
 export class BlameDecorationProvider {
   private readonly _annotations = new Map<string, AnnotationState>();
   private readonly _disposables: vscode.Disposable[] = [];
+  /** Editor and line currently highlighted by Show Diff On Hover. */
+  private _hover?: { editor: vscode.TextEditor; line: number; generation: number };
+  private _hoverGeneration = 0;
 
   constructor(private readonly _gitServiceManager: GitServiceManager) {
     const window = vscode.window as Partial<typeof vscode.window>;
@@ -61,7 +116,20 @@ export class BlameDecorationProvider {
     const listen = <T>(event: vscode.Event<T> | undefined, handler: (value: T) => void) => {
       if (event) this._disposables.push(event(handler));
     };
-    listen(window.onDidChangeActiveTextEditor, () => this._updateContext());
+    listen(window.onDidChangeActiveTextEditor, () => {
+      this._clearHoverDiff();
+      this._updateContext();
+    });
+    // InlineDiffFromAnnotation removes the highlight when the mouse leaves the annotation.
+    listen(window.onDidChangeTextEditorSelection, () => this._clearHoverDiff());
+    listen(window.onDidChangeTextEditorVisibleRanges, () => this._clearHoverDiff());
+    const languages = vscode.languages as Partial<typeof vscode.languages> | undefined;
+    if (languages?.registerHoverProvider) {
+      this._disposables.push(languages.registerHoverProvider(
+        [{ scheme: "file" }, { scheme: GitFileContentProvider.scheme }],
+        { provideHover: (document, position) => this._onHover(document, position) },
+      ));
+    }
     listen(window.onDidChangeVisibleTextEditors, (editors) => {
       for (const editor of editors) {
         const state = this._annotations.get(editor.document.uri.toString());
@@ -74,6 +142,14 @@ export class BlameDecorationProvider {
     // View ▸ Names / Colors apply to every annotated editor, as in IntelliJ.
     listen(workspace.onDidChangeConfiguration, (event) => {
       if (!event.affectsConfiguration("intellijGit.annotate")) return;
+      // Options ▸ Ignore Whitespaces / Detect Movements annotate again (resetAllAnnotations).
+      if (
+        event.affectsConfiguration("intellijGit.annotate.ignoreWhitespaces") ||
+        event.affectsConfiguration("intellijGit.annotate.detectMovements")
+      ) {
+        this.refresh();
+        return;
+      }
       for (const state of this._annotations.values()) this._render(state);
     });
     listen(workspace.onDidChangeTextDocument, (event) => {
@@ -82,6 +158,18 @@ export class BlameDecorationProvider {
       // Line numbers shift with the edit: until the reload maps them again,
       // line actions (Show Diff, Copy Revision…) must not hit another commit.
       state.byLine = new Map();
+      this._clearHoverDiff();
+      // Annotations follow their lines and edited lines turn blank right away.
+      if (state.blames && event.contentChanges.every((change) => change.range)) {
+        state.blames = shiftAnnotations(state.blames, event.contentChanges.map((change) => ({
+          startLine: change.range.start.line,
+          startCharacter: change.range.start.character,
+          endLine: change.range.end.line,
+          endCharacter: change.range.end.character,
+          text: change.text,
+        })));
+        this._render(state);
+      }
       if (state.editTimer) clearTimeout(state.editTimer);
       state.editTimer = setTimeout(() => {
         state.editTimer = undefined;
@@ -128,9 +216,17 @@ export class BlameDecorationProvider {
       revisions: [],
       messages: new Map(),
       generation: 0,
+      contents: new Map(),
     };
     this._annotations.set(uri.toString(), state);
     this._updateContext();
+    // AnnotateLocalFileAction.isEnabled: the action is disabled for UNKNOWN, ADDED and IGNORED
+    // files (a shortcut does nothing), instead of failing with "no such ref: HEAD".
+    if (!source.revision && !(await this._isAnnotatable(source))) {
+      if (this._annotations.get(uri.toString()) === state) this.close(uri);
+      return;
+    }
+    if (this._annotations.get(uri.toString()) !== state) return;
     await this._load(state, true);
   }
 
@@ -141,7 +237,10 @@ export class BlameDecorationProvider {
     if (state.editTimer) clearTimeout(state.editTimer);
     state.generation += 1;
     this._annotations.delete(key);
-    for (const editor of this._editorsFor(key)) editor.setDecorations(BLAME_DECORATION_TYPE, []);
+    if (this._hover?.editor.document.uri.toString() === key) this._clearHoverDiff();
+    for (const editor of this._editorsFor(key)) {
+      for (const type of ALL_DECORATION_TYPES) editor.setDecorations(type, []);
+    }
     this._updateContext();
   }
 
@@ -155,8 +254,28 @@ export class BlameDecorationProvider {
     return this._annotations.get(uri.toString())?.byLine.get(line);
   }
 
+  /** Newest revision of the annotated file (AnnotatePreviousRevisionAction on a line not committed yet). */
+  getLastRevision(uri: vscode.Uri): string | undefined {
+    const state = this._annotations.get(uri.toString());
+    return state?.source.revision ?? state?.revisions[0];
+  }
+
   getSource(uri: vscode.Uri): { service: GitService; workspaceRoot: string; relativePath: string; revision?: string } | undefined {
     return this._annotations.get(uri.toString())?.source;
+  }
+
+  private async _isAnnotatable(source: AnnotationSource): Promise<boolean> {
+    let output: string;
+    try {
+      output = await source.service.git([
+        "status", "--porcelain=v2", "-z", "--ignored=matching", "--untracked-files=all", "--", `:(literal)${source.relativePath}`,
+      ]);
+    } catch {
+      return true;
+    }
+    const entry = output.split("\0").find(Boolean);
+    // "? path" unversioned, "! path" ignored, "1 A. …" added, "1 .A …" intent to add.
+    return !entry || !(entry.startsWith("? ") || entry.startsWith("! ") || /^1 (A.|.A) /.test(entry));
   }
 
   private _resolveSource(uri: vscode.Uri): AnnotationSource | undefined {
@@ -172,7 +291,7 @@ export class BlameDecorationProvider {
       return {
         service,
         workspaceRoot: service.workspaceRoot,
-        relativePath: uri.path.replace(/^\/+/, ""),
+        relativePath: GitFileContentProvider.filePath(uri),
         revision,
       };
     }
@@ -193,15 +312,20 @@ export class BlameDecorationProvider {
     const absolutePath = path.join(workspaceRoot, relativePath);
     const current = () =>
       this._annotations.get(key) === state && state.generation === generation && document.version === version;
+    const config = (vscode.workspace as Partial<typeof vscode.workspace>).getConfiguration?.("intellijGit");
+    const ignoreWhitespace = config?.get<boolean>("annotate.ignoreWhitespaces", true) ?? true;
+    const detectMovements = config?.get<"none" | "inner" | "outer">("annotate.detectMovements", "none");
+    const blameOptions = detectMovements && detectMovements !== "none" ? { ignoreWhitespace, detectMovements } : { ignoreWhitespace };
     try {
       const [blames, revisions] = await Promise.all([
         revision
-          ? service.getBlame(absolutePath, { revision })
-          : service.getBlame(absolutePath, { contents: document.getText() }),
+          ? service.getBlame(absolutePath, { revision, ...blameOptions })
+          : service.getBlame(absolutePath, { contents: document.getText(), ...blameOptions }),
         service.getFileRevisions(relativePath, revision).catch(() => []),
       ]);
       if (!current()) return;
       state.blames = blames;
+      state.contents.clear();
       state.byLine = new Map(
         blames.filter((blame) => !blame.isUncommitted).map((blame) => [blame.lineNumber - 1, blame]),
       );
@@ -227,11 +351,17 @@ export class BlameDecorationProvider {
       lineCount: document.lineCount,
       kind: this._themeKind(),
       revisions: state.revisions,
+      currentRevision: state.source.revision,
       nameType: config?.get<ShortNameType>("annotate.names", "lastname"),
       colorMode: config?.get<AnnotationColorMode>("annotate.colors", "order"),
+      columns: annotationColumns(config),
+      preferCommitDate: config?.get<boolean>("annotate.showCommitTimestamp", false),
     });
     const hovers = new Map<string, vscode.MarkdownString>();
-    const decorations: vscode.DecorationOptions[] = model.lines.map((line) => {
+    const range = (line: number) => new vscode.Range(line, 0, line, 0);
+    const filler: vscode.DecorationOptions[] = [];
+    const columns = new Map<AnnotationColumnId, vscode.DecorationOptions[]>(ANNOTATION_COLUMNS.map((id) => [id, []]));
+    for (const line of model.lines) {
       const blame = line.blame;
       let hoverMessage: vscode.MarkdownString | undefined;
       if (blame) {
@@ -242,21 +372,104 @@ export class BlameDecorationProvider {
           hovers.set(hoverKey, hoverMessage);
         }
       }
-      return {
-        range: new vscode.Range(line.line, 0, line.line, 0),
-        renderOptions: {
-          before: {
-            contentText: line.text,
-            width: `${model.width}ch`,
-            color: line.color,
-            backgroundColor: line.backgroundColor,
-            fontWeight: line.bold ? "bold" : "normal",
-          },
-        },
+      // One hover per line: the filler carries it, VS Code shows it for the whole annotation.
+      filler.push({
+        range: range(line.line),
+        renderOptions: { before: { contentText: "\u00a0", width: "8px", backgroundColor: line.backgroundColor } },
         hoverMessage,
-      };
-    });
-    for (const editor of editors) editor.setDecorations(BLAME_DECORATION_TYPE, decorations);
+      });
+      model.columns.forEach((column, index) => {
+        columns.get(column.id)!.push({
+          range: range(line.line),
+          renderOptions: {
+            before: {
+              contentText: (line.cells[index] ?? "").replace(/ /g, "\u00a0") || "\u00a0",
+              width: `${column.width + 1}ch`,
+              color: line.color,
+              backgroundColor: line.backgroundColor,
+              fontWeight: line.bold ? "bold" : "normal",
+              // An unpainted gap between the annotation and the code.
+              ...(index === model.columns.length - 1 ? { margin: "0 1ch 0 0" } : {}),
+            },
+          },
+        });
+      });
+    }
+    for (const editor of editors) {
+      editor.setDecorations(BLAME_DECORATION_TYPE, filler);
+      for (const id of ANNOTATION_COLUMNS) editor.setDecorations(COLUMN_DECORATION_TYPES[id], columns.get(id)!);
+    }
+  }
+
+  /**
+   * InlineDiffFromAnnotation.mouseMoved: hovering the annotation of a line
+   * (the injected text sits at column 0) highlights what its commit changed.
+   */
+  private _onHover(document: vscode.TextDocument, position: vscode.Position): undefined {
+    const editor = vscode.window.activeTextEditor;
+    const state = this._annotations.get(document.uri.toString());
+    const config = (vscode.workspace as Partial<typeof vscode.workspace>).getConfiguration?.("intellijGit");
+    if (
+      !state || !editor || editor.document !== document || position.character !== 0 ||
+      !(config?.get<boolean>("annotate.showDiffOnHover", true) ?? true)
+    ) {
+      this._clearHoverDiff();
+      return undefined;
+    }
+    if (this._hover?.editor === editor && this._hover.line === position.line) return undefined;
+    this._clearHoverDiff();
+    const blame = state.byLine.get(position.line);
+    if (!blame) return undefined;
+    const generation = ++this._hoverGeneration;
+    this._hover = { editor, line: position.line, generation };
+    void this._lineDetails(state, blame).then((details) => {
+      if (!details || this._hover?.generation !== generation) return;
+      this._showHoverDiff(editor, position.line, details);
+    }).catch((error) => console.warn("[IntelliJ Git] Show Diff On Hover:", error));
+    return undefined;
+  }
+
+  /** GitFileAnnotation.GitLineModificationDetailsProvider.getDetails */
+  private async _lineDetails(state: AnnotationState, blame: BlameInfo): Promise<LineModificationDetails | undefined> {
+    const load = (hash: string, filePath: string) => {
+      const key = `${hash}:${filePath}`;
+      let content = state.contents.get(key);
+      if (!content) {
+        content = state.source.service.getFileAtRevision(hash, filePath)
+          .then((text) => text.replace(/\r\n?/g, "\n"))
+          .catch(() => undefined);
+        state.contents.set(key, content);
+      }
+      return content;
+    };
+    const filePath = blame.filename || state.source.relativePath;
+    const after = await load(blame.hash, filePath);
+    if (after === undefined) return undefined;
+    const before = blame.previousHash ? await load(blame.previousHash, blame.previousFilename || filePath) : undefined;
+    return createDetailsFor(before, after, (blame.originalLineNumber ?? blame.lineNumber) - 1);
+  }
+
+  private _showHoverDiff(editor: vscode.TextEditor, line: number, details: LineModificationDetails): void {
+    if (line >= editor.document.lineCount) return;
+    const lineRange = new vscode.Range(line, 0, line, 0);
+    if (isWholeLineChange(details)) {
+      editor.setDecorations(HOVER_LINE_TYPES[details.changes[0].type], [lineRange]);
+      return;
+    }
+    editor.setDecorations(HOVER_LINE_TYPES.IGNORED, [lineRange]);
+    const current = editor.document.lineAt(line).text;
+    const inner: Record<InnerChangeType, vscode.Range[]> = { INSERTED: [], DELETED: [], MODIFIED: [] };
+    for (const change of adjustChangesToCurrent(current, details)) {
+      inner[change.type].push(new vscode.Range(line, change.start, line, change.end));
+    }
+    for (const type of Object.keys(inner) as InnerChangeType[]) editor.setDecorations(HOVER_INNER_TYPES[type], inner[type]);
+  }
+
+  private _clearHoverDiff(): void {
+    const hover = this._hover;
+    if (!hover) return;
+    this._hover = undefined;
+    for (const type of HOVER_DECORATION_TYPES) hover.editor.setDecorations(type, []);
   }
 
   private _buildHoverMessage(blame: BlameInfo, state: AnnotationState): vscode.MarkdownString {
@@ -268,6 +481,8 @@ export class BlameDecorationProvider {
         commitLink: `command:intellijGit.openCommitInLog?${args}`,
         annotatedPath: state.source.relativePath,
         message: state.messages.get(blame.hash),
+        preferCommitDate: (vscode.workspace as Partial<typeof vscode.workspace>).getConfiguration?.("intellijGit")
+          ?.get<boolean>("annotate.showCommitTimestamp", false),
       }),
     );
     md.isTrusted = { enabledCommands: ["intellijGit.openCommitInLog"] };
@@ -305,8 +520,23 @@ export class BlameDecorationProvider {
   }
 
   dispose(): void {
+    this._clearHoverDiff();
     for (const state of [...this._annotations.values()]) this.close(state.uri);
     for (const disposable of this._disposables) disposable.dispose();
     this._disposables.length = 0;
   }
+}
+
+/** View ▸ Revision / Date / Author / Commit number (VcsUtil.isAspectAvailableByDefault). */
+export function annotationColumns(config: vscode.WorkspaceConfiguration | undefined): Record<AnnotationColumnId, boolean> {
+  const setting: Record<AnnotationColumnId, string> = {
+    revision: "annotate.showRevision",
+    date: "annotate.showDate",
+    author: "annotate.showAuthor",
+    commitNumber: "annotate.showCommitNumber",
+  };
+  return Object.fromEntries(ANNOTATION_COLUMNS.map((id) => [
+    id,
+    config?.get<boolean>(setting[id], DEFAULT_VISIBLE_COLUMNS[id]) ?? DEFAULT_VISIBLE_COLUMNS[id],
+  ])) as Record<AnnotationColumnId, boolean>;
 }

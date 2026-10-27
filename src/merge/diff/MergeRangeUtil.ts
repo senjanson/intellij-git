@@ -80,6 +80,32 @@ export const MergeRangeUtil = {
     );
   },
 
+  /**
+   * getLineLeftToRightThreeSideDiffType (ThreeSideDiffColors.LEFT_TO_RIGHT): a
+   * three-side diff of successive versions, where nothing is a conflict.
+   */
+  getLineLeftToRightThreeSideDiffType(fragment: MergeLineFragment, sequences: Triple<string>, lineOffsets: Triple<LineOffsets>,
+                                      policy: ComparisonPolicy): MergeConflictType {
+    const emptiness = (side: ThreeSide) => isLineMergeIntervalEmpty(fragment, side);
+    const isLeftEmpty = emptiness("LEFT");
+    const isBaseEmpty = emptiness("BASE");
+    const isRightEmpty = emptiness("RIGHT");
+    check(!isLeftEmpty || !isBaseEmpty || !isRightEmpty);
+    if (isBaseEmpty) {
+      if (isLeftEmpty) return new MergeConflictType("INSERTED", false, true); // --=
+      if (isRightEmpty) return new MergeConflictType("DELETED", true, false); // =--
+      return new MergeConflictType("MODIFIED", true, true); // =-=
+    }
+    if (isLeftEmpty && isRightEmpty) return new MergeConflictType("MODIFIED", true, true); // -=-
+    // -==, ==-, ===
+    const unchangedLeft = compareLineMergeContents(fragment, sequences, lineOffsets, policy, "BASE", "LEFT");
+    const unchangedRight = compareLineMergeContents(fragment, sequences, lineOffsets, policy, "BASE", "RIGHT");
+    check(!unchangedLeft || !unchangedRight);
+    if (unchangedLeft) return new MergeConflictType(isRightEmpty ? "DELETED" : "MODIFIED", false, true);
+    if (unchangedRight) return new MergeConflictType(isLeftEmpty ? "INSERTED" : "MODIFIED", true, false);
+    return new MergeConflictType("MODIFIED", true, true);
+  },
+
   /** getLineThreeWayDiffType: same as getLineMergeType, without the DEFAULT-policy re-check of ignored changes. */
   getLineThreeWayDiffType(fragment: MergeLineFragment, sequences: Triple<string>, lineOffsets: Triple<LineOffsets>,
                           policy: ComparisonPolicy): MergeConflictType {

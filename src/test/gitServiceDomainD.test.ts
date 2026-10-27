@@ -79,9 +79,11 @@ describe("IntelliJ Git dialogs: commands", () => {
   it("GitNewBranchDialog: checkout, overwrite and tracking flags", async () => {
     await service.createBranchWithOptions("feature", "main^0", true, true, false);
     await service.createBranchWithOptions("topic", "origin/topic", false, false, true);
-    expect(gitCalls()).toEqual([
-      ["checkout", "-B", "feature", "--no-track", "main^0"],
-      ["branch", "--track", "topic", "origin/topic"],
+    // D22-C I5: names and start points after `--` (checkout: `--` ends the revision); the
+    // checkout resolves its target first (GitService.checkout: HEAD tells whether it happened).
+    expect(gitCalls().filter((args) => args[0] !== "rev-parse")).toEqual([
+      ["checkout", "-B", "feature", "--no-track", "main^0", "--"],
+      ["branch", "--track", "--", "topic", "origin/topic"],
     ]);
   });
 
@@ -89,8 +91,8 @@ describe("IntelliJ Git dialogs: commands", () => {
     await service.createTagWithOptions("v1", "abc123", "Release", true);
     await service.createTagWithOptions("v2", undefined, "", false);
     expect(gitCalls()).toEqual([
-      ["tag", "-f", "-a", "-m", "Release", "v1", "abc123"],
-      ["tag", "v2"],
+      ["tag", "-f", "-a", "-m", "Release", "--", "v1", "abc123"],
+      ["tag", "--", "v2"],
     ]);
   });
 
@@ -98,8 +100,8 @@ describe("IntelliJ Git dialogs: commands", () => {
     await service.pullWithFlags("origin", "main", ["--no-ff", "--no-verify"]);
     await service.pullWithFlags("origin", "main", ["--rebase"]);
     expect(gitCalls()).toEqual([
-      ["pull", "--no-ff", "--no-verify", "--no-rebase", "origin", "main"],
-      ["pull", "--rebase", "origin", "main"],
+      ["pull", "--no-ff", "--no-verify", "--no-rebase", "--", "origin", "main"],
+      ["pull", "--rebase", "--", "origin", "main"],
     ]);
   });
 
@@ -107,8 +109,8 @@ describe("IntelliJ Git dialogs: commands", () => {
     await service.rebaseWithOptions("old", "new", "topic", ["--update-refs"]);
     await service.rebaseWithOptions("ignored", undefined, undefined, ["--root"]);
     expect(gitCalls()).toEqual([
-      ["rebase", "--update-refs", "--onto", "new", "old", "topic"],
-      ["rebase", "--root"],
+      ["rebase", "--update-refs", "--onto", "new", "--", "old", "topic"],
+      ["rebase", "--root", "--"],
     ]);
   });
 
@@ -125,6 +127,6 @@ describe("IntelliJ Git dialogs: commands", () => {
 
   it("GitPushOptionsPanel: tags and skipped hooks", async () => {
     await service.pushBranch("origin", "main", false, false, "main", undefined, { tags: "--follow-tags", noVerify: true });
-    expect(gitCalls()).toEqual([["push", "--follow-tags", "--no-verify", "origin", "main"]]);
+    expect(gitCalls()).toEqual([["push", "--follow-tags", "--no-verify", "--", "origin", "main"]]);
   });
 });

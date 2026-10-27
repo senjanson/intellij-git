@@ -27,6 +27,9 @@ vi.mock("vscode", () => ({
   commands: {
     executeCommand,
   },
+  workspace: {
+    getConfiguration: () => ({ get: (_key: string, fallback?: unknown) => fallback }),
+  },
   Uri: {
     joinPath: (...parts: Array<{ fsPath?: string } | string>) => ({
       fsPath: parts
@@ -94,6 +97,8 @@ function createGitService(workspaceRoot = "/repo") {
     stageFiles: vi.fn().mockResolvedValue(undefined),
     unstageFiles: vi.fn().mockResolvedValue(undefined),
     stageHunk: vi.fn().mockResolvedValue(undefined),
+    // D22-B: the webview's hunk text is applied as that hunk of Git's bytes (GitService.hunkPatch).
+    hunkPatch: vi.fn(async (_path: string, _staged: boolean, patch: string) => patch),
     unstageHunk: vi.fn().mockResolvedValue(undefined),
     stageLines: vi.fn().mockResolvedValue(undefined),
     getWorkingDiff: vi.fn().mockResolvedValue("diff"),
@@ -106,7 +111,11 @@ function createGitService(workspaceRoot = "/repo") {
     createAmendFixup: vi.fn().mockResolvedValue(undefined),
     rebaseSkip: vi.fn().mockResolvedValue(undefined),
     git: vi.fn().mockResolvedValue(""),
+    // Git commit checks: on a branch, no config values.
+    gitAllowNonZero: vi.fn(async (args: string[]) => (args[0] === "symbolic-ref" ? "refs/heads/main\n" : "")),
     executeInteractiveRebase: vi.fn().mockResolvedValue(undefined),
+    headState: vi.fn().mockResolvedValue({ ref: "refs/heads/main", hash: "amend-hash" }),
+    squashIntoCommit: vi.fn().mockResolvedValue(undefined),
   } as any;
 }
 
@@ -271,13 +280,11 @@ describe("CommitPanelProvider", () => {
     expect(repoC.stageFile).toHaveBeenCalledWith("c.txt");
   });
 
-  it("等待确认期间切换仓库不会改变消息的目标仓库", async () => {
+  it("Rollback 不弹确认（performStageOperation），执行中切换仓库不会改变目标仓库", async () => {
     const { CommitPanelProvider } = await import("../providers/CommitPanelProvider");
     const repoA = createGitService("/repo-a");
     const repoB = createGitService("/repo-b");
     let activeService = repoA;
-    const confirmation = deferredPromise<string>();
-    showWarningMessage.mockReturnValueOnce(confirmation.promise);
     const provider = new CommitPanelProvider(
       { fsPath: "/extension" } as any,
       repoA,
@@ -292,12 +299,10 @@ describe("CommitPanelProvider", () => {
       type: "rollback-unstaged",
       paths: ["repo-a-only.ts"],
     });
-    await Promise.resolve();
-    await Promise.resolve();
     activeService = repoB;
-    confirmation.resolve("Rollback");
     await operation;
 
+    expect(showWarningMessage).not.toHaveBeenCalled();
     expect(repoA.revertUnstagedFiles).toHaveBeenCalledWith(["repo-a-only.ts"]);
     expect(repoB.revertUnstagedFiles).not.toHaveBeenCalled();
     expect(repoA.getStatus).toHaveBeenCalled();
@@ -326,9 +331,12 @@ describe("CommitPanelProvider", () => {
 
     await Promise.resolve();
     await Promise.resolve();
+    // D22-B part 2: no changelists given, so no file is shelved partially (empty `partial`).
     expect(shelveFiles).toHaveBeenCalledWith(
       ["a.ts"],
       "Work in progress",
+      false,
+      {},
     );
     expect(gitService.stageFile).not.toHaveBeenCalled();
 
@@ -353,8 +361,6 @@ describe("CommitPanelProvider", () => {
       { fsPath: "/extension" } as any,
       gitService,
     );
-    showWarningMessage.mockResolvedValueOnce("Rollback");
-
     await (provider as any)._handleMessage({
       type: "rollback-unstaged",
       paths: ["partial.ts", "new.ts", "staged-only.ts"],
@@ -374,8 +380,6 @@ describe("CommitPanelProvider", () => {
       { fsPath: "/extension" } as any,
       gitService,
     );
-    showWarningMessage.mockResolvedValueOnce("Rollback");
-
     await (provider as any)._handleMessage({
       type: "rollback-unstaged",
       paths: ["unstaged.ts"],
@@ -459,11 +463,10 @@ describe("CommitPanelProvider", () => {
       path: "after-rebase.ts",
     });
 
-    expect(gitService.executeInteractiveRebase).toHaveBeenCalledWith(
-      "parent-hash",
-      [],
-      true,
-    );
+    // D22-C #8: only the amend! commit just created is squashed into its target
+    // (GitAmendSpecificCommitSquasher), not every fixup of the branch (--autosquash).
+    expect(gitService.squashIntoCommit).toHaveBeenCalledWith("deadbeef", "amend-hash", { useFixupMessage: true });
+    expect(gitService.executeInteractiveRebase).not.toHaveBeenCalled();
     expect(gitService.stageFile).toHaveBeenCalledWith("after-rebase.ts");
   });
 
@@ -560,7 +563,9 @@ describe("CommitPanelProvider", () => {
     const webview = createWebviewView();
     const provider = new CommitPanelProvider({ fsPath: "/extension" } as any, git);
     provider.resolveWebviewView(webview.view, {} as any, {} as any);
-    await expect((provider as any)._handleMessage({ type: "stage-files", paths: ["a.ts"], requestId: 2 })).rejects.toThrow("index locked");
+    await (provider as any)._handleMessage({ type: "stage-files", paths: ["a.ts"], requestId: 2 });
+    // StagingAreaOperation reports the failure in a notification named after the operation.
+    expect(showErrorMessage).toHaveBeenCalledWith("Failed to Stage Files: index locked");
     expect(webview.postMessage).toHaveBeenCalledWith({ type: "commit-status-error", message: "status unavailable" });
     expect(webview.postMessage).toHaveBeenCalledWith({ type: "staging-operation-finished", requestId: 2, error: "index locked" });
     await (provider as any)._handleMessage({ type: "fetch-status" });
@@ -824,7 +829,9 @@ describe("CommitPanelProvider", () => {
     expect(switched.map((m) => m.workspaceRoot)).toEqual(["/a", "/b"]);
     expect(webview.postMessage).toHaveBeenCalledWith({ type: "commit-success", hash: "abc1234", generation: switched[0].generation });
     expect(repoB.getStatus).toHaveBeenCalled();
-    expect(repoA.getStatus).toHaveBeenCalledTimes(1);
+    // The Git commit checks read the status before the commit; the panel reads it once.
+    expect(repoA.getStatus).toHaveBeenCalledTimes(2);
+    expect(repoA.getStatus.mock.invocationCallOrder[0]).toBeLessThan(repoA.commit.mock.invocationCallOrder[0]);
   });
 
   it("Commit All stages the tracked changes in the same queued task before committing", async () => {
@@ -881,4 +888,29 @@ describe("CommitPanelProvider", () => {
     });
   });
 
+
+  it("Stash Silently stashes tracked changes only; Stash Files includes untracked files", async () => {
+    const { CommitPanelProvider } = await import("../providers/CommitPanelProvider");
+    const gitService = createGitService();
+    gitService.stashPush = vi.fn().mockResolvedValue(undefined);
+    const provider = new CommitPanelProvider({ fsPath: "/extension" } as any, gitService);
+    await (provider as any)._handleMessage({ type: "stash-files" });
+    expect(gitService.stashPush).toHaveBeenLastCalledWith(undefined, undefined, false);
+    await (provider as any)._handleMessage({ type: "stash-files", paths: ["new.ts"] });
+    expect(gitService.stashPush).toHaveBeenLastCalledWith(undefined, ["new.ts"], true);
+  });
+
+  it("fetch-stash-changes answers with the stash groups or the error", async () => {
+    const { CommitPanelProvider } = await import("../providers/CommitPanelProvider");
+    const gitService = createGitService();
+    const groups = [{ leftRef: "base", rightRef: "abc", files: [{ path: "a.ts", status: "modified", staged: false }] }];
+    gitService.getStashChanges = vi.fn().mockResolvedValueOnce(groups).mockRejectedValueOnce(new Error("gone"));
+    const webview = createWebviewView();
+    const provider = new CommitPanelProvider({ fsPath: "/extension" } as any, gitService);
+    provider.resolveWebviewView(webview.view, {} as any, {} as any);
+    await webview.dispatch({ type: "fetch-stash-changes", hash: "abc", requestId: 3 });
+    expect(webview.postMessage).toHaveBeenCalledWith({ type: "stash-changes-loaded", hash: "abc", requestId: 3, groups });
+    await webview.dispatch({ type: "fetch-stash-changes", hash: "abc", requestId: 4 });
+    expect(webview.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: "stash-changes-loaded", requestId: 4, groups: [], error: "gone" }));
+  });
 });

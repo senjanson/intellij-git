@@ -3,21 +3,25 @@ import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   commands: new Map<string, (...args: any[]) => any>(),
   watchers: [] as Array<{ callback: (event: string, file: string) => void; close: ReturnType<typeof vi.fn> }>,
+  workingTreeEvents: [] as Array<(uri: { path: string }) => void>,
   refreshLog: vi.fn(),
   refreshCommit: vi.fn(),
   refreshContent: vi.fn(),
   showFileHistory: vi.fn(),
+  showDirectoryHistory: vi.fn(),
   initRepo: vi.fn().mockResolvedValue(undefined),
   getCommitMessageTemplate: vi.fn().mockResolvedValue(""),
   commit: vi.fn(),
   push: vi.fn().mockResolvedValue(undefined),
   openPushDialog: vi.fn().mockResolvedValue(undefined),
   isGitRepo: vi.fn().mockResolvedValue(false),
+  runCommitAndPush: vi.fn().mockResolvedValue(false),
 }));
 
 vi.mock("fs", () => ({
   existsSync: (file: string) => file === "/repo/.git",
-  statSync: () => ({ isDirectory: () => true }),
+  // Source files are files, everything else (repository and .git folders) a directory.
+  statSync: (file: string) => ({ isDirectory: () => !String(file).endsWith(".ts") }),
   watch: (_path: string, _options: unknown, callback: (event: string, file: string) => void) => {
     const watcher = { callback, close: vi.fn() };
     mocks.watchers.push(watcher);
@@ -39,7 +43,12 @@ vi.mock("../providers/GitLogPanelProvider", () => ({
     static viewType = "log";
     refresh = mocks.refreshLog;
     showFileHistory = mocks.showFileHistory;
+    showDirectoryHistory = mocks.showDirectoryHistory;
     openPushDialog = mocks.openPushDialog;
+    // GitPushAfterCommitDialog.showOrPush with the default settings: show the dialog.
+    pushWithoutDialog = vi.fn().mockResolvedValue(false);
+    setCommitMessageSetter() {}
+    setProject() {}
   },
 }));
 vi.mock("../providers/CommitPanelProvider", () => ({
@@ -47,8 +56,16 @@ vi.mock("../providers/CommitPanelProvider", () => ({
     static viewType = "commit";
     refresh = mocks.refreshCommit;
     setPushDialogOpener() {}
+    setProject() {}
     setMergeHandlers() {}
+    runCommitAndPush = mocks.runCommitAndPush;
+    onDidLoadStatus() { return { dispose() {} }; }
+    watchDocuments() { return { dispose() {} }; }
   },
+}));
+vi.mock("../providers/VcsEditorIntegration", () => ({
+  gitRepositoryRoots: () => ["/repo"],
+  registerVcsEditorIntegration: vi.fn(),
 }));
 vi.mock("../providers/BlameDecorationProvider", () => ({
   BlameDecorationProvider: class { dispose() {} refresh() {} },
@@ -71,10 +88,14 @@ vi.mock("vscode", () => {
       onDidCloseTextDocument: disposable,
       onDidChangeWorkspaceFolders: disposable,
       getConfiguration: () => ({ get: () => false }),
-      createFileSystemWatcher: () => ({ ...disposable(), onDidChange() {}, onDidCreate() {}, onDidDelete() {} }),
+      createFileSystemWatcher: () => {
+        const listen = (handler: (uri: { path: string }) => void) => { mocks.workingTreeEvents.push(handler); };
+        return { ...disposable(), onDidChange: listen, onDidCreate: listen, onDidDelete: listen };
+      },
     },
     window: {
       registerWebviewViewProvider: disposable,
+      createTreeView: () => ({ dispose: vi.fn(), selection: [] }),
       onDidChangeActiveTextEditor: disposable,
       showInformationMessage: vi.fn(),
       showErrorMessage: vi.fn(),
@@ -84,6 +105,8 @@ vi.mock("vscode", () => {
       createStatusBarItem: () => ({ show: vi.fn(), hide: vi.fn(), dispose: vi.fn() }),
     },
     StatusBarAlignment: { Left: 1, Right: 2 },
+    languages: { registerCodeLensProvider: disposable },
+    EventEmitter: class { event = vi.fn(); fire = vi.fn(); dispose() {} },
     Uri: { file: (fsPath: string) => ({ fsPath, scheme: "file", toString: () => `file://${fsPath}` }) },
     commands: {
       executeCommand: vi.fn(),
@@ -93,6 +116,7 @@ vi.mock("vscode", () => {
       },
     },
     ProgressLocation: { Notification: 15 },
+    ExtensionMode: { Production: 1, Development: 2, Test: 3 },
   };
 });
 
@@ -102,10 +126,13 @@ describe("extension lifecycle and command completion", () => {
     vi.useFakeTimers();
     vi.clearAllMocks();
     mocks.watchers.length = 0;
+    mocks.workingTreeEvents.length = 0;
     mocks.commands.clear();
     subscriptions = [];
     const { activate } = await import("../extension");
     activate({ subscriptions } as any);
+    // Activation loads the status once (the change markers and file colors need it).
+    mocks.refreshCommit.mockClear();
   });
   afterEach(() => {
     subscriptions.forEach((item) => item.dispose());
@@ -120,6 +147,18 @@ describe("extension lifecycle and command completion", () => {
     expect(mocks.refreshLog).not.toHaveBeenCalled();
     expect(mocks.refreshCommit).toHaveBeenCalledTimes(1);
     expect(mocks.refreshContent).toHaveBeenCalledTimes(1);
+  });
+
+  it("Git's own files in the working tree do not refresh the status, other files do", async () => {
+    // Each refresh's `git status` creates .git/index.lock; reacting to it
+    // refreshed the status in an endless loop.
+    for (const fire of mocks.workingTreeEvents) fire({ path: "/repo/.git/index.lock" });
+    for (const fire of mocks.workingTreeEvents) fire({ path: "/repo/sub/.git/HEAD" });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(mocks.refreshCommit).not.toHaveBeenCalled();
+    mocks.workingTreeEvents[0]({ path: "/repo/src/a.git.ts" });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(mocks.refreshCommit).toHaveBeenCalledTimes(1);
   });
 
   it("disposal cancels delayed refresh callbacks", async () => {
@@ -161,6 +200,13 @@ describe("extension lifecycle and command completion", () => {
     expect(mocks.showFileHistory).toHaveBeenCalledWith("src/file.ts", expect.objectContaining({ workspaceRoot: "/repo" }));
   });
 
+  it("Show History of a folder opens a Log tab filtered to it (E-02, VcsLogDirectoryHistoryProvider)", async () => {
+    mocks.showFileHistory.mockClear();
+    await mocks.commands.get("intellijGit.showFileHistory")!({ scheme: "file", fsPath: "/repo/src" });
+    expect(mocks.showDirectoryHistory).toHaveBeenCalledWith("src", expect.objectContaining({ workspaceRoot: "/repo" }));
+    expect(mocks.showFileHistory).not.toHaveBeenCalled();
+  });
+
   it("commit-and-push command promise waits for the actual operation", async () => {
     let release!: (hash: string) => void;
     mocks.commit.mockImplementationOnce(() => new Promise((resolve) => { release = resolve; }));
@@ -174,6 +220,16 @@ describe("extension lifecycle and command completion", () => {
     expect(mocks.openPushDialog).toHaveBeenCalledOnce();
     expect(mocks.push).not.toHaveBeenCalled();
   });
+
+  it("commit-and-push runs the Commit view's Commit and Push… with its message (Git.Commit.And.Push.Executor)", async () => {
+    mocks.runCommitAndPush.mockResolvedValueOnce(true);
+    const vscode = await import("vscode");
+    await mocks.commands.get("intellijGit.commitAndPush")!();
+    expect(vscode.commands.executeCommand).toHaveBeenCalledWith("intellijGit.commitPanel.focus");
+    expect(mocks.runCommitAndPush).toHaveBeenCalledOnce();
+    expect(vscode.window.showInputBox).not.toHaveBeenCalled();
+    expect(mocks.commit).not.toHaveBeenCalled();
+  });
 });
 
 describe("Project View Git menu", () => {
@@ -182,6 +238,8 @@ describe("Project View Git menu", () => {
     const { activate } = await import("../extension");
     const subscriptions: Array<{ dispose(): void }> = [];
     activate({ subscriptions } as any);
+    // Activation loads the status once (the change markers and file colors need it).
+    mocks.refreshCommit.mockClear();
     const uri = { scheme: "file", fsPath: "/repo/src/file.ts" };
     await mocks.commands.get("intellijGit.showFileHistory")!(uri, [uri]);
     expect(mocks.showFileHistory).toHaveBeenCalledWith("src/file.ts", expect.objectContaining({ workspaceRoot: "/repo" }));

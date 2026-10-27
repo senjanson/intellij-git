@@ -6,6 +6,8 @@ export interface CommitInfo {
   /** File history: the file's path in this commit (it may have been renamed since). */
   historyPath?: string;
   shortHash: string;
+  /** A log of several Git roots: the root of the commit (VcsLogRootColumn). */
+  root?: string;
   subject: string;
   body: string;
   authorName: string;
@@ -46,6 +48,12 @@ export interface GraphLine {
   arrow?: boolean;
   /** Edge cut off in the adjacent row: a short stub instead of a full half-line. */
   terminal?: boolean;
+  /** GraphEdgeType.DOTTED: the edge replacing a collapsed linear branch. */
+  dotted?: boolean;
+  /** A dotted edge: its collapsed fragment ("upHash>downHash"), expanded by a click (LINEAR_EXPAND_CASE). */
+  fragment?: string;
+  /** An arrow: the commit at the other end of the long edge (GraphAnswer.getCommitToJump). */
+  jump?: string;
 }
 
 export interface GraphRow {
@@ -82,6 +90,8 @@ export interface WorktreeInfo {
   lockedReason?: string;
   prunable?: boolean;
   prunableReason?: string;
+  /** GitWorkingTree.isCurrent */
+  current?: boolean;
 }
 
 export type FileStatus =
@@ -122,6 +132,8 @@ export interface LogFilter {
   firstParent?: boolean;
   /** Graph Options: No Merges (VcsLogParentFilter, `--no-merges`). */
   noMerges?: boolean;
+  /** VcsLogRootFilter: the visible Git roots of a log of several; all when omitted. */
+  roots?: string[];
 }
 
 export interface BranchTreeNode {
@@ -140,6 +152,8 @@ export interface ShelfEntry {
   createdAt: number;
   files: FileChange[];
   patches: Record<string, ShelfPatchEntry>;
+  recycled?: boolean;
+  deleted?: boolean;
 }
 
 export type ShelfPatchEntry =
@@ -152,6 +166,8 @@ export interface StashEntry {
   hash: string;
   message: string;
   date: string;
+  /** Its repository (CommitRootInfo.path) when the project has several roots. */
+  root?: string;
 }
 
 export interface RemoteInfo {
@@ -176,6 +192,9 @@ export interface Changelist {
   name: string;
   isDefault: boolean;
   files: string[];
+  comment?: string;
+  /** Partial changelists: files of other changelists with some changed lines in this one. */
+  partial?: string[];
 }
 
 // ── Interactive Rebase ──
@@ -196,8 +215,11 @@ export interface RebaseEntry {
 // ── Console ──
 
 export interface ConsoleEntry {
+  id: number;
+  /** The working directory printed as "[root]". */
+  root: string;
   command: string;
-  output: string;
+  lines: Array<{ text: string; error: boolean }>;
   isError: boolean;
   timestamp: number;
 }

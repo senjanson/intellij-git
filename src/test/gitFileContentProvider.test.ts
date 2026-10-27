@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 const fired = vi.hoisted(() => vi.fn());
 const documents = vi.hoisted(() => [] as any[]);
 vi.mock("vscode", () => ({
-  Uri: { from: (value: unknown) => value },
+  Uri: { from: (value: unknown) => value, file: (fsPath: string) => ({ scheme: "file", fsPath }) },
   workspace: { textDocuments: documents },
   EventEmitter: class { event = vi.fn(); fire = fired; dispose() {} },
 }));
@@ -11,13 +11,14 @@ import { GitFileContentProvider } from "../providers/GitFileContentProvider";
 
 describe("GitFileContentProvider", () => {
   it("preserves reserved filename characters and the originating repository", async () => {
-    const getFileAtRevision = vi.fn().mockResolvedValue("content");
-    const manager = { getGitServiceByRoot: vi.fn().mockReturnValue({ getFileAtRevision }) };
+    // D22-B: Git's bytes of the version, decoded as the file is.
+    const getFileBytes = vi.fn().mockResolvedValue(Buffer.from("content"));
+    const manager = { getGitServiceByRoot: vi.fn().mockReturnValue({ workspaceRoot: "/repo #?", getFileBytes }) };
     const provider = new GitFileContentProvider(manager as any);
     const uri = GitFileContentProvider.createUri("nested/a #?文\t.txt", "abc", "/repo #?");
     expect(await provider.provideTextDocumentContent(uri)).toBe("content");
     expect(manager.getGitServiceByRoot).toHaveBeenCalledWith("/repo #?");
-    expect(getFileAtRevision).toHaveBeenCalledWith("abc", "nested/a #?文\t.txt");
+    expect(getFileBytes).toHaveBeenCalledWith("abc:nested/a #?文\t.txt");
   });
 
   it("an explicit empty side works even after its workspace is removed", async () => {
@@ -28,17 +29,17 @@ describe("GitFileContentProvider", () => {
   });
 
   it("only missing paths become empty files, while revision failures remain visible", async () => {
-    const getFileAtRevision = vi.fn()
+    const getFileBytes = vi.fn()
       .mockRejectedValueOnce(new Error("fatal: path 'file' does not exist in 'abc'"))
       .mockRejectedValueOnce(new Error("fatal: invalid object name 'abc'."));
-    const provider = new GitFileContentProvider({ getGitService: () => ({ getFileAtRevision }) } as any);
+    const provider = new GitFileContentProvider({ getGitService: () => ({ workspaceRoot: "/repo", getFileBytes }) } as any);
     const uri = GitFileContentProvider.createUri("file", "abc");
     expect(await provider.provideTextDocumentContent(uri)).toBe("");
     await expect(provider.provideTextDocumentContent(uri)).rejects.toThrow("invalid object name");
   });
   it("a conflicted file's index side is empty", async () => {
-    const getFileFromIndex = vi.fn().mockRejectedValue(new Error("fatal: path 'file' is in the index, but not at stage 0"));
-    const provider = new GitFileContentProvider({ getGitService: () => ({ getFileFromIndex }) } as any);
+    const getFileBytes = vi.fn().mockRejectedValue(new Error("fatal: path 'file' is in the index, but not at stage 0"));
+    const provider = new GitFileContentProvider({ getGitService: () => ({ workspaceRoot: "/repo", getFileBytes }) } as any);
     expect(await provider.provideTextDocumentContent(GitFileContentProvider.createUri("file", "__index__"))).toBe("");
   });
 

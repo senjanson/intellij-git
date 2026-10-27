@@ -38,6 +38,16 @@ export function getLineMergeType(
   return MergeRangeUtil.getLineMergeType(fragment, sequences, lineOffsets, policy);
 }
 
+/** MergeRangeUtil.getLineLeftToRightThreeSideDiffType: the type of a chunk in a three-side diff (no conflicts). */
+export function getLineLeftToRightThreeSideDiffType(
+  fragment: MergeLineFragment,
+  sequences: readonly [string, string, string],
+  lineOffsets: readonly [LineOffsets, LineOffsets, LineOffsets],
+  policy: ComparisonPolicy = "DEFAULT",
+): MergeConflictType {
+  return MergeRangeUtil.getLineLeftToRightThreeSideDiffType(fragment, sequences, lineOffsets, policy);
+}
+
 /** ComparisonMergeUtil.tryResolveConflict: "magic wand" resolve of conflicting chunk texts, `null` if impossible. */
 export function tryResolveConflict(left: string, base: string, right: string): string | null {
   return ComparisonMergeUtil.tryResolveConflict(left, base, right);
