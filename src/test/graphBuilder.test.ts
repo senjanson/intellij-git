@@ -230,6 +230,28 @@ describe("GraphBuilder (IntelliJ PrintElementGenerator layout)", () => {
     expect(GraphBuilder.recommendedWidth([2, 2, 2, 2])).toBe(2);
   });
 
+  it("recommended width counts the edges between rows, so the text of every row starts at the same x", () => {
+    // Edges between rows (calculateRecommendedWidth): 1, 2, 3, 3 → 3; the rows' own elements (1, 2, 3, 1) give 2.
+    const rows = GraphBuilder.buildGraph([
+      makeCommit("c0", ["c3"]),
+      makeCommit("c1", ["c3"]),
+      makeCommit("c2", ["c3"]),
+      makeCommit("c3", []),
+    ]);
+    expect(rows.map((row) => row.graphRow!.width)).toEqual([3, 3, 3, 3]);
+  });
+
+  it("a parent that is not loaded counts as one down arrow of its row (NOT_LOAD_COMMIT), not as an open edge", () => {
+    // Widths 2, 2, 1, 1 → 2; counted as open edges they would be 2, 3, 3, 2 → 3.
+    const rows = GraphBuilder.buildGraph([
+      makeCommit("c0", ["c1", "missing0"]),
+      makeCommit("c1", ["c2", "missing1"]),
+      makeCommit("c2", ["c3"]),
+      makeCommit("c3", []),
+    ]);
+    expect(rows.map((row) => row.graphRow!.width)).toEqual([2, 2, 2, 2]);
+  });
+
   it("graph colors match DefaultColorGenerator for the Islands saturation/brightness", () => {
     expect(javaHashCode("main")).toBe(3343801);
     expect(graphColor(javaHashCode("main"), 0.6, 0.6)).toBe("#3d8a99");

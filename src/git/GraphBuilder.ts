@@ -420,7 +420,34 @@ export class GraphBuilder {
       return isVisible(edge, row) ? edgePositions[row].get(edge.id) : undefined;
     };
 
-    const recommendedWidth = Math.min(MAX_GRAPH_WIDTH, GraphBuilder.recommendedWidth(visibleRows.map((elements) => elements.length)));
+    // PrintElementGeneratorImpl.calculateRecommendedWidth: a row's width is the edges between it and
+    // its neighbours (a merge's two parent edges both count), not the elements of the row.
+    const rowWidths: number[] = [];
+    const open = new Set<Edge>();
+    let edgesCount = 0;
+    for (let row = 0; row < n; row++) {
+      let upArrows = 0;
+      let downArrows = 0;
+      for (const edge of incomingByRow[row]) open.delete(edge);
+      for (const edge of outgoingByRow[row]) {
+        // A parent that is not loaded is a NOT_LOAD_COMMIT edge: a special edge, one down arrow of its row.
+        if (edge.down === Number.POSITIVE_INFINITY) downArrows++;
+        else open.add(edge);
+      }
+      let newEdgesCount = 0;
+      for (const edge of open) {
+        if (edge.down - edge.up < longEdgeSize || Math.min(row - edge.up, edge.down - row) <= visiblePartSize) {
+          newEdgesCount++;
+        } else {
+          const arrow = arrowType(edge, row);
+          if (arrow === 1) downArrows++;
+          else if (arrow === -1) upArrows++;
+        }
+      }
+      rowWidths.push(Math.max(edgesCount + upArrows, newEdgesCount + downArrows));
+      edgesCount = newEdgesCount;
+    }
+    const recommendedWidth = Math.min(MAX_GRAPH_WIDTH, GraphBuilder.recommendedWidth(rowWidths));
     for (let row = 0; row < n; row++) {
       const lines: GraphLine[] = [];
       const node = nodePositions[row];
