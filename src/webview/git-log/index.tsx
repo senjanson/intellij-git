@@ -65,7 +65,8 @@ type PersistedLogUiState = {
   consoleScrollToEnd?: boolean;
   expandedBranchKeys?: Record<string, boolean>;
   selectedBranch?: string;
-  refsPanelWidth?: number;
+  /** vcs.branch.view.splitter.proportion: the branches tree's share of the Log (default 0.3). */
+  refsSplitProportion?: number;
   changesSplitProportion?: number;
   detailsSplitProportion?: number;
   compactRefs?: boolean;
@@ -269,7 +270,7 @@ let state = {
     "group:tags": false,
   },
   selectedBranch: persistedUiState.selectedBranch || "",
-  refsPanelWidth: persistedUiState.refsPanelWidth || 220,
+  refsSplitProportion: persistedUiState.refsSplitProportion || 0.3,
   changesSplitProportion: persistedUiState.changesSplitProportion || 0.7,
   detailsSplitProportion: persistedUiState.detailsSplitProportion || 0.7,
   compactRefs: persistedUiState.compactRefs !== false,
@@ -319,7 +320,7 @@ function persistUiState(): void {
     showRootNames: state.showRootNames,
     expandedBranchKeys: state.expandedBranchKeys,
     selectedBranch: state.selectedBranch,
-    refsPanelWidth: state.refsPanelWidth,
+    refsSplitProportion: state.refsSplitProportion,
     changesSplitProportion: state.changesSplitProportion,
     detailsSplitProportion: state.detailsSplitProportion,
     compactRefs: state.compactRefs,
@@ -1514,17 +1515,12 @@ function render(): void {
   }
   if (state.activeTab === "worktrees") state.activeTab = "log";
 
-  const renderedRefsWidth = Math.min(
-    state.refsPanelWidth,
-    Math.max(148, window.innerWidth - 300),
-  );
-
   root.innerHTML = `
     <div class="toolwindow-shell">
       ${renderToolWindowTabs()}
       <div class="git-log-container main-log-layout ${state.refsVisible && !state.fileHistoryMode ? "" : "refs-hidden"} ${state.fileHistoryMode ? "file-history-layout" : ""}">
-        ${renderBranchesPane(renderedRefsWidth)}
-        <div class="resize-handle" id="resize-left" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Resize refs panel" aria-valuemin="148" aria-valuemax="${Math.max(148, Math.min(420, window.innerWidth - 300))}" aria-valuenow="${Math.round(renderedRefsWidth)}"></div>
+        ${renderBranchesPane()}
+        <div class="resize-handle" id="resize-left" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Resize refs panel" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(getRefsSplitProportion() * 100)}"></div>
         <main class="log-main">
           <!-- MainFrame: toolbar + table on the left, changes browser over the
                commit details on the right (OnePixelSplitter, proportion 0.7). -->
@@ -3766,13 +3762,13 @@ function highlightBranchLabel(label: string, pattern: string): string {
 
 // ── Rendering ──
 
-function renderBranchesPane(width: number): string {
+function renderBranchesPane(): string {
   const hidden = !state.refsVisible || state.fileHistoryMode;
   const stripe = hidden && !state.fileHistoryMode
     ? `<button class="branches-stripe" id="branches-stripe" title="Branches" aria-label="Show Branches"><span class="codicon codicon-chevron-right"></span><span class="branches-stripe-text">Branches</span></button>`
     : "";
   return `${stripe}
-        <aside class="branch-panel" id="branch-panel" style="width:${width}px;min-width:${width}px;max-width:${width}px">
+        <aside class="branch-panel" id="branch-panel" style="${refsPanelStyle(getRefsSplitProportion())}">
           <div class="branches-toolbar" id="branches-toolbar" role="toolbar" aria-orientation="vertical" aria-label="Branches pane actions">
             <button class="icon-btn" data-branches-action="hide" title="Hide Git Branches"><span class="codicon codicon-chevron-left"></span></button>
             <span class="branches-toolbar-separator" role="separator"></span>
@@ -7683,16 +7679,14 @@ function setupResizeHandles(): void {
   const detailPanel = document.getElementById("detail-panel");
 
   if (leftHandle && branchPanel) {
-    setupHorizontalResize(
+    setupProportionSplitter(
       leftHandle,
-      branchPanel,
-      148,
-      Math.max(148, Math.min(420, window.innerWidth - 300)),
+      () => document.querySelector<HTMLElement>(".main-log-layout"),
       false,
-      (width) => {
-      state.refsPanelWidth = width;
-      persistUiState();
-      },
+      getRefsSplitBounds,
+      applyRefsSplit,
+      getActualRefsSplitProportion,
+      { start: BRANCHES_TOOLBAR_WIDTH, end: REFS_HANDLE_WIDTH },
     );
   }
   if (rightHandle && detailPanel) {
@@ -7726,11 +7720,15 @@ function setupResponsiveLayout(): void {
     main.classList.toggle("toolbar-compact", width < 600);
     main.classList.toggle("toolbar-very-compact", width < 460);
     layoutFilterStrip();
+    syncRefsSplitAria();
     if (_scrollEl) renderVisible();
   };
   apply();
   _layoutResizeObserver = new ResizeObserver(apply);
   _layoutResizeObserver.observe(tablePane);
+  // A Log held at its minimum keeps the table's width while the branches pane shrinks.
+  const branchPanel = document.getElementById("branch-panel");
+  if (branchPanel) _layoutResizeObserver.observe(branchPanel);
 }
 
 function setupHorizontalResize(
@@ -7791,6 +7789,61 @@ function setupHorizontalResize(
   });
 }
 
+/**
+ * BranchesInGitLogUiFactoryProvider: OnePixelSplitter("vcs.branch.view.splitter.proportion", 0.3) between
+ * the branches tree and the Log. The pane's toolbar (ExpandablePanelController) sits left of the split.
+ */
+const BRANCHES_TOOLBAR_WIDTH = 28;
+const REFS_HANDLE_WIDTH = 3;
+const REFS_PANEL_MIN_WIDTH = 148;
+const LOG_MIN_WIDTH = 300;
+
+function getRefsSplitProportion(): number {
+  return Math.max(0, Math.min(1, state.refsSplitProportion || 0.3));
+}
+
+/**
+ * A percentage of the layout, so the split keeps its proportion when the Log is resized. The
+ * minimums (branches pane 148px, Log 300px) are CSS bounds of the width: they hold on the first
+ * render, a restored proportion and a resized Log, not only while dragging. A Log too narrow for
+ * both keeps the branches pane's minimum.
+ */
+function refsPanelStyle(proportion: number): string {
+  const width = `calc(${BRANCHES_TOOLBAR_WIDTH}px + (100% - ${BRANCHES_TOOLBAR_WIDTH + REFS_HANDLE_WIDTH}px) * ${proportion.toFixed(4)})`;
+  const max = `max(${REFS_PANEL_MIN_WIDTH}px, calc(100% - ${LOG_MIN_WIDTH + REFS_HANDLE_WIDTH}px))`;
+  return `flex:0 0 auto;width:${width};min-width:${REFS_PANEL_MIN_WIDTH}px;max-width:${max}`;
+}
+
+/**
+ * The branches pane's actual share of the split: the CSS bounds may hold it off the preferred
+ * proportion, which is kept for a wider Log. The arrow keys and the ARIA value start from here.
+ */
+function getActualRefsSplitProportion(): number {
+  const layout = document.querySelector<HTMLElement>(".main-log-layout")?.getBoundingClientRect().width ?? 0;
+  const panel = document.getElementById("branch-panel")?.getBoundingClientRect().width ?? 0;
+  const width = layout - BRANCHES_TOOLBAR_WIDTH - REFS_HANDLE_WIDTH;
+  if (width <= 0 || panel <= 0) return getRefsSplitProportion();
+  return Math.max(0, Math.min(1, (panel - BRANCHES_TOOLBAR_WIDTH) / width));
+}
+
+function syncRefsSplitAria(): void {
+  document.getElementById("resize-left")?.setAttribute("aria-valuenow", String(Math.round(getActualRefsSplitProportion() * 100)));
+}
+
+/** The same minimums as proportions of the split, at the current width. */
+function getRefsSplitBounds(): { min: number; max: number } {
+  const layout = document.querySelector<HTMLElement>(".main-log-layout")?.getBoundingClientRect().width || window.innerWidth;
+  const width = Math.max(layout - BRANCHES_TOOLBAR_WIDTH - REFS_HANDLE_WIDTH, 1);
+  const min = Math.min(1, (REFS_PANEL_MIN_WIDTH - BRANCHES_TOOLBAR_WIDTH) / width);
+  return { min, max: Math.max(min, 1 - LOG_MIN_WIDTH / width) };
+}
+
+function applyRefsSplit(proportion: number): void {
+  state.refsSplitProportion = proportion;
+  const panel = document.getElementById("branch-panel");
+  if (panel) panel.setAttribute("style", refsPanelStyle(proportion));
+}
+
 /** MainFrame CHANGES_SPLITTER_PROPORTION: the table's share of the width (default 0.7). */
 function getChangesSplitProportion(): number {
   return Math.max(0.2, Math.min(0.85, state.changesSplitProportion || 0.7));
@@ -7802,8 +7855,9 @@ function getDetailsSplitProportion(): number {
 }
 
 /**
- * OnePixelSplitter between two flex panes. `container` spans both panes;
- * `apply` receives the first pane's proportion and lays the panes out.
+ * OnePixelSplitter between two flex panes. `container` spans both panes, less
+ * `inset` pixels outside the split at its start and end; `apply` receives the
+ * first pane's proportion and lays the panes out.
  */
 function setupProportionSplitter(
   handle: HTMLElement,
@@ -7812,6 +7866,7 @@ function setupProportionSplitter(
   bounds: () => { min: number; max: number },
   apply: (proportion: number) => void,
   current: () => number,
+  inset: { start: number; end: number } = { start: 0, end: 0 },
 ): void {
   const clamp = (value: number) => {
     const { min, max } = bounds();
@@ -7824,8 +7879,9 @@ function setupProportionSplitter(
   };
   const onMouseMove = (event: MouseEvent) => {
     const box = container()?.getBoundingClientRect();
-    if (!box || (vertical ? box.height : box.width) <= 0) return;
-    update(vertical ? (event.clientY - box.top) / box.height : (event.clientX - box.left) / box.width);
+    const size = (box ? (vertical ? box.height : box.width) : 0) - inset.start - inset.end;
+    if (!box || size <= 0) return;
+    update(((vertical ? event.clientY - box.top : event.clientX - box.left) - inset.start) / size);
   };
   const onMouseUp = () => {
     document.removeEventListener("mousemove", onMouseMove);

@@ -4109,12 +4109,6 @@ body.vscode-high-contrast-light .file-node.selected {
 }
 
 @media (max-width: 760px) {
-  .main-log-layout .branch-panel {
-    width: 170px !important;
-    min-width: 170px !important;
-    max-width: 170px !important;
-  }
-
   .filter-toolbar {
     overflow-x: auto;
     overflow-y: hidden;
@@ -4189,12 +4183,6 @@ body.vscode-high-contrast-light .file-node.selected {
 }
 
 @media (max-width: 560px) {
-  .main-log-layout .branch-panel {
-    width: 148px !important;
-    min-width: 148px !important;
-    max-width: 148px !important;
-  }
-
   .commit-list-header .col-date,
   .commit-row .col-date,
   .commit-list-header .col-resizer[data-col="date"] {

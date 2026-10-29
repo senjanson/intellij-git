@@ -344,4 +344,17 @@ describe("B7 webview texts", () => {
     expect(source).toContain("No linked worktrees");
     expect(source).toContain('okLabel: "Create and Open Worktree"');
   });
+
+  it("the branches pane is a proportion splitter (vcs.branch.view.splitter.proportion, 0.3) that a narrow Log does not pin", () => {
+    expect(source).toContain("refsSplitProportion: persistedUiState.refsSplitProportion || 0.3,");
+    // The arrow keys start from the pane's actual width, which the CSS bounds may hold off the preferred proportion.
+    expect(source).toMatch(/setupProportionSplitter\(\s*leftHandle,[\s\S]*?getRefsSplitBounds,\s*applyRefsSplit,\s*getActualRefsSplitProportion,/);
+    expect(source).toMatch(/const apply = \(\) => \{[\s\S]*?syncRefsSplitAria\(\);[\s\S]*?_layoutResizeObserver\.observe\(branchPanel\);/);
+    // A fixed width with !important would win over the drag (the Log narrower than 760px or 560px).
+    expect(css).not.toMatch(/\.branch-panel \{[^}]*!important/);
+    // The minimums are bounds of the width itself, so a resized Log or a restored proportion keeps them.
+    expect(source).toContain("return `flex:0 0 auto;width:${width};min-width:${REFS_PANEL_MIN_WIDTH}px;max-width:${max}`;");
+    expect(source).toContain("const max = `max(${REFS_PANEL_MIN_WIDTH}px, calc(100% - ${LOG_MIN_WIDTH + REFS_HANDLE_WIDTH}px))`;");
+    expect(source).not.toContain("refsPanelWidth");
+  });
 });
