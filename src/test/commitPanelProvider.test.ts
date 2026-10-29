@@ -654,6 +654,21 @@ describe("CommitPanelProvider", () => {
     expect(webview.view.badge).toEqual({ value: 1, tooltip: "1 changed file" });
   });
 
+  it("clears the badge with a badge of 0 when the last change is committed", async () => {
+    // A webview view's badge set to undefined keeps the number shown on the activity bar.
+    const { CommitPanelProvider } = await import("../providers/CommitPanelProvider");
+    const git = createGitService();
+    git.getStatus.mockResolvedValue({ staged: [], unstaged: [{ path: "a.ts", staged: false }, { path: "b.ts", staged: false }] });
+    const webview = createWebviewView();
+    const provider = new CommitPanelProvider({ fsPath: "/extension" } as any, git);
+    provider.resolveWebviewView(webview.view, {} as any, {} as any);
+    await webview.dispatch({ type: "fetch-status" });
+    expect(webview.view.badge).toEqual({ value: 2, tooltip: "2 changed files" });
+    git.getStatus.mockResolvedValue({ staged: [], unstaged: [] });
+    await webview.dispatch({ type: "fetch-status" });
+    expect(webview.view.badge).toEqual({ value: 0, tooltip: "" });
+  });
+
   it("rejects an old view's action after the active repository changes", async () => {
     const { CommitPanelProvider } = await import("../providers/CommitPanelProvider");
     const repoA = createGitService("/a");

@@ -4135,14 +4135,12 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
 
   private _updateBadge(count: number): void {
     if (!this._view) return;
-    this._view.badge =
-      count > 0
-        ? {
-            value: count,
-            tooltip:
-              count === 1 ? "1 changed file" : `${count} changed files`,
-          }
-        : undefined;
+    // A webview view's badge set to undefined keeps the number already shown on the
+    // activity bar; a badge of 0 is not drawn, so it clears the number.
+    this._view.badge = {
+      value: count,
+      tooltip: count === 0 ? "" : count === 1 ? "1 changed file" : `${count} changed files`,
+    };
   }
 
   private _postMessage(msg: ExtensionToWebviewMessage): void {
