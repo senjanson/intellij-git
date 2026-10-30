@@ -1,4 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
 
 const showErrorMessage = vi.fn();
 const showInformationMessage = vi.fn();
@@ -6,6 +9,9 @@ const showWarningMessage = vi.fn();
 const showQuickPick = vi.fn();
 const showInputBox = vi.fn();
 const executeCommand = vi.fn();
+/** The open documents (workspace.textDocuments) and Save All (the view saves before an operation). */
+const mockDocuments: Array<{ uri: { scheme: string; fsPath: string }; isDirty: boolean }> = [];
+const saveAll = vi.fn().mockResolvedValue(true);
 
 const mockShelfEntries: any[] = [];
 const shelveFiles = vi.fn().mockResolvedValue(undefined);
@@ -29,6 +35,8 @@ vi.mock("vscode", () => ({
   },
   workspace: {
     getConfiguration: () => ({ get: (_key: string, fallback?: unknown) => fallback }),
+    get textDocuments() { return mockDocuments; },
+    saveAll: (...args: unknown[]) => saveAll(...args),
   },
   Uri: {
     joinPath: (...parts: Array<{ fsPath?: string } | string>) => ({
@@ -163,6 +171,8 @@ describe("CommitPanelProvider", () => {
     unshelve.mockResolvedValue(undefined);
     mockShelfEntries.length = 0;
     mockChangelists[0].files = [];
+    mockDocuments.length = 0;
+    saveAll.mockResolvedValue(true);
   });
 
   it("webview-ready 会推送状态和 changelist 数据", async () => {
@@ -669,6 +679,144 @@ describe("CommitPanelProvider", () => {
     expect(webview.view.badge).toEqual({ value: 0, tooltip: "" });
   });
 
+  it("shows the count before the view is first opened, on the view once it is", async () => {
+    // A webview view has no badge until it is resolved; the activity bar adds up the container's badges.
+    const { CommitPanelProvider } = await import("../providers/CommitPanelProvider");
+    const git = createGitService();
+    git.getStatus.mockResolvedValue({ staged: [], unstaged: [{ path: "a.ts", staged: false }, { path: "b.ts", staged: false }] });
+    const holder: { badge?: { value: number; tooltip: string } } = {};
+    const provider = new CommitPanelProvider({ fsPath: "/extension" } as any, git);
+    provider.setBadgeHolder(holder);
+    expect(holder.badge).toEqual({ value: 0, tooltip: "" });
+    await provider.refresh();
+    expect(holder.badge).toEqual({ value: 2, tooltip: "2 changed files" });
+
+    const webview = createWebviewView();
+    provider.resolveWebviewView(webview.view, {} as any, {} as any);
+    expect(webview.view.badge).toEqual({ value: 2, tooltip: "2 changed files" });
+    expect(holder.badge).toEqual({ value: 0, tooltip: "" });
+    git.getStatus.mockResolvedValue({ staged: [], unstaged: [{ path: "a.ts", staged: false }] });
+    await webview.dispatch({ type: "fetch-status" });
+    expect(webview.view.badge).toEqual({ value: 1, tooltip: "1 changed file" });
+    expect(holder.badge).toEqual({ value: 0, tooltip: "" });
+
+    webview.dispose();
+    expect(holder.badge).toEqual({ value: 1, tooltip: "1 changed file" });
+    git.getStatus.mockResolvedValue({ staged: [], unstaged: [] });
+    await provider.refresh();
+    expect(holder.badge).toEqual({ value: 0, tooltip: "" });
+  });
+
+  it("lists a tracked file's unsaved changes as an unstaged change, not an untracked or ignored file's", async () => {
+    // GitStageTracker.doUpdateState: a modified document of a tracked file gets worktree status 'M'
+    // unless Git already shows an unstaged change; the change markers and file colors keep Git's status.
+    const { CommitPanelProvider } = await import("../providers/CommitPanelProvider");
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "intellij-git-unsaved-")));
+    const elsewhere = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "intellij-git-elsewhere-")));
+    for (const name of ["staged.ts", "unstaged.ts", "new.ts", "ignored.log", "src/clean.ts", "saved.ts"]) {
+      fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
+      fs.writeFileSync(path.join(root, name), "x\n");
+    }
+    fs.writeFileSync(path.join(elsewhere, "x.ts"), "x\n");
+    const git = createGitService(root);
+    const status = {
+      staged: [{ path: "staged.ts", status: "modified", staged: true }],
+      unstaged: [{ path: "unstaged.ts", status: "modified", staged: false }, { path: "new.ts", status: "untracked", staged: false }],
+    };
+    git.getStatus.mockResolvedValue(status);
+    git.trackedAmong = vi.fn(async (paths: string[]) => new Set(paths.filter((filePath) => filePath !== "ignored.log")));
+    const document = (fsPath: string, isDirty = true, scheme = "file") => ({ uri: { scheme, fsPath }, isDirty });
+    mockDocuments.push(
+      ...["staged.ts", "unstaged.ts", "new.ts", "ignored.log", "src/clean.ts"].map((name) => document(path.join(root, name))),
+      document(path.join(root, "saved.ts"), false), document(path.join(root, "gone.ts")), document(path.join(elsewhere, "x.ts")),
+      document("Untitled-1", true, "untitled"),
+    );
+    const webview = createWebviewView();
+    const provider = new CommitPanelProvider({ fsPath: "/extension" } as any, git);
+    const loaded = vi.fn();
+    provider.onDidLoadStatus(loaded);
+    provider.resolveWebviewView(webview.view, {} as any, {} as any);
+    await webview.dispatch({ type: "fetch-status" });
+
+    expect(git.trackedAmong).toHaveBeenCalledWith(["staged.ts", "ignored.log", "src/clean.ts"]);
+    expect(webview.postMessage).toHaveBeenCalledWith(expect.objectContaining({
+      type: "staged-files-updated",
+      staged: status.staged,
+      unstaged: [
+        ...status.unstaged,
+        { path: "staged.ts", status: "modified", staged: false },
+        { path: "src/clean.ts", status: "modified", staged: false },
+      ],
+    }));
+    expect(webview.view.badge).toEqual({ value: 4, tooltip: "4 changed files" });
+    expect(loaded).toHaveBeenCalledWith({ root, ...status });
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(elsewhere, { recursive: true, force: true });
+  });
+
+  it("an operation of the view starts from the documents saved, a hunk of the diff preview does not", async () => {
+    // StagingAreaOperationAction.performStageOperation / RollbackAction: saveAllDocuments, then the operation.
+    const { CommitPanelProvider } = await import("../providers/CommitPanelProvider");
+    const git = createGitService();
+    mockDocuments.push({ uri: { scheme: "file", fsPath: "/repo/a.ts" }, isDirty: true });
+    const webview = createWebviewView();
+    const provider = new CommitPanelProvider({ fsPath: "/extension" } as any, git);
+    provider.resolveWebviewView(webview.view, {} as any, {} as any);
+    await webview.dispatch({ type: "stage-files", paths: ["a.ts"], requestId: 1 });
+    expect(saveAll).toHaveBeenCalledTimes(1);
+    expect(saveAll.mock.invocationCallOrder[0]).toBeLessThan(git.stageFiles.mock.invocationCallOrder[0]);
+
+    saveAll.mockClear();
+    await webview.dispatch({ type: "stage-hunk", path: "a.ts", patch: "patch", requestId: 2 });
+    expect(git.stageHunk).toHaveBeenCalled();
+    expect(saveAll).not.toHaveBeenCalled();
+    await webview.dispatch({ type: "fetch-status" });
+    expect(saveAll).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["Save All answers false", () => saveAll.mockResolvedValue(false)],
+    ["Save All throws", () => saveAll.mockRejectedValue(new Error("EACCES: permission denied"))],
+  ])("an operation whose documents cannot be saved does not run, and the webview's request is answered (%s)", async (_case, fail) => {
+    const { CommitPanelProvider } = await import("../providers/CommitPanelProvider");
+    const git = createGitService();
+    git.rebaseContinue = vi.fn().mockResolvedValue(undefined);
+    mockDocuments.push({ uri: { scheme: "file", fsPath: "/repo/a.ts" }, isDirty: true });
+    fail();
+    const webview = createWebviewView();
+    const provider = new CommitPanelProvider({ fsPath: "/extension" } as any, git);
+    provider.resolveWebviewView(webview.view, {} as any, {} as any);
+    const refused = expect.stringContaining("Cannot save a.ts");
+
+    await webview.dispatch({ type: "stage-files", paths: ["a.ts"], requestId: 7 });
+    expect(git.stageFiles).not.toHaveBeenCalled();
+    expect(webview.postMessage).toHaveBeenCalledWith({ type: "staging-operation-finished", requestId: 7, error: refused });
+    await webview.dispatch({ type: "commit", message: "message" });
+    expect(git.commit).not.toHaveBeenCalled();
+    expect(webview.postMessage).toHaveBeenCalledWith({ type: "commit-error", error: refused });
+    await webview.dispatch({ type: "rebase-continue", requestId: 8 });
+    expect(git.rebaseContinue).not.toHaveBeenCalled();
+    expect(webview.postMessage).toHaveBeenCalledWith({ type: "commit-operation-finished", requestId: 8, error: refused });
+    expect(showErrorMessage).toHaveBeenCalledWith(refused);
+    expect(showErrorMessage).not.toHaveBeenCalledWith(expect.stringContaining("Operation failed"));
+  });
+
+  it("Rollback of a file with only unsaved changes rolls it back once they are saved", async () => {
+    // RollbackAction: saveAllDocuments first, then the changes are collected.
+    const { CommitPanelProvider } = await import("../providers/CommitPanelProvider");
+    const git = createGitService();
+    git.getStatus.mockResolvedValue({ staged: [], unstaged: [] });
+    mockDocuments.push({ uri: { scheme: "file", fsPath: "/repo/a.ts" }, isDirty: true });
+    saveAll.mockImplementation(async () => {
+      git.getStatus.mockResolvedValue({ staged: [], unstaged: [{ path: "a.ts", status: "modified", staged: false }] });
+      return true;
+    });
+    const provider = new CommitPanelProvider({ fsPath: "/extension" } as any, git);
+    await (provider as any)._handleMessage({ type: "rollback-unstaged", paths: ["a.ts"] });
+    expect(git.revertUnstagedFiles).toHaveBeenCalledWith(["a.ts"]);
+    expect(showInformationMessage).not.toHaveBeenCalledWith("Nothing to rollback.");
+  });
+
   it("rejects an old view's action after the active repository changes", async () => {
     const { CommitPanelProvider } = await import("../providers/CommitPanelProvider");
     const repoA = createGitService("/a");
@@ -686,6 +834,21 @@ describe("CommitPanelProvider", () => {
     await expect((provider as any)._handleMessage(oldMessage)).rejects.toThrow("active repository changed");
     expect(repoA.stageFiles).not.toHaveBeenCalled();
     expect(repoB.stageFiles).not.toHaveBeenCalled();
+  });
+
+  it.each([["stash-drop", false], ["stash-clear", false], ["stash-apply", true]] as const)("%s saves the documents first: %s", async (type, saves) => {
+    // GitStashUtils.dropStashWithConfirmation / clearStashesWithConfirmation leave the working tree
+    // and save nothing; an unstash changes it (VcsFreezingProcess.saveAndBlock).
+    const { CommitPanelProvider } = await import("../providers/CommitPanelProvider");
+    const git = createGitService();
+    git.stashList.mockResolvedValue([{ index: 0, hash: "abc", message: "WIP" }]);
+    git.stashClear = vi.fn().mockResolvedValue(undefined);
+    mockDocuments.push({ uri: { scheme: "file", fsPath: "/repo/a.ts" }, isDirty: true });
+    showWarningMessage.mockResolvedValueOnce("Yes");
+    const provider = new CommitPanelProvider({ fsPath: "/extension" } as any, git);
+    await (provider as any)._handleMessage(type === "stash-clear" ? { type } : { type, index: 0, hash: "abc" });
+    expect(type === "stash-drop" ? git.stashDrop : type === "stash-clear" ? git.stashClear : git.stashApply).toHaveBeenCalled();
+    expect(saveAll).toHaveBeenCalledTimes(saves ? 1 : 0);
   });
 
   it.each(["stash-apply", "stash-pop", "stash-drop"])("%s forwards the selected identity and refreshes after partial failure", async (type) => {

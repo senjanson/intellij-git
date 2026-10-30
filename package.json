@@ -50,6 +50,11 @@
           "type": "webview",
           "id": "intellijGit.commitPanel",
           "name": "Commit"
+        },
+        {
+          "id": "intellijGit.commitBadge",
+          "name": "Commit",
+          "when": "false"
         }
       ],
       "intellij-git-panel": [

@@ -188,6 +188,172 @@ describe("D23 #6: a document is saved under the lock of its own repository (the 
     delete vscodeMock.workspace.saveAll;
   });
 
+  it("an untitled document is not saved: it has no file, its save would ask for one", async () => {
+    // saveAll(false) leaves untitled documents; the one by one save (a lock not held) must too.
+    const { root, b } = nested();
+    const save = vi.fn(async () => true);
+    const untitled = { uri: { scheme: "untitled", fsPath: "Untitled-1", toString: () => "untitled:Untitled-1" }, isDirty: true, isUntitled: true, save };
+    state.documents.push(untitled as any);
+    try {
+      const { withRepositoryLock } = await import("../git/repositoryLock");
+      const { saveWorktreeDocuments } = await import("../providers/worktreeEdits");
+      await withRepositoryLock(root, "Commit changes", () => saveWorktreeDocuments([root]));
+      expect(b.isDirty, "a lock not held: one by one").toBe(true);
+      expect(save).not.toHaveBeenCalled();
+    } finally {
+      state.documents.splice(state.documents.indexOf(untitled as any), 1);
+      delete vscodeMock.workspace.saveAll;
+    }
+  });
+
+  it("a symbolic link's document is saved under the lock of the repository it writes to", async () => {
+    // The Commit view lists it under the repository of the file it points to (resolveSymlinkIfNeeded).
+    const a = path.join(base, "a");
+    const b = path.join(base, "b");
+    for (const dir of [a, b]) { fs.mkdirSync(dir); git(dir, "init", "-q", "-b", "main"); }
+    fs.writeFileSync(path.join(b, "file.txt"), "saved\n");
+    fs.symlinkSync(path.join(b, "file.txt"), path.join(a, "link.txt"));
+    const document = openDocument(path.join(a, "link.txt"), "utf8", { text: "edited\n", dirty: true });
+    vscodeMock.workspace.saveAll = vi.fn(async () => {
+      for (const open of state.documents) await open.save();
+      return true;
+    });
+    try {
+      const { withRepositoryLock } = await import("../git/repositoryLock");
+      const { saveWorktreeDocuments, saveWorktreeDocument } = await import("../providers/worktreeEdits");
+      const { WorktreeLockError } = await import("../git/worktreeFs");
+      await withRepositoryLock(a, "Commit changes", () => saveWorktreeDocuments([a]));
+      expect(document.isDirty, "a's lock does not cover b's file").toBe(true);
+      await expect(withRepositoryLock(a, "Commit changes", async () => saveWorktreeDocument(a, document as any))).rejects.toBeInstanceOf(WorktreeLockError);
+      await withRepositoryLock(b, "Commit changes", () => saveWorktreeDocuments([b]));
+      expect(document.isDirty).toBe(false);
+      expect(fs.readFileSync(path.join(b, "file.txt"), "utf8")).toBe("edited\n");
+    } finally {
+      delete vscodeMock.workspace.saveAll;
+    }
+  });
+
+  // The target removed for a while (an Update or Shelve of b between its steps): the save would create
+  // it again through the link, so it is still b's document — not a's, where the link is.
+  it.each([
+    ["a link to b's file", (a: string, b: string) => { fs.symlinkSync(path.join(b, "new.txt"), path.join(a, "link.txt")); return path.join(a, "link.txt"); }, "new.txt"],
+    ["a chain of links (a relative one in a, then to b)", (a: string, b: string) => {
+      fs.symlinkSync(path.join(b, "new.txt"), path.join(a, "hop.txt"));
+      fs.symlinkSync("hop.txt", path.join(a, "link.txt"));
+      return path.join(a, "link.txt");
+    }, "new.txt"],
+    ["a file in a linked folder (a/dir → b/sub)", (a: string, b: string) => {
+      fs.mkdirSync(path.join(b, "sub"));
+      fs.symlinkSync(path.join(b, "sub"), path.join(a, "dir"));
+      return path.join(a, "dir", "new.txt");
+    }, path.join("sub", "new.txt")],
+  ])("%s whose target is missing: saved under b's lock only", async (_name, link, name) => {
+    const a = path.join(base, "a");
+    const b = path.join(base, "b");
+    for (const dir of [a, b]) { fs.mkdirSync(dir); git(dir, "init", "-q", "-b", "main"); }
+    const file = link(a, b);
+    const target = path.join(b, name);
+    fs.writeFileSync(target, "saved\n");
+    const document = openDocument(file, "utf8", { text: "edited\n", dirty: true });
+    fs.rmSync(target);
+    if (name !== "new.txt") fs.rmdirSync(path.dirname(target));
+    vscodeMock.workspace.saveAll = vi.fn(async () => {
+      for (const open of state.documents) await open.save();
+      return true;
+    });
+    try {
+      const { withRepositoryLock } = await import("../git/repositoryLock");
+      const { saveWorktreeDocuments, saveWorktreeDocument } = await import("../providers/worktreeEdits");
+      const { WorktreeLockError } = await import("../git/worktreeFs");
+      await withRepositoryLock(a, "Commit changes", () => saveWorktreeDocuments([a]));
+      expect(document.isDirty, "a's lock does not cover b's file").toBe(true);
+      expect(fs.existsSync(target), "not written into b").toBe(false);
+      await expect(withRepositoryLock(a, "Commit changes", async () => saveWorktreeDocument(a, document as any))).rejects.toBeInstanceOf(WorktreeLockError);
+      if (name !== "new.txt") fs.mkdirSync(path.dirname(target));
+      await withRepositoryLock(b, "Commit changes", () => saveWorktreeDocuments([b]));
+      expect(document.isDirty).toBe(false);
+      expect(fs.readFileSync(target, "utf8")).toBe("edited\n");
+    } finally {
+      delete vscodeMock.workspace.saveAll;
+    }
+  });
+
+  // a/link → hop/../new.txt with a/hop → b/sub: the `..` is b/sub's parent (the file system follows
+  // hop first), so the save writes b/new.txt — path.resolve and the JavaScript realpathSync take it
+  // as a/new.txt (a decoy there: realpathSync then even succeeds with it).
+  it.each([
+    ["relative", "present", true],
+    ["relative", "missing", false],
+    ["relative", "missing", true],
+    ["absolute", "present", true],
+    ["absolute", "missing", false],
+    ["absolute", "missing", true],
+  ] as const)("a %s link through a folder link then `..` (b/new.txt %s, decoy a/new.txt: %s): b's document", async (form, target, decoy) => {
+    const a = path.join(base, "a");
+    const b = path.join(base, "b");
+    for (const dir of [a, b]) { fs.mkdirSync(dir); git(dir, "init", "-q", "-b", "main"); }
+    fs.mkdirSync(path.join(b, "sub"));
+    fs.symlinkSync(path.join(b, "sub"), path.join(a, "hop"));
+    fs.symlinkSync(form === "relative" ? "hop/../new.txt" : path.join(a, "hop") + "/../new.txt", path.join(a, "link.txt"));
+    const written = path.join(b, "new.txt");
+    fs.writeFileSync(written, "saved\n");
+    if (decoy) fs.writeFileSync(path.join(a, "new.txt"), "decoy\n");
+    const document = openDocument(path.join(a, "link.txt"), "utf8", { text: "edited\n", dirty: true });
+    if (target === "missing") fs.rmSync(written);
+    vscodeMock.workspace.saveAll = vi.fn(async () => {
+      for (const open of state.documents) await open.save();
+      return true;
+    });
+    try {
+      const { withRepositoryLock } = await import("../git/repositoryLock");
+      const { saveWorktreeDocuments, saveWorktreeDocument } = await import("../providers/worktreeEdits");
+      const { WorktreeLockError } = await import("../git/worktreeFs");
+      await withRepositoryLock(a, "Commit changes", () => saveWorktreeDocuments([a]));
+      expect(document.isDirty, "a's lock does not cover b's file").toBe(true);
+      expect(target === "missing" ? fs.existsSync(written) : fs.readFileSync(written, "utf8"), "b not written").toBe(target === "missing" ? false : "saved\n");
+      await expect(withRepositoryLock(a, "Commit changes", async () => saveWorktreeDocument(a, document as any))).rejects.toBeInstanceOf(WorktreeLockError);
+      await withRepositoryLock(b, "Commit changes", () => saveWorktreeDocuments([b]));
+      expect(document.isDirty).toBe(false);
+      expect(fs.readFileSync(written, "utf8")).toBe("edited\n");
+      if (decoy) expect(fs.readFileSync(path.join(a, "new.txt"), "utf8")).toBe("decoy\n");
+    } finally {
+      delete vscodeMock.workspace.saveAll;
+    }
+  });
+
+  it.each([
+    ["a loop of links", (a: string, file: string) => {
+      fs.symlinkSync("loop.txt", file);
+      fs.symlinkSync("link.txt", path.join(a, "loop.txt"));
+    }],
+    // The file system stops at the missing folder (ENOENT); its text's `..` would make it a/new.txt.
+    ["a missing folder then `..`", (_a: string, file: string) => fs.symlinkSync("gone/../new.txt", file)],
+  ])("a link whose target cannot be told (%s): saved under no lock", async (_name, link) => {
+    const a = path.join(base, "a");
+    fs.mkdirSync(a);
+    git(a, "init", "-q", "-b", "main");
+    const file = path.join(a, "link.txt");
+    fs.writeFileSync(file, "saved\n");
+    const document = openDocument(file, "utf8", { text: "edited\n", dirty: true });
+    fs.rmSync(file);
+    link(a, file);
+    const saveAll = vi.fn(async () => true);
+    vscodeMock.workspace.saveAll = saveAll;
+    const save = vi.spyOn(document, "save");
+    try {
+      const { withRepositoryLock } = await import("../git/repositoryLock");
+      const { saveWorktreeDocuments, saveWorktreeDocument } = await import("../providers/worktreeEdits");
+      const { WorktreeLockError } = await import("../git/worktreeFs");
+      await withRepositoryLock(a, "Commit changes", () => saveWorktreeDocuments([a]));
+      expect(saveAll).not.toHaveBeenCalled();
+      expect(save).not.toHaveBeenCalled();
+      await expect(withRepositoryLock(a, "Commit changes", async () => saveWorktreeDocument(a, document as any))).rejects.toBeInstanceOf(WorktreeLockError);
+      expect(save).not.toHaveBeenCalled();
+    } finally {
+      delete vscodeMock.workspace.saveAll;
+    }
+  });
+
   it("holding both locks: both are saved", async () => {
     const { root, lib, a, b } = nested();
     const { withRepositoryLocks } = await import("../git/repositoryLock");
@@ -215,5 +381,32 @@ describe("D23 #6: a document is saved under the lock of its own repository (the 
     });
     expect(fs.readFileSync(path.join(lib, "b.txt"), "utf8")).toBe("edited\n");
     delete vscodeMock.workspace.saveAll;
+  });
+});
+
+describe("Rollback… of the Git context menu saves the documents first (RollbackAction)", () => {
+  it("a file with only unsaved changes is rolled back; its editor then shows HEAD's text", async () => {
+    const dir = path.join(base, "r");
+    fs.mkdirSync(dir);
+    git(dir, "init", "-q", "-b", "main");
+    git(dir, "config", "commit.gpgsign", "false");
+    fs.writeFileSync(path.join(dir, "a.txt"), "head\n");
+    git(dir, "add", "-A"); git(dir, "commit", "-qm", "init");
+    const document = openDocument(path.join(dir, "a.txt"), "utf8", { text: "edited\n", dirty: true });
+    vscodeMock.workspace.saveAll = vi.fn(async () => {
+      for (const open of state.documents) if (open.isDirty) await open.save();
+      return true;
+    });
+    vi.mocked(vscodeMock.window.showWarningMessage).mockImplementationOnce(async () => "Rollback" as any);
+    try {
+      const { GitService } = await import("../git/GitService");
+      const { rollbackChanges } = await import("../editorCommands");
+      expect(await rollbackChanges({ service: new GitService(dir), uri: document.uri as any, relativePath: "a.txt" })).toBe(true);
+      expect(fs.readFileSync(path.join(dir, "a.txt"), "utf8")).toBe("head\n");
+      expect(document.isDirty).toBe(false);
+      expect(document.getText()).toBe("head\n");
+    } finally {
+      delete vscodeMock.workspace.saveAll;
+    }
   });
 });

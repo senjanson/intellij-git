@@ -5,6 +5,7 @@ import * as vscode from "vscode";
 import { literalPathspecs, type GitService } from "./git/GitService";
 import type { BlameDecorationProvider } from "./providers/BlameDecorationProvider";
 import { GitFileContentProvider, executeDiff } from "./providers/GitFileContentProvider";
+import { saveDocumentsForAction } from "./providers/worktreeEdits";
 import { formatDateTime, formatPrettyDate } from "./providers/blamePresentation";
 
 /**
@@ -216,6 +217,8 @@ export async function showCurrentRevision(target: FileTarget): Promise<void> {
  */
 export async function rollbackChanges(target: FileTarget): Promise<boolean> {
   const { service, relativePath } = target;
+  // RollbackAction: FileDocumentManager.saveAllDocuments() before the changes are collected.
+  await saveDocumentsForAction([service.workspaceRoot], "Rollback");
   const status = await service.getStatus({ untracked: false });
   const changes = [...status.staged, ...status.unstaged].filter((file) => file.status !== "untracked" &&
     (isUnder(file.path, relativePath) || (!!file.oldPath && isUnder(file.oldPath, relativePath))));

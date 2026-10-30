@@ -1971,6 +1971,13 @@ export class GitService {
     });
   }
 
+  /** The tracked files among `paths` (in the index; a tracked file is never ignored). */
+  async trackedAmong(paths: readonly string[]): Promise<Set<string>> {
+    if (paths.length === 0) return new Set();
+    const output = await this.git(["ls-files", "-z", "--", ...literalPathspecs([...paths])]);
+    return new Set(output.split("\0").filter(Boolean));
+  }
+
   /** The index entries of `paths` (`ls-files -s`) by path: each path's lines (its stages), sorted. */
   private async _indexEntriesOf(paths: readonly string[], env?: Record<string, string>): Promise<Map<string, string>> {
     const entries = new Map<string, string[]>();

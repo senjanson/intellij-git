@@ -60,6 +60,7 @@ import { showVcsOperationsPopup } from "./vcsOperationsPopup";
 import { showAnnotatedLineOperations } from "./annotatedLineOperations";
 import { selectedLines } from "./providers/LineStatusMarkers";
 import { gitRepositoryRoots, registerVcsEditorIntegration } from "./providers/VcsEditorIntegration";
+import { saveDocumentsForAction } from "./providers/worktreeEdits";
 import { confirmAbort } from "./abortConfirm";
 import { shouldExecuteOnAllRoots, type ProjectRoots } from "./git/projectRoots";
 import { updateProject, type UpdateMethod } from "./updateProject";
@@ -447,6 +448,12 @@ export function activate(context: vscode.ExtensionContext): void {
       { webviewOptions: { retainContextWhenHidden: true } },
     ),
   );
+  // The Commit view's badge before its webview is first shown: a view of its container never shown.
+  const commitBadge = vscode.window.createTreeView<vscode.TreeItem>("intellijGit.commitBadge", {
+    treeDataProvider: { getChildren: () => [], getTreeItem: (item) => item },
+  });
+  context.subscriptions.push(commitBadge);
+  commitPanelProvider.setBadgeHolder(commitBadge);
 
   // A workspace can close while a command or watcher is waiting. Handle
   // refresh failures here because several event listeners cannot await them.
@@ -594,6 +601,24 @@ export function activate(context: vscode.ExtensionContext): void {
   };
   watchWorkingTree(workingTreeWatcher);
   context.subscriptions.push(workingTreeWatcher);
+  // FileStatusManagerImpl.fileStatusChanged → VcsDirtyScopeManager.fileDirty: a document that gets
+  // or loses unsaved changes changes its file's status (the Commit view lists unsaved changes).
+  const unsavedDocuments = new Set(vscode.workspace.textDocuments
+    .filter((document) => document.uri.scheme === "file" && document.isDirty)
+    .map((document) => document.uri.toString()));
+  const onDocumentState = (document: vscode.TextDocument) => {
+    if (document.uri.scheme !== "file" || document.isDirty === unsavedDocuments.has(document.uri.toString())) return;
+    if (document.isDirty) unsavedDocuments.add(document.uri.toString());
+    else unsavedDocuments.delete(document.uri.toString());
+    debouncedStatusRefresh();
+  };
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeTextDocument((event) => onDocumentState(event.document)),
+    vscode.workspace.onDidSaveTextDocument(onDocumentState),
+    vscode.workspace.onDidCloseTextDocument((document) => {
+      if (unsavedDocuments.delete(document.uri.toString())) debouncedStatusRefresh();
+    }),
+  );
 
   const isWithin = (dir: string, parent: string) => {
     const relative = path.relative(parent, dir);
@@ -1022,7 +1047,10 @@ export function activate(context: vscode.ExtensionContext): void {
     // Git.Stage.Add.Tracked: add all unstaged changes in tracked files to index.
     registerGitCommand("intellijGit.stageAllTracked", async () => {
       try {
-        await gitServiceManager.getGitService().git(["add", "-u"]);
+        // GitStageTrackedAction → performStageOperation: the documents saved first.
+        const service = gitServiceManager.getGitService();
+        await saveDocumentsForAction([service.workspaceRoot], "Staging Files");
+        await service.git(["add", "-u"]);
       } catch (e) {
         void notifyError("Stage failed", errorText(e));
       }
@@ -1184,6 +1212,8 @@ export function activate(context: vscode.ExtensionContext): void {
       if (vscode.workspace.getConfiguration("intellijGit").get<boolean>("enableStagingArea", true)) return;
       try {
         const shelfManager = getShelfManager();
+        // ShelveChangesAction: the documents saved before the changes are listed.
+        await saveDocumentsForAction([gitService.workspaceRoot], "Shelve changes");
         const { staged, unstaged } = await gitService.getStatus();
         const changes = [...new Map([...staged, ...unstaged].map((file) => [file.path, file])).values()];
         if (changes.length === 0) {

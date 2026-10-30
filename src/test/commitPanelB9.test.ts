@@ -11,12 +11,15 @@ const showInformationMessage = vi.fn();
 const showErrorMessage = vi.fn();
 const showWarningMessage = vi.fn();
 const executeCommand = vi.fn();
+const documents: Array<{ uri: { scheme: string; fsPath: string }; isDirty: boolean }> = [];
+const saveAll = vi.fn();
+const clipboardWrite = vi.fn();
 
 vi.mock("vscode", () => ({
   window: { showInformationMessage, showErrorMessage, showWarningMessage, showInputBox: vi.fn(), showOpenDialog: vi.fn() },
   commands: { executeCommand },
-  workspace: { getConfiguration: () => ({ get: (_key: string, fallback?: unknown) => fallback }) },
-  env: { clipboard: { writeText: vi.fn(), readText: vi.fn() }, openExternal: vi.fn() },
+  workspace: { getConfiguration: () => ({ get: (_key: string, fallback?: unknown) => fallback }), get textDocuments() { return documents; }, saveAll: (...args: unknown[]) => saveAll(...args) },
+  env: { clipboard: { writeText: (...args: unknown[]) => clipboardWrite(...args), readText: vi.fn() }, openExternal: vi.fn() },
   Uri: {
     file: (fsPath: string) => ({ fsPath, toString: () => fsPath }),
     from: (parts: any) => ({ ...parts, toString: () => `${parts.scheme}:${parts.path}?${parts.query}` }),
@@ -49,6 +52,8 @@ async function createProvider() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  documents.length = 0;
+  saveAll.mockReset();
   testRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "intellij-git-b9-")));
   repo = path.join(testRoot, "repo");
   fs.mkdirSync(repo);
@@ -210,5 +215,99 @@ describe("Stash with several roots (GitStashProvider)", () => {
     await (provider as any)._handleMessage({ type: "stash-pop", index: 0, hash: list.entries[0].hash, root: "nested" });
     expect(fs.readFileSync(path.join(other, "x.txt"), "utf-8")).toBe("stashed\n");
     expect(git(other, ["stash", "list"]).trim()).toBe("");
+  });
+});
+
+describe("Unsaved changes with several roots (GitStageTracker, GitChangeProvider)", () => {
+  it("a document of a tracked symbolic link is a change of the file it points to (VcsUtil.resolveSymlinkIfNeeded)", async () => {
+    fs.mkdirSync(path.join(repo, "config"));
+    write("config/dev.json", "{}\n");
+    fs.symlinkSync("config/dev.json", path.join(repo, "config.json"));
+    fs.mkdirSync(path.join(repo, "real"));
+    write("real/d.txt", "d\n");
+    fs.symlinkSync("real", path.join(repo, "link"));
+    git(repo, ["add", "."]);
+    git(repo, ["commit", "-qm", "links"]);
+    for (const file of ["config.json", "link/d.txt"]) documents.push({ uri: { scheme: "file", fsPath: path.join(repo, file) }, isDirty: true });
+    const { posted, send } = await createProvider();
+    await send({ type: "fetch-status" });
+    expect(posted.find((message) => message.type === "staged-files-updated").unstaged).toEqual([
+      { path: "config/dev.json", status: "modified", staged: false },
+      { path: "real/d.txt", status: "modified", staged: false },
+    ]);
+  });
+
+  it("a link through a folder link then `..` is a change of the file the file system reaches, not its text's", async () => {
+    // link.txt → hop/../new.txt with hop → sub/deep: the file system reaches sub/new.txt (the JavaScript
+    // realpathSync and path.resolve: new.txt beside the link, tracked too).
+    fs.mkdirSync(path.join(repo, "sub", "deep"), { recursive: true });
+    write("sub/new.txt", "s\n");
+    write("new.txt", "decoy\n");
+    fs.symlinkSync("sub/deep", path.join(repo, "hop"));
+    fs.symlinkSync("hop/../new.txt", path.join(repo, "link.txt"));
+    git(repo, ["add", "."]);
+    git(repo, ["commit", "-qm", "links"]);
+    documents.push({ uri: { scheme: "file", fsPath: path.join(repo, "link.txt") }, isDirty: true });
+    const { posted, send } = await createProvider();
+    await send({ type: "fetch-status" });
+    expect(posted.find((message) => message.type === "staged-files-updated").unstaged).toEqual([
+      { path: "sub/new.txt", status: "modified", staged: false },
+    ]);
+  });
+
+  it("lists a tracked file with unsaved changes under its own root, not an ignored file or another root's", async () => {
+    const { GitService } = await import("../git/GitService");
+    const { CommitPanelProvider } = await import("../providers/CommitPanelProvider");
+    write(".gitignore", "*.log\n");
+    git(repo, ["add", ".gitignore"]);
+    git(repo, ["commit", "-qm", "ignore"]);
+    write("debug.log", "log\n");
+    const other = path.join(repo, "nested");
+    fs.mkdirSync(other);
+    git(other, ["init", "-q"]);
+    git(other, ["config", "user.name", "T"]);
+    git(other, ["config", "user.email", "t@e.com"]);
+    fs.writeFileSync(path.join(other, "x.txt"), "x\n");
+    git(other, ["add", "."]);
+    git(other, ["commit", "-qm", "x"]);
+    for (const file of [path.join(repo, "a.txt"), path.join(repo, "debug.log"), path.join(other, "x.txt")]) {
+      documents.push({ uri: { scheme: "file", fsPath: file }, isDirty: true });
+    }
+    const services = new Map([[repo, new GitService(repo)], [other, new GitService(other)]]);
+    const provider = new CommitPanelProvider({ fsPath: "/extension" } as any, services.get(repo)!);
+    provider.setProject(() => ({ base: repo, roots: [repo, other], folders: [repo], service: (root: string) => services.get(root)! }));
+    const posted: any[] = [];
+    (provider as any)._postMessage = (message: any) => posted.push(message);
+    await (provider as any)._handleMessage({ type: "fetch-status" });
+    const status = posted.find((message) => message.type === "staged-files-updated");
+    expect(status.unstaged).toEqual([
+      { path: "a.txt", status: "modified", staged: false },
+      { path: "nested/x.txt", status: "modified", staged: false },
+    ]);
+    // The changelists take them as changes of the active one.
+    const changelists = posted.filter((message) => message.type === "changelists-loaded").at(-1).changelists;
+    expect(changelists.find((list: any) => list.isDefault).files).toEqual(expect.arrayContaining(["a.txt", "nested/x.txt"]));
+  });
+});
+
+describe("Create Patch of unsaved changes", () => {
+  it("Copy as Patch saves the documents first: the patch has the unsaved changes the view lists", async () => {
+    const document = { uri: { scheme: "file", fsPath: path.join(repo, "a.txt") }, isDirty: true };
+    documents.push(document);
+    saveAll.mockImplementation(async () => {
+      fs.writeFileSync(document.uri.fsPath, "a unsaved\n");
+      document.isDirty = false;
+      return true;
+    });
+    const { send } = await createProvider();
+    await send({ type: "create-patch", filePaths: ["a.txt"], mixed: true, output: "clipboard" });
+    expect(clipboardWrite).toHaveBeenCalledWith(expect.stringContaining("+a unsaved"));
+  });
+
+  it("the Create Patch dialog does not report an empty patch as created", async () => {
+    const { send } = await createProvider();
+    await send({ type: "create-local-patch", filePaths: ["a.txt"], mixed: true, toClipboard: true, file: "changes.patch", basePath: repo });
+    expect(showInformationMessage).toHaveBeenCalledWith("No changes to create patch from");
+    expect(clipboardWrite).not.toHaveBeenCalled();
   });
 });

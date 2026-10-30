@@ -5,6 +5,13 @@ const mocks = vi.hoisted(() => ({
   watchers: [] as Array<{ callback: (event: string, file: string) => void; close: ReturnType<typeof vi.fn> }>,
   workingTreeEvents: [] as Array<(uri: { path: string }) => void>,
   statusListeners: [] as Array<(status: unknown) => void>,
+  documentChanges: [] as Array<(event: { document: unknown }) => void>,
+  documentSaves: [] as Array<(document: unknown) => void>,
+  documentCloses: [] as Array<(document: unknown) => void>,
+  documents: [] as Array<{ uri: { scheme: string; fsPath: string; toString(): string }; isDirty: boolean }>,
+  saveAll: vi.fn().mockResolvedValue(true),
+  git: vi.fn().mockResolvedValue(""),
+  getStatus: vi.fn().mockResolvedValue({ staged: [], unstaged: [] }),
   refreshLog: vi.fn(),
   refreshCommit: vi.fn(),
   refreshContent: vi.fn(),
@@ -17,12 +24,16 @@ const mocks = vi.hoisted(() => ({
   openPushDialog: vi.fn().mockResolvedValue(undefined),
   isGitRepo: vi.fn().mockResolvedValue(false),
   runCommitAndPush: vi.fn().mockResolvedValue(false),
+  setBadgeHolder: vi.fn(),
+  treeViews: new Map<string, unknown>(),
 }));
 
 vi.mock("fs", () => ({
   existsSync: (file: string) => file === "/repo/.git",
   // Source files are files, everything else (repository and .git folders) a directory.
   statSync: (file: string) => ({ isDirectory: () => !String(file).endsWith(".ts") }),
+  // No symbolic links: every path is its own real path.
+  realpathSync: Object.assign((file: string) => file, { native: (file: string) => file }),
   watch: (_path: string, _options: unknown, callback: (event: string, file: string) => void) => {
     const watcher = { callback, close: vi.fn() };
     mocks.watchers.push(watcher);
@@ -37,6 +48,8 @@ vi.mock("../git/GitService", () => ({
     commit = mocks.commit;
     push = mocks.push;
     isGitRepo = mocks.isGitRepo;
+    git = mocks.git;
+    getStatus = mocks.getStatus;
   },
 }));
 vi.mock("../providers/GitLogPanelProvider", () => ({
@@ -59,6 +72,7 @@ vi.mock("../providers/CommitPanelProvider", () => ({
     setPushDialogOpener() {}
     setProject() {}
     setMergeHandlers() {}
+    setBadgeHolder = mocks.setBadgeHolder;
     runCommitAndPush = mocks.runCommitAndPush;
     onDidLoadStatus(listener: (status: unknown) => void) {
       mocks.statusListeners.push(listener);
@@ -89,7 +103,11 @@ vi.mock("vscode", () => {
       workspaceFolders: [{ uri: { fsPath: "/repo" } }],
       getWorkspaceFolder: (uri: any) => uri.fsPath?.startsWith("/repo/") ? { uri: { fsPath: "/repo" } } : undefined,
       registerTextDocumentContentProvider: disposable,
-      onDidCloseTextDocument: disposable,
+      get textDocuments() { return mocks.documents; },
+      saveAll: mocks.saveAll,
+      onDidChangeTextDocument: (handler: (event: { document: unknown }) => void) => { mocks.documentChanges.push(handler); return disposable(); },
+      onDidSaveTextDocument: (handler: (document: unknown) => void) => { mocks.documentSaves.push(handler); return disposable(); },
+      onDidCloseTextDocument: (handler: (document: unknown) => void) => { mocks.documentCloses.push(handler); return disposable(); },
       onDidChangeWorkspaceFolders: disposable,
       getConfiguration: () => ({ get: () => false }),
       createFileSystemWatcher: () => {
@@ -99,7 +117,11 @@ vi.mock("vscode", () => {
     },
     window: {
       registerWebviewViewProvider: disposable,
-      createTreeView: () => ({ dispose: vi.fn(), selection: [] }),
+      createTreeView: (id: string) => {
+        const view = { dispose: vi.fn(), selection: [] };
+        mocks.treeViews.set(id, view);
+        return view;
+      },
       onDidChangeActiveTextEditor: disposable,
       showInformationMessage: vi.fn(),
       showErrorMessage: vi.fn(),
@@ -132,6 +154,10 @@ describe("extension lifecycle and command completion", () => {
     mocks.watchers.length = 0;
     mocks.workingTreeEvents.length = 0;
     mocks.statusListeners.length = 0;
+    mocks.documentChanges.length = 0;
+    mocks.documentSaves.length = 0;
+    mocks.documentCloses.length = 0;
+    mocks.documents.length = 0;
     mocks.commands.clear();
     subscriptions = [];
     const { activate } = await import("../extension");
@@ -164,6 +190,53 @@ describe("extension lifecycle and command completion", () => {
     mocks.workingTreeEvents[0]({ path: "/repo/src/a.git.ts" });
     await vi.advanceTimersByTimeAsync(500);
     expect(mocks.refreshCommit).toHaveBeenCalledTimes(1);
+  });
+
+  it("a document that gets or loses unsaved changes refreshes the status, typing more does not", async () => {
+    // FileStatusManagerImpl → VcsDirtyScopeManager.fileDirty: the Commit view lists unsaved changes.
+    const document = { uri: { scheme: "file", toString: () => "file:///repo/a.ts" }, isDirty: true };
+    const fire = <T>(handlers: Array<(value: T) => void>, value: T) => handlers.forEach((handler) => handler(value));
+    fire(mocks.documentChanges, { document });
+    await vi.advanceTimersByTimeAsync(500);
+    fire(mocks.documentChanges, { document });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(mocks.refreshCommit).toHaveBeenCalledTimes(1);
+    document.isDirty = false;
+    fire(mocks.documentSaves, document);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(mocks.refreshCommit).toHaveBeenCalledTimes(2);
+    document.isDirty = true;
+    fire(mocks.documentChanges, { document });
+    await vi.advanceTimersByTimeAsync(500);
+    // Closed with Don't Save: the file is as saved again.
+    fire(mocks.documentCloses, document);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(mocks.refreshCommit).toHaveBeenCalledTimes(4);
+    fire(mocks.documentChanges, { document: { uri: { scheme: "untitled", toString: () => "untitled:1" }, isDirty: true } });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(mocks.refreshCommit).toHaveBeenCalledTimes(4);
+  });
+
+  it("Stage All Tracked saves the documents before staging (GitStageTrackedAction → performStageOperation)", async () => {
+    mocks.documents.push({ uri: { scheme: "file", fsPath: "/repo/a.ts", toString: () => "file:///repo/a.ts" }, isDirty: true });
+    await mocks.commands.get("intellijGit.stageAllTracked")!();
+    expect(mocks.git).toHaveBeenCalledWith(["add", "-u"]);
+    expect(mocks.saveAll).toHaveBeenCalledTimes(1);
+    expect(mocks.saveAll.mock.invocationCallOrder[0]).toBeLessThan(mocks.git.mock.invocationCallOrder[0]);
+  });
+
+  it("Shelve Changes saves the documents before it lists the changes (ShelveChangesAction)", async () => {
+    mocks.documents.push({ uri: { scheme: "file", fsPath: "/repo/a.ts", toString: () => "file:///repo/a.ts" }, isDirty: true });
+    await mocks.commands.get("intellijGit.shelveChanges")!();
+    expect(mocks.getStatus).toHaveBeenCalled();
+    expect(mocks.saveAll).toHaveBeenCalledTimes(1);
+    expect(mocks.saveAll.mock.invocationCallOrder[0]).toBeLessThan(mocks.getStatus.mock.invocationCallOrder[0]);
+  });
+
+  it("the Commit view's badge is held by its container's hidden view until the webview is shown", () => {
+    // A webview view has no badge before it is resolved; package.json contributes intellijGit.commitBadge.
+    expect(mocks.treeViews.has("intellijGit.commitBadge")).toBe(true);
+    expect(mocks.setBadgeHolder).toHaveBeenCalledWith(mocks.treeViews.get("intellijGit.commitBadge"));
   });
 
   it("every status load decides again which nested repositories are roots", async () => {

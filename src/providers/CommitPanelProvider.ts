@@ -5,7 +5,7 @@ import { AsyncLocalStorage } from "async_hooks";
 import { GitService, IndexNotSyncedError, literalPathspecs, StagingAreaChangedError } from "../git/GitService";
 import { worktreeEntryExists } from "../git/worktreeEntries";
 import { worktreeFs, WorktreeLockError } from "../git/worktreeFs";
-import { applyWorktreeEdit, saveWorktreeDocument, saveWorktreeDocuments } from "./worktreeEdits";
+import { applyWorktreeEdit, DocumentsNotSavedError, hasUnsavedDocuments, saveDocumentsForAction, saveWorktreeDocument, saveWorktreeDocuments } from "./worktreeEdits";
 import { ShelfManager } from "../git/ShelfManager";
 import { ChangelistManager } from "../git/ChangelistManager";
 import { ProjectChangelists, type ChangelistStore } from "../git/ProjectChangelists";
@@ -140,6 +140,10 @@ const UNROUTED_MESSAGES = new Set<string>(["move-to-changelist", "changelist-mov
 /** Messages about one stash; with several roots they carry the stash's `root`. */
 const STASH_MESSAGES = new Set<string>(["stash-pop", "stash-apply", "stash-drop", "fetch-stash-changes", "unstash-with-options", "fetch-stash-dialog-info"]);
 const ROUTED_PATH_KEYS = ["path", "paths", "filePath", "filePaths"] as const;
+/** Messages the webview waits on as a commit in progress (commit-success / commit-error). */
+const COMMIT_MESSAGES = new Set<string>(["commit", "commit-no-verify", "commit-signed", "commit-and-push", "commit-and-push-no-verify", "commit-amend-specific"]);
+/** Staging operations answered by staging-operation-finished; the banner's by commit-operation-finished. */
+const STAGING_MESSAGES = new Set<string>(["stage-file", "unstage-file", "stage-files", "unstage-files", "stage-hunk", "unstage-hunk", "rollback-hunk", "stage-lines", "unstage-lines"]);
 /** Messages about one shelf; with several roots its id names the root ("<root>::<id>"). */
 const SHELF_MESSAGES = new Set<string>([
   "unshelve", "apply-shelf", "delete-shelf", "rename-shelf", "open-shelf-diffs",
@@ -203,6 +207,9 @@ export function shortRootNames(roots: string[]): Map<string, string> {
 export class CommitPanelProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = "intellijGit.commitPanel";
   private _view?: vscode.WebviewView;
+  /** The number of changed files on the activity bar, held by the view or else by _badgeHolder. */
+  private _badge: vscode.ViewBadge = { value: 0, tooltip: "" };
+  private _badgeHolder?: { badge?: vscode.ViewBadge };
   /** The webview has loaded its script and asked for state. */
   private _webviewReady = false;
   private _mergeHandlers?: {
@@ -531,15 +538,15 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
   }
 
   /**
-   * FileDocumentManager.saveAllDocuments: the unsaved editors are saved before a commit — by the
-   * commit, holding the locks of the view's repositories (saveWorktreeDocuments).
+   * FileDocumentManager.saveAllDocuments: the unsaved editors are saved before a commit or another
+   * operation of the view — by it, holding the locks of `roots` (saveWorktreeDocuments).
    */
-  private async _saveAllDocuments(): Promise<void> {
+  private async _saveAllDocuments(roots = this._lockRoots()): Promise<void> {
     try {
-      await saveWorktreeDocuments(this._lockRoots());
+      await saveWorktreeDocuments(roots);
     } catch (error) {
-      if (error instanceof WorktreeLockError) throw error;
-      console.warn("[IntelliJ Git] Saving the documents before the commit failed:", error);
+      if (error instanceof WorktreeLockError || error instanceof DocumentsNotSavedError) throw error;
+      console.warn("[IntelliJ Git] Saving the documents before the operation failed:", error);
     }
   }
 
@@ -593,9 +600,22 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
    * "Git unstash", …) and holds the repository's lock (every root of a project of several) while it
    * runs — taken in its turn of the queue, so it waits for an Update Project in progress instead of
    * running between the Update's saving and restoring of the local changes.
+   * Such a task starts from the documents saved (FileDocumentManager.saveAllDocuments before a
+   * staging operation, Rollback, Shelve, Stash…; VcsFreezingProcess.saveAndBlock): the view lists
+   * unsaved changes as changes of their files. Not with `keepDocuments`: a hunk or lines of the
+   * diff preview, which shows the files as saved, or an operation that leaves the working tree
+   * (dropping or clearing stashes).
    */
-  private _enqueueGitOp<T>(task: () => Promise<T>, activity?: string): Promise<T> {
-    const run = activity ? () => withRepositoryLocks(this._lockRoots(), activity, task) : task;
+  private _enqueueGitOp<T>(task: () => Promise<T>, activity?: string, options: { keepDocuments?: boolean } = {}): Promise<T> {
+    const run = activity
+      ? () => {
+        const roots = this._lockRoots();
+        return withRepositoryLocks(roots, activity, async () => {
+          if (hasUnsavedDocuments() && !options.keepDocuments) await this._saveAllDocuments(roots);
+          return task();
+        });
+      }
+      : task;
     const next = this._gitOpChain.then(run, run);
     // Don't let a rejection from one task poison subsequent ones.
     this._gitOpChain = next.then(
@@ -691,6 +711,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
     _token: vscode.CancellationToken,
   ): void {
     this._view = webviewView;
+    this._showBadge();
     this._webviewReady = false;
     this._repositoryGeneration++;
     // A re-created webview must receive the repository identity again, even
@@ -710,6 +731,10 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       (msg: WebviewToExtensionMessage) => {
         if (this._view !== webviewView) return;
         return this._handleMessage(msg).catch((e) => {
+          if (e instanceof DocumentsNotSavedError) {
+            this._refuseUnsaved(msg, e);
+            return;
+          }
           console.error(
             "[IntelliJ Git] CommitPanel message handler error:",
             (msg as any)?.type,
@@ -731,7 +756,23 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       if (this._view !== webviewView) return;
       this._view = undefined;
       this._webviewReady = false;
+      this._showBadge();
     });
+  }
+
+  /**
+   * An operation that did not run because the documents it saves first could not be saved: the
+   * error is shown, and the request the webview waits for (a commit, a staging operation, an
+   * operation of the banner) is answered with it.
+   */
+  private _refuseUnsaved(msg: WebviewToExtensionMessage, error: DocumentsNotSavedError): void {
+    void vscode.window.showErrorMessage(error.message);
+    // A repository shown since then reset the webview's requests.
+    if (msg.repositoryGeneration !== undefined && msg.repositoryGeneration !== this._repositoryGeneration) return;
+    const requestId = (msg as { requestId?: unknown }).requestId;
+    if (COMMIT_MESSAGES.has(msg.type)) this._postMessage({ type: "commit-error", error: error.message });
+    else if (typeof requestId === "number" && STAGING_MESSAGES.has(msg.type)) this._postMessage({ type: "staging-operation-finished", requestId, error: error.message });
+    else if (typeof requestId === "number") this._postMessage({ type: "commit-operation-finished", requestId, error: error.message });
   }
 
   /** Git.Stage.ToggleCommitAll from the view's options menu. */
@@ -1708,6 +1749,8 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
   /** ChangesView.CreatePatch: Patch File Settings for all local changes. */
   async createPatchFromLocalChanges(): Promise<void> {
     const service = this._gitService;
+    // The patch is of the files as saved: their unsaved changes are listed once saved.
+    await saveDocumentsForAction([service.workspaceRoot], "Create patch");
     const status = await service.getStatus();
     const filePaths = [...new Set([...status.staged, ...status.unstaged].map((file) => file.path))];
     if (filePaths.length === 0) {
@@ -2552,6 +2595,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       case "stash-apply":
       case "stash-drop":
         if (msg.type === "stash-drop" && !(await confirmStashDrop(this._gitService, msg.index, msg.hash))) break;
+        // A drop leaves the working tree: GitStashUtils.dropStashWithConfirmation saves no document.
         await this._enqueueGitOp(async () => {
           try {
             // A pop whose entry could not be dropped cleanly says so instead.
@@ -2577,11 +2621,12 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
             // A conflicted apply/pop still changes the working tree.
             await this._refreshState(false, true);
           }
-        }, msg.type === "stash-drop" ? "Git stash" : "Git unstash");
+        }, msg.type === "stash-drop" ? "Git stash" : "Git unstash", { keepDocuments: msg.type === "stash-drop" });
         break;
 
       case "stash-clear": {
         if (await confirmStashClear()) {
+          // GitStashUtils.clearStashesWithConfirmation saves no document: the working tree is left as it is.
           await this._enqueueGitOp(async () => {
             try {
               await this._gitService.stashClear();
@@ -2590,7 +2635,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
             } catch (e: any) {
               vscode.window.showErrorMessage(`Stash clear failed: ${e.message}`);
             }
-          }, "Git stash");
+          }, "Git stash", { keepDocuments: true });
         }
         break;
       }
@@ -2834,6 +2879,8 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
             });
             break;
           }
+          // The patch is of the files as saved: their unsaved changes the view lists are saved first.
+          await saveDocumentsForAction(this._lockRoots(), "Create patch");
           // Of a file with lines in several changelists, only the selected changelists' lines.
           const parts = await this._patchParts(filePaths, msg.changelists);
           const patch = Buffer.concat([
@@ -2872,6 +2919,8 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       case "create-local-patch": {
         CommitPanelProvider._patchToClipboard = msg.toClipboard;
         try {
+          // The patch is of the files as saved: their unsaved changes the view lists are saved first.
+          await saveDocumentsForAction(this._lockRoots(), "Create patch");
           const untracked = await this._untrackedAmong(msg.filePaths);
           const parts = await this._patchParts(msg.filePaths, msg.changelists);
           const patch = Buffer.concat([
@@ -2880,6 +2929,10 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
             }) : Buffer.alloc(0),
             await this._gitService.partialPatch(parts.contents, { reverse: msg.reverse, basePath: msg.basePath }),
           ]);
+          if (!patch.toString("latin1").trim()) {
+            vscode.window.showInformationMessage("No changes to create patch from");
+            break;
+          }
           if (msg.toClipboard) {
             await vscode.env.clipboard.writeText(patchClipboardText(patch));
             vscode.window.showInformationMessage("Patch copied to clipboard");
@@ -2960,7 +3013,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
               }
             }
           }
-        }, msg.type === "rollback-hunk" ? "Rollback" : msg.type.startsWith("unstage") ? "Unstaging Files" : "Staging Files");
+        }, msg.type === "rollback-hunk" ? "Rollback" : msg.type.startsWith("unstage") ? "Unstaging Files" : "Staging Files", { keepDocuments: true });
         break;
 
       case "open-exclude-file": {
@@ -3171,22 +3224,23 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       }
 
       case "rollback-unstaged": {
-        // IntelliJ GitRevertOperation: only unstaged changes of tracked files
-        // are discarded; the index (staged part) is kept.
-        const unstaged = new Set(
-          (await this._gitService.getStatus({ untracked: false })).unstaged
-            .filter((file) => file.status !== "conflicted" && file.status !== "untracked")
-            .map((file) => file.path),
-        );
-        const paths = msg.paths.filter((filePath) => unstaged.has(filePath));
-        if (paths.length === 0) {
-          vscode.window.showInformationMessage("Nothing to rollback.");
-          break;
-        }
         // StagingAreaOperationAction.performStageOperation: no confirmation;
         // a failure is reported as stage.revert.error.title.
         await this._enqueueGitOp(async () => {
           try {
+            // IntelliJ GitRevertOperation: only unstaged changes of tracked files are discarded;
+            // the index (staged part) is kept. Read with the documents saved (performStageOperation
+            // saves them first): an unsaved change the view lists is one of them.
+            const unstaged = new Set(
+              (await this._gitService.getStatus({ untracked: false })).unstaged
+                .filter((file) => file.status !== "conflicted" && file.status !== "untracked")
+                .map((file) => file.path),
+            );
+            const paths = msg.paths.filter((filePath) => unstaged.has(filePath));
+            if (paths.length === 0) {
+              vscode.window.showInformationMessage("Nothing to rollback.");
+              return;
+            }
             await this._gitService.revertUnstagedFiles(paths);
           } catch (e: any) {
             vscode.window.showErrorMessage(`Failed to Rollback Files: ${e?.message ?? e}`);
@@ -4014,11 +4068,13 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       // (the local changes stashed by an Update, a checkout half done) changes no changelist.
       const roots = this._lockRoots();
       const snapshot = freezeSnapshot(roots);
-      const { staged, unstaged } = await this._gitService.getStatus();
+      const status = await this._gitService.getStatus();
       for (const listener of this._statusListeners) {
-        try { listener({ root: this._gitService.workspaceRoot, staged, unstaged }); }
+        try { listener({ root: this._gitService.workspaceRoot, ...status }); }
         catch (error) { console.warn("[IntelliJ Git] Status listener failed:", error); }
       }
+      const { staged } = status;
+      const unstaged = [...status.unstaged, ...await this._unsavedChanges(this._gitService, status.unstaged)];
       if (!this._isCurrentContext()) return;
       const staging = CommitPanelProvider.stagingAreaEnabled();
       const frozen = !unchangedSince(snapshot);
@@ -4048,6 +4104,46 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
   }
 
   /**
+   * GitStageTracker.doUpdateState / GitChangeProvider (NonChangedHolder.feedBuilder): a tracked file
+   * whose document has unsaved changes is modified in the working tree before Git sees it (an
+   * untracked or ignored one is not). `unstaged`: Git's unstaged changes, which list a file once.
+   */
+  private async _unsavedChanges(service: GitService, unstaged: readonly FileChange[]): Promise<FileChange[]> {
+    const listed = new Set(unstaged.map((file) => file.path));
+    const candidates = new Set<string>();
+    const documents = (vscode.workspace.textDocuments ?? []).filter((document) => document.isDirty && document.uri.scheme === "file");
+    if (documents.length === 0) return [];
+    let root: string;
+    try {
+      root = fs.realpathSync.native(service.workspaceRoot);
+    } catch {
+      return [];
+    }
+    for (const document of documents) {
+      // VcsUtil.resolveSymlinkIfNeeded: saving a symbolic link's document changes the file it points to
+      // (realpath(3): the JavaScript realpathSync takes a `..` in a link's target from its text).
+      // A document whose file is gone is not one (VirtualFile.isValid).
+      let file: string;
+      try {
+        file = fs.realpathSync.native(document.uri.fsPath);
+      } catch {
+        continue;
+      }
+      if (!isInside(file, root)) continue;
+      const filePath = toPosix(path.relative(root, file));
+      if (!listed.has(filePath)) candidates.add(filePath);
+    }
+    if (candidates.size === 0) return [];
+    try {
+      const tracked = await service.trackedAmong([...candidates]);
+      return [...candidates].filter((filePath) => tracked.has(filePath))
+        .map((filePath): FileChange => ({ path: filePath, status: "modified", staged: false }));
+    } catch {
+      return [];
+    }
+  }
+
+  /**
    * Workspace folders below `base` as path prefixes: files outside them are
    * outside the project (VfsPresentationUtil.getFileBackgroundColor, Non-Project Files).
    */
@@ -4066,7 +4162,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
       const service = project.service(root);
       try {
         const [{ staged, unstaged }, branch] = await Promise.all([service.getStatus(), this._branchText(service)]);
-        return { root, index, staged, unstaged, branch };
+        return { root, index, staged, unstaged, unsaved: await this._unsavedChanges(service, unstaged), branch };
       } catch (error: any) {
         return { root, index, error: error?.message ?? String(error) };
       }
@@ -4098,7 +4194,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
         ? { ...file, path: `${prefix}/${file.path}`, ...(file.oldPath ? { oldPath: `${prefix}/${file.oldPath}` } : {}) }
         : file;
       staged.push(...part.staged.filter(inProject).map(toView));
-      unstaged.push(...part.unstaged.filter(inProject).map(toView));
+      unstaged.push(...[...part.unstaged, ...part.unsaved].filter(inProject).map(toView));
     }
     const roots: CommitRootInfo[] = ok.map((part) => ({
       path: this._rootPrefix(project, part.root),
@@ -4116,7 +4212,7 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
     if (frozen) return;
     // The project's changelists (every root's, by view path), synced with each loaded root's files.
     for (const part of ok) {
-      const files = [...new Set([...part.staged, ...part.unstaged].map((file) => file.path))];
+      const files = [...new Set([...part.staged, ...part.unstaged, ...part.unsaved].map((file) => file.path))];
       const manager = this._changelistManagerOf(part.root);
       manager.pruneFiles(files);
       manager.assignUntracked(files);
@@ -4133,14 +4229,36 @@ export class CommitPanelProvider implements vscode.WebviewViewProvider {
     return (await service.git(["rev-parse", "--short", "HEAD"]).catch(() => "")).trim() || undefined;
   }
 
+  /**
+   * The view of the Commit view's container that holds the badge until the webview is first
+   * shown: a webview view has no badge before it is resolved, and the status is read without it.
+   */
+  setBadgeHolder(holder: { badge?: vscode.ViewBadge }): void {
+    this._badgeHolder = holder;
+    this._showBadge();
+  }
+
   private _updateBadge(count: number): void {
-    if (!this._view) return;
-    // A webview view's badge set to undefined keeps the number already shown on the
-    // activity bar; a badge of 0 is not drawn, so it clears the number.
-    this._view.badge = {
+    this._badge = {
       value: count,
       tooltip: count === 0 ? "" : count === 1 ? "1 changed file" : `${count} changed files`,
     };
+    this._showBadge();
+  }
+
+  /**
+   * The activity bar adds up the badges of a container's views: the count is on the webview view
+   * once it is resolved, else on the holder, and the other one shows 0. A webview view's badge set
+   * to undefined keeps the number already shown; a badge of 0 is not drawn, so it clears the number.
+   */
+  private _showBadge(): void {
+    const none = { value: 0, tooltip: "" };
+    if (this._view) {
+      if (this._badgeHolder) this._badgeHolder.badge = none;
+      this._view.badge = this._badge;
+    } else if (this._badgeHolder) {
+      this._badgeHolder.badge = this._badge;
+    }
   }
 
   private _postMessage(msg: ExtensionToWebviewMessage): void {

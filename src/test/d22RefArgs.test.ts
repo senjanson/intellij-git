@@ -21,6 +21,7 @@ const ALLOWED: Array<{ file: string; where: string; arg: string; reason: string 
   { file: "src/git/GitService.ts", where: "_applyPatch", arg: "tmpFile", reason: "a file the extension creates in the Git directory, absolute" },
   { file: "src/git/GitService.ts", where: "applyPatch", arg: "tmpPath", reason: "a file the extension creates in the Git directory, absolute" },
   { file: "src/git/GitService.ts", where: "_followedPaths", arg: "revisions", reason: "callers pass safeRevs() output or the option constants [\"--topo-order\", \"HEAD\", \"--branches\", …]" },
+  { file: "src/git/GitPaths.ts", where: "readGitConfig", arg: "args", reason: "both callers pass literal options: [\"--list\", \"--show-origin\", \"-z\"] and [\"--path\", \"--get\", \"core.excludesFile\"]" },
   { file: "src/git/ShelfManager.ts", where: "_applyPatchEntry", arg: "tmpPath", reason: "a file the extension creates (os.tmpdir / Git directory), absolute" },
   { file: "src/git/ShelfManager.ts", where: "_unshelve", arg: "tmpPath", reason: "a file the extension creates, absolute" },
   { file: "src/git/ShelfManager.ts", where: "getFileVersions", arg: "blob", reason: "matched by /^index ([0-9a-f]+)\\.\\.([0-9a-f]+)/: hexadecimal" },

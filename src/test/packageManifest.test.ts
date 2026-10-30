@@ -66,6 +66,14 @@ describe("package manifest", () => {
       when: "workspaceFolderCount > 0 && (!inputFocus || editorTextFocus)",
     });
   });
+
+  it("the Commit view's container has a view that is never shown to hold its badge", () => {
+    // The activity bar shows the container's badges, also those of views that are not shown.
+    const views = (manifest as any).contributes.views["intellij-git"];
+    expect(views.map((view: { id: string }) => view.id)).toEqual(["intellijGit.commitPanel", "intellijGit.commitBadge"]);
+    expect(views[1]).toMatchObject({ when: "false" });
+    expect(views[1].type).toBeUndefined();
+  });
 });
 
 describe("B4 keymap (multirepo P2-4, P2-6, P2-8, P2-9)", () => {
