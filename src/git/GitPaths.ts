@@ -1,5 +1,6 @@
-import { execFileSync } from "child_process";
+import { execFile, execFileSync } from "child_process";
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 import { gitExecutable } from "./GitSettings";
 
@@ -35,6 +36,81 @@ export function findRepositoryRoot(directory: string): string | undefined {
   } catch {
     return root;
   }
+}
+
+/**
+ * ChangeListManager.isIgnoredFile for a directory of the repository `root`
+ * (`git check-ignore`; a tracked path, such as a submodule, is never ignored).
+ * Undefined when Git cannot tell (a broken config): no answer, not "not ignored".
+ */
+export function isIgnoredInRepository(root: string, directory: string): Promise<boolean | undefined> {
+  const relative = path.relative(root, directory).split(path.sep).join("/");
+  return new Promise((resolve) => {
+    // "./": a directory named like pathspec magic (":ref") is still the directory.
+    execFile(gitExecutable(), ["check-ignore", "-q", "--", `./${relative}`], {
+      cwd: root,
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+    }, (error) => {
+      const code = error ? (error as { code?: unknown }).code : 0;
+      resolve(code === 0 ? true : code === 1 ? false : undefined);
+    });
+  });
+}
+
+/** A `git config` query of `root`: its exit code (1: the key is not set) and output. */
+function readGitConfig(root: string, args: string[]): Promise<{ code: unknown; stdout: string }> {
+  return new Promise((resolve) => {
+    execFile(gitExecutable(), ["config", ...args], {
+      cwd: root,
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+    }, (error, stdout) => resolve({ code: error ? (error as { code?: unknown }).code : 0, stdout: String(stdout ?? "") }));
+  });
+}
+
+/** An include.path / includeIf.<condition>.path value: relative to the file holding it, `~/` the home. */
+function includedConfigFile(holder: string, value: string): string {
+  if (value === "~" || value.startsWith("~/")) return path.join(os.homedir(), value.slice(1));
+  return path.resolve(path.dirname(holder), value);
+}
+
+/**
+ * The files outside the working tree that decide what `root` ignores: every config file Git
+ * reads (system, global), every file a config includes (empty or not created yet too; any of
+ * them can set core.excludesFile), the global config files that may still be created, and the
+ * excludes file in effect (core.excludesFile, by default $XDG_CONFIG_HOME/git/ignore).
+ * When Git cannot read the config, `complete` is false and `files` holds the files known
+ * without Git (the global config files, the default excludes file): the list is partial.
+ */
+export async function ignoreRuleFiles(root: string): Promise<{ files: string[]; complete: boolean }> {
+  const xdg = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
+  const files = new Set<string>();
+  const globalConfig = process.env.GIT_CONFIG_GLOBAL;
+  if (globalConfig) files.add(path.resolve(root, globalConfig));
+  else files.add(path.join(os.homedir(), ".gitconfig")).add(path.join(xdg, "git", "config"));
+  const result = (complete: boolean) => {
+    files.delete(path.resolve(os.devNull));
+    return { files: [...files].sort(), complete };
+  };
+  const list = await readGitConfig(root, ["--list", "--show-origin", "-z"]);
+  if (list.code !== 0) {
+    files.add(path.join(xdg, "git", "ignore"));
+    return result(false);
+  }
+  // Records "file:<origin>\0<key>\n<value>\0" (no "\n<value>" for a key without a value).
+  const records = list.stdout.split("\0");
+  for (let index = 0; index + 1 < records.length; index += 2) {
+    if (!records[index].startsWith("file:")) continue;
+    const origin = path.resolve(root, records[index].slice("file:".length));
+    files.add(origin);
+    const [key, ...value] = records[index + 1].split("\n");
+    if (/^include(?:if\..*)?\.path$/i.test(key) && value.length > 0 && value.join("\n")) {
+      files.add(includedConfigFile(origin, value.join("\n")));
+    }
+  }
+  const excludes = await readGitConfig(root, ["--path", "--get", "core.excludesFile"]);
+  const excludesFile = excludes.code === 0 ? excludes.stdout.replace(/\r?\n$/, "") : "";
+  files.add(excludesFile ? path.resolve(root, excludesFile) : path.join(xdg, "git", "ignore"));
+  return result(excludes.code === 0 || excludes.code === 1);
 }
 
 /**
@@ -146,8 +222,13 @@ export async function scanRepositoryRoots(directory: string, maxDirectories = 10
  * workspace folder), the way IntelliJ maps a file to the innermost VCS root:
  * a file of a nested repository or submodule belongs to it, not to the outer
  * repository. Undefined when no root lies between the file and the folder.
+ * `unregistered` are repositories found on disk that are no VCS roots.
  */
-export function innermostRepositoryRoot(filePath: string, stopDirectory: string): string | undefined {
+export function innermostRepositoryRoot(
+  filePath: string,
+  stopDirectory: string,
+  unregistered: ReadonlySet<string> = new Set(),
+): string | undefined {
   const relative = path.relative(stopDirectory, filePath);
   if (relative.startsWith("..") || path.isAbsolute(relative)) return undefined;
   const parts = relative ? relative.split(path.sep) : [];
@@ -156,6 +237,8 @@ export function innermostRepositoryRoot(filePath: string, stopDirectory: string)
     const segments = parts.slice(0, depth);
     if (segments.some((segment) => ROOT_SCAN_IGNORED.test(segment))) continue;
     const candidate = depth === 0 ? stopDirectory : path.join(stopDirectory, ...segments);
+    // A repository that is no VCS root (ignored by the repository above it) leaves its files to that one.
+    if (unregistered.has(candidate)) continue;
     if (isGitRootDirectory(candidate)) return candidate;
   }
   return undefined;

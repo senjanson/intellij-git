@@ -76,6 +76,8 @@ const ALLOWED: Array<{ file: string; match: RegExp; reason: string }> = [
   { file: "git/GitService.ts", match: /lock\.writeFile\(updated\)/,
     reason: "_withIndexLock writes the new index into index.lock, the handle worktreeFs.open created (its lock check ran), inside the operation's withRepositoryLock" },
   { file: "git/GitPaths.ts", match: /rev-parse/, reason: "`git rev-parse --show-toplevel` (READ): changes nothing" },
+  { file: "git/GitPaths.ts", match: /check-ignore/, reason: "`git check-ignore -q` (READ): whether the repository above ignores a nested repository; changes nothing" },
+  { file: "git/GitPaths.ts", match: /\["config", \.\.\.args\]/, reason: "`git config --list --show-origin` / `--get core.excludesFile` (READ, readGitConfig): the files that decide what a repository ignores; changes nothing" },
   { file: "gitExecutable.ts", match: /VERSION_ARGS/, reason: "`git --version`: changes nothing" },
 ];
 

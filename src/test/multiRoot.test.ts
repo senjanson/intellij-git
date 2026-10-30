@@ -18,8 +18,10 @@ vi.mock("vscode", () => ({
   EventEmitter: class { event = () => ({ dispose() {} }); fire() {} dispose() {} },
   workspace: {
     get workspaceFolders() { return mocks.folders.map((fsPath) => ({ uri: { fsPath } })); },
+    // The innermost folder holding the file, like VS Code's.
     getWorkspaceFolder: (uri: { fsPath: string }) => {
-      const folder = mocks.folders.find((root) => uri.fsPath === root || uri.fsPath.startsWith(root + path.sep));
+      const folder = mocks.folders.filter((root) => uri.fsPath === root || uri.fsPath.startsWith(root + path.sep))
+        .sort((x, y) => y.length - x.length)[0];
       return folder ? { uri: { fsPath: folder } } : undefined;
     },
     getConfiguration: () => ({ get: (key: string, fallback: unknown) => (key in mocks.config ? mocks.config[key] : fallback) }),
@@ -43,7 +45,7 @@ vi.mock("vscode", () => ({
   },
 }));
 
-import { innermostRepositoryRoot, isGitRootDirectory, scanRepositoryRoots } from "../git/GitPaths";
+import { ignoreRuleFiles, innermostRepositoryRoot, isGitRootDirectory, isIgnoredInRepository, scanRepositoryRoots } from "../git/GitPaths";
 import { GitServiceManager } from "../git/GitServiceManager";
 import { GitService } from "../git/GitService";
 import { CommitPanelProvider, CommitProject, shortRootNames } from "../providers/CommitPanelProvider";
@@ -82,6 +84,8 @@ function repo(dir: string, files: Record<string, string>, branch = "main"): void
 }
 
 beforeEach(() => {
+  // Watching the ignore rule files outside the workspace is the subject of one test only.
+  vi.spyOn(GitServiceManager.prototype as any, "_watchIgnoreRuleFiles").mockResolvedValue(true);
   base = fs.mkdtempSync(path.join(os.tmpdir(), "multi-root-"));
   ws = path.join(base, "ws");
   a = path.join(ws, "a");
@@ -106,6 +110,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   fs.rmSync(base, { recursive: true, force: true });
 });
 
@@ -143,6 +148,360 @@ describe("VcsRootDetector: roots below the workspace folders", () => {
     expect(manager.getActiveGitService().workspaceRoot).toBe(core);
     manager.setPreferredWorkspaceRootForUri({ fsPath: path.join(b, "README.md") } as any);
     expect(manager.getActiveGitService().workspaceRoot).toBe(b);
+  });
+
+  it("does not register a repository whose directory the repository above ignores (VcsRootErrorsHandler)", async () => {
+    // b ignores ref/ (a reference checkout) and deps/; a repository below deps/ is ignored with it.
+    const ref = path.join(b, "ref");
+    const deep = path.join(b, "deps", "lib", "inner");
+    fs.writeFileSync(path.join(b, ".gitignore"), "ref/\ndeps/\n");
+    git(b, "add", ".gitignore");
+    git(b, "commit", "-qm", "ignore ref and deps");
+    repo(ref, { "Ref.java": "class Ref {}\n" });
+    repo(deep, { "inner.txt": "inner\n" });
+    fs.writeFileSync(path.join(ref, "Ref.java"), "class Ref { int changed; }\n");
+    expect((await scanRepositoryRoots(ws)).sort()).toEqual([a, b, deep, core, ref].sort());
+
+    const manager = new GitServiceManager();
+    await manager.detectRepositoryRoots();
+    // Its changes are no project changes: the roots, and so the Commit view and the Log, leave it out.
+    expect(manager.getRepositoryRoots()).toEqual([a, b, core]);
+    // Its files belong to the repository above, which ignores them.
+    expect(manager.getGitService({ fsPath: path.join(ref, "Ref.java") } as any).workspaceRoot).toBe(b);
+    manager.setPreferredWorkspaceRootForUri({ fsPath: path.join(deep, "inner.txt") } as any);
+    expect(manager.getActiveGitService().workspaceRoot).toBe(b);
+    // Not ignored any more: the next detection registers it.
+    fs.writeFileSync(path.join(b, ".gitignore"), "deps/\n");
+    await manager.detectRepositoryRoots();
+    expect(manager.getRepositoryRoots()).toEqual([a, b, core, ref].sort());
+    expect(manager.getGitService({ fsPath: path.join(ref, "Ref.java") } as any).workspaceRoot).toBe(ref);
+  });
+
+  it("moves a selection made before the detection off a repository that turns out to be no root", async () => {
+    const ref = path.join(b, "ref");
+    fs.writeFileSync(path.join(b, ".gitignore"), "ref/\n");
+    repo(ref, { "Ref.java": "class Ref {}\n" });
+    const manager = new GitServiceManager();
+    const changed = vi.fn();
+    manager.onDidChangeRepositoryRoots(changed);
+    // The active file at startup, before the roots are known.
+    manager.setPreferredWorkspaceRootForUri({ fsPath: path.join(ref, "Ref.java") } as any);
+    expect(manager.getActiveGitService().workspaceRoot).toBe(ref);
+    await manager.detectRepositoryRoots();
+    expect(manager.getRepositoryRoots()).not.toContain(ref);
+    expect(manager.getActiveGitService().workspaceRoot).toBe(b);
+    expect(changed).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a workspace folder's own repository a root even where the folder above ignores it", async () => {
+    // Folders b and b/ref, b ignoring ref/: ref was added explicitly, it is the project's root.
+    const ref = path.join(b, "ref");
+    fs.writeFileSync(path.join(b, ".gitignore"), "ref/\n");
+    repo(ref, { "Ref.java": "class Ref {}\n" });
+    mocks.folders = [b, ref];
+    const file = { fsPath: path.join(ref, "Ref.java") } as any;
+    const manager = new GitServiceManager();
+    manager.setPreferredWorkspaceRootForUri(file);
+    await manager.detectRepositoryRoots();
+    expect(manager.getRepositoryRoots()).toEqual([b, core, ref].sort());
+    // Never recorded as a repository that is no root (the list and the routing could disagree).
+    expect((manager as any)._unregisteredRoots.has(ref)).toBe(false);
+    // The current repository and the file's agree: commands without a file run in ref.
+    expect(manager.getGitService(file).workspaceRoot).toBe(ref);
+    expect(manager.getActiveGitService().workspaceRoot).toBe(ref);
+  });
+
+  it("decides again after the index changes: a submodule no longer tracked can be ignored", async () => {
+    fs.writeFileSync(path.join(b, ".gitignore"), "libs/\n");
+    const manager = new GitServiceManager();
+    await manager.detectRepositoryRoots();
+    // Tracked (a submodule): never ignored.
+    expect(manager.getRepositoryRoots()).toContain(core);
+    git(b, "rm", "-q", "--cached", "libs/core");
+    await manager.reevaluateRepositoryRoots();
+    expect(manager.getRepositoryRoots()).not.toContain(core);
+    git(b, "reset", "-q", "HEAD", "--", "libs/core");
+    await manager.reevaluateRepositoryRoots();
+    expect(manager.getRepositoryRoots()).toContain(core);
+  });
+
+  it("decides again after the repository's core.excludesFile changes", async () => {
+    const ref = path.join(b, "ref");
+    repo(ref, { "Ref.java": "class Ref {}\n" });
+    const manager = new GitServiceManager();
+    await manager.detectRepositoryRoots();
+    expect(manager.getRepositoryRoots()).toContain(ref);
+    const excludes = path.join(base, "excludes");
+    fs.writeFileSync(excludes, "ref/\n");
+    git(b, "config", "core.excludesFile", excludes);
+    await manager.reevaluateRepositoryRoots();
+    expect(manager.getRepositoryRoots()).not.toContain(ref);
+  });
+
+  it("follows the global ignore rules outside the workspace without a status load", async () => {
+    const ref = path.join(b, "ref");
+    repo(ref, { "Ref.java": "class Ref {}\n" });
+    const home = path.join(base, "home");
+    fs.mkdirSync(home);
+    const globalConfig = path.join(home, "gitconfig");
+    const excludes = path.join(home, "global-ignore");
+    fs.writeFileSync(globalConfig, "");
+    process.env.GIT_CONFIG_GLOBAL = globalConfig;
+    vi.restoreAllMocks();
+    const manager = new GitServiceManager();
+    try {
+      await manager.detectRepositoryRoots();
+      expect(manager.getRepositoryRoots()).toContain(ref);
+      const changed = vi.fn();
+      manager.onDidChangeRepositoryRoots(changed);
+      // The files are polled once a second.
+      const until = async (done: () => boolean, write: () => void) => {
+        write();
+        for (let i = 0; i < 100 && !done(); i++) await new Promise((resolve) => setTimeout(resolve, 100));
+      };
+      // The global config names an excludes file that ignores ref/: no call, only the watchers.
+      fs.writeFileSync(excludes, "ref/\n");
+      await until(() => !manager.getRepositoryRoots().includes(ref),
+        () => fs.writeFileSync(globalConfig, `[core]\n\texcludesFile = ${excludes}\n`));
+      expect(manager.getRepositoryRoots()).not.toContain(ref);
+      // The excludes file itself changes.
+      await until(() => manager.getRepositoryRoots().includes(ref), () => fs.writeFileSync(excludes, "other/\n"));
+      expect(manager.getRepositoryRoots()).toContain(ref);
+      expect(changed).toHaveBeenCalledTimes(2);
+    } finally {
+      manager.dispose();
+      process.env.GIT_CONFIG_GLOBAL = os.devNull;
+    }
+  });
+
+  it("routes the choice with the roots of the moment: an update registering a repository again brings it back", async () => {
+    // An update found ref ignored (published, superseded or not), a later one registers it again.
+    const ref = path.join(b, "ref");
+    fs.writeFileSync(path.join(b, ".gitignore"), "ref/\n");
+    repo(ref, { "Ref.java": "class Ref {}\n" });
+    const file = { fsPath: path.join(ref, "Ref.java") } as any;
+    const manager = new GitServiceManager();
+    manager.setPreferredWorkspaceRootForUri(file);
+    await manager.detectRepositoryRoots();
+    expect(manager.getActiveGitService().workspaceRoot).toBe(b);
+    fs.writeFileSync(path.join(b, ".gitignore"), "");
+    await manager.reevaluateRepositoryRoots();
+    expect(manager.getGitService(file).workspaceRoot).toBe(ref);
+    expect(manager.getActiveGitService().workspaceRoot).toBe(ref);
+  });
+
+  it("keeps a repository's decision when Git cannot tell (a broken config)", async () => {
+    const ref = path.join(b, "ref");
+    fs.writeFileSync(path.join(b, ".gitignore"), "ref/\n");
+    repo(ref, { "Ref.java": "class Ref {}\n" });
+    const manager = new GitServiceManager();
+    await manager.detectRepositoryRoots();
+    expect(manager.getRepositoryRoots()).not.toContain(ref);
+    const config = path.join(b, ".git", "config");
+    const valid = fs.readFileSync(config, "utf8");
+    fs.writeFileSync(config, valid + "[broken\n");
+    GitServiceManager.ignoreRulesRetryMs = 200;
+    try {
+      await manager.reevaluateRepositoryRoots();
+      // Not "not ignored": ref stays out.
+      expect(manager.getRepositoryRoots()).not.toContain(ref);
+      // Undecided: the update runs again until Git answers (no status load, no call here).
+      fs.writeFileSync(path.join(b, ".gitignore"), "");
+      fs.writeFileSync(config, valid);
+      for (let i = 0; i < 50 && !manager.getRepositoryRoots().includes(ref); i++) await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(manager.getRepositoryRoots()).toContain(ref);
+    } finally {
+      fs.writeFileSync(config, valid);
+      GitServiceManager.ignoreRulesRetryMs = 5000;
+      manager.dispose();
+    }
+  });
+
+  it("runs again while check-ignore alone cannot answer (a damaged index, the config readable)", async () => {
+    const ref = path.join(b, "ref");
+    fs.writeFileSync(path.join(b, ".gitignore"), "ref/\n");
+    repo(ref, { "Ref.java": "class Ref {}\n" });
+    const manager = new GitServiceManager();
+    await manager.detectRepositoryRoots();
+    expect(manager.getRepositoryRoots()).not.toContain(ref);
+    const index = path.join(b, ".git", "index");
+    const valid = fs.readFileSync(index);
+    GitServiceManager.ignoreRulesRetryMs = 200;
+    try {
+      fs.writeFileSync(index, "garbage");
+      await manager.reevaluateRepositoryRoots();
+      expect(manager.getRepositoryRoots()).not.toContain(ref);
+      expect((manager as any)._retry).toBeDefined();
+      fs.writeFileSync(path.join(b, ".gitignore"), "");
+      fs.writeFileSync(index, valid);
+      for (let i = 0; i < 50 && !manager.getRepositoryRoots().includes(ref); i++) await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(manager.getRepositoryRoots()).toContain(ref);
+    } finally {
+      fs.writeFileSync(index, valid);
+      GitServiceManager.ignoreRulesRetryMs = 5000;
+      manager.dispose();
+    }
+  });
+
+  it("recovers from a config broken from the start, and from a new include of a broken file", async () => {
+    const ref = path.join(b, "ref");
+    repo(ref, { "Ref.java": "class Ref {}\n" });
+    const home = path.join(base, "home");
+    fs.mkdirSync(home);
+    const globalConfig = path.join(home, "gitconfig");
+    const excludes = path.join(home, "global-ignore");
+    const included = path.join(home, "new.inc");
+    fs.writeFileSync(excludes, "ref/\n");
+    // Broken before the first update: no watcher was set up from an earlier one.
+    fs.writeFileSync(globalConfig, "[broken\n");
+    process.env.GIT_CONFIG_GLOBAL = globalConfig;
+    vi.restoreAllMocks();
+    GitServiceManager.ignoreRulesRetryMs = 60_000;
+    const manager = new GitServiceManager();
+    const until = async (done: () => boolean, write: () => void) => {
+      write();
+      for (let i = 0; i < 100 && !done(); i++) await new Promise((resolve) => setTimeout(resolve, 100));
+    };
+    try {
+      await manager.detectRepositoryRoots();
+      expect(manager.getRepositoryRoots()).toContain(ref);
+      // Repaired with core.excludesFile: the global config was watched though Git could not read it.
+      await until(() => !manager.getRepositoryRoots().includes(ref),
+        () => fs.writeFileSync(globalConfig, `[core]\n\texcludesFile = ${excludes}\n`));
+      expect(manager.getRepositoryRoots()).not.toContain(ref);
+      // A new include of a broken file: Git names no file; the retry finds the repaired one.
+      fs.writeFileSync(globalConfig, "");
+      await until(() => manager.getRepositoryRoots().includes(ref), () => undefined);
+      expect(manager.getRepositoryRoots()).toContain(ref);
+      GitServiceManager.ignoreRulesRetryMs = 300;
+      fs.writeFileSync(included, "[broken\n");
+      await until(() => (manager as any)._retry !== undefined, () => fs.writeFileSync(globalConfig, `[include]\n\tpath = ${included}\n`));
+      expect((manager as any)._retry).toBeDefined();
+      await until(() => !manager.getRepositoryRoots().includes(ref),
+        () => fs.writeFileSync(included, `[core]\n\texcludesFile = ${excludes}\n`));
+      expect(manager.getRepositoryRoots()).not.toContain(ref);
+      // Decided again: no retry left.
+      expect((manager as any)._retry).toBeUndefined();
+    } finally {
+      manager.dispose();
+      GitServiceManager.ignoreRulesRetryMs = 5000;
+      process.env.GIT_CONFIG_GLOBAL = os.devNull;
+    }
+  });
+
+  it("lists the config files a config includes, empty or not created yet", async () => {
+    const home = path.join(base, "home");
+    fs.mkdirSync(home);
+    const globalConfig = path.join(home, "gitconfig");
+    fs.writeFileSync(path.join(home, "empty.inc"), "");
+    fs.writeFileSync(globalConfig, "[include]\n\tpath = empty.inc\n[includeIf \"gitdir:/nowhere/\"]\n\tpath = later/to-be.inc\n");
+    process.env.GIT_CONFIG_GLOBAL = globalConfig;
+    try {
+      const rules = await ignoreRuleFiles(b);
+      expect(rules.complete).toBe(true);
+      expect(rules.files).toEqual(expect.arrayContaining([globalConfig, path.join(home, "empty.inc"), path.join(home, "later", "to-be.inc")]));
+      // A config Git cannot read: partial, with the files known without Git (the way back).
+      fs.writeFileSync(globalConfig, "[broken\n");
+      const broken = await ignoreRuleFiles(b);
+      expect(broken.complete).toBe(false);
+      expect(broken.files).toContain(globalConfig);
+    } finally {
+      process.env.GIT_CONFIG_GLOBAL = os.devNull;
+    }
+  });
+
+  it("follows an included config file and keeps watching while the config cannot be read", async () => {
+    const ref = path.join(b, "ref");
+    repo(ref, { "Ref.java": "class Ref {}\n" });
+    const home = path.join(base, "home");
+    fs.mkdirSync(home);
+    const globalConfig = path.join(home, "gitconfig");
+    const included = path.join(home, "empty.inc");
+    const excludes = path.join(home, "global-ignore");
+    fs.writeFileSync(excludes, "ref/\n");
+    fs.writeFileSync(included, "");
+    fs.writeFileSync(globalConfig, `[include]\n\tpath = ${included}\n`);
+    process.env.GIT_CONFIG_GLOBAL = globalConfig;
+    vi.restoreAllMocks();
+    const manager = new GitServiceManager();
+    const until = async (done: () => boolean, write: () => void) => {
+      write();
+      for (let i = 0; i < 100 && !done(); i++) await new Promise((resolve) => setTimeout(resolve, 100));
+    };
+    try {
+      await manager.detectRepositoryRoots();
+      expect(manager.getRepositoryRoots()).toContain(ref);
+      // The empty included file gets core.excludesFile: only its watcher can tell.
+      await until(() => !manager.getRepositoryRoots().includes(ref),
+        () => fs.writeFileSync(included, `[core]\n\texcludesFile = ${excludes}\n`));
+      expect(manager.getRepositoryRoots()).not.toContain(ref);
+      // Broken, then repaired without the setting: the watchers survived the broken config.
+      fs.writeFileSync(included, "[broken\n");
+      await manager.reevaluateRepositoryRoots();
+      expect(manager.getRepositoryRoots()).not.toContain(ref);
+      await until(() => manager.getRepositoryRoots().includes(ref), () => fs.writeFileSync(included, ""));
+      expect(manager.getRepositoryRoots()).toContain(ref);
+    } finally {
+      manager.dispose();
+      process.env.GIT_CONFIG_GLOBAL = os.devNull;
+    }
+  });
+
+  it("dispose ends the updates: none queued or published after it, no file watched again", async () => {
+    const ref = path.join(b, "ref");
+    repo(ref, { "Ref.java": "class Ref {}\n" });
+    vi.restoreAllMocks();
+    const manager = new GitServiceManager();
+    const changed = vi.fn();
+    manager.onDidChangeRepositoryRoots(changed);
+    const watch = (GitServiceManager.prototype as any)._watchIgnoreRuleFiles;
+    // Disposed while the rule files are being read.
+    vi.spyOn(manager as any, "_watchIgnoreRuleFiles").mockImplementation(function (this: any, holders: unknown) {
+      const reading = watch.call(this, holders);
+      manager.dispose();
+      return reading;
+    });
+    await manager.detectRepositoryRoots();
+    expect((manager as any)._ruleWatchers.size).toBe(0);
+    const update = vi.spyOn(manager as any, "_updateRoots");
+    await manager.reevaluateRepositoryRoots();
+    await manager.detectRepositoryRoots();
+    expect(update).not.toHaveBeenCalled();
+    // Disposed during a scan: its result is not published.
+    const other = new GitServiceManager();
+    const otherChanged = vi.fn();
+    other.onDidChangeRepositoryRoots(otherChanged);
+    const scanning = other.detectRepositoryRoots();
+    other.dispose();
+    await scanning;
+    expect(otherChanged).not.toHaveBeenCalled();
+    expect(other.getRepositoryRoots()).not.toContain(ref);
+  });
+
+  it("runs one update at a time; requests made meanwhile share the one queued", async () => {
+    const manager = new GitServiceManager();
+    const update = vi.spyOn(manager as any, "_updateRoots");
+    const first = manager.detectRepositoryRoots();
+    await Promise.resolve();
+    await Promise.resolve();
+    // The scan runs: five requests meanwhile share one update behind it.
+    await Promise.all([first, ...[1, 2, 3, 4, 5].map(() => manager.reevaluateRepositoryRoots())]);
+    expect(update.mock.calls).toEqual([[true], [false]]);
+    // Requests made together share one; a scan asked by any of them is done.
+    await Promise.all([manager.reevaluateRepositoryRoots(), manager.detectRepositoryRoots(), manager.reevaluateRepositoryRoots()]);
+    expect(update.mock.calls.slice(2)).toEqual([[true]]);
+  });
+
+  it("checks a directory named like pathspec magic as that directory", async () => {
+    const colon = path.join(b, ":ref");
+    repo(colon, { "c.txt": "c\n" });
+    fs.writeFileSync(path.join(b, ".gitignore"), ":ref/\n");
+    expect(await isIgnoredInRepository(b, colon)).toBe(true);
+    fs.writeFileSync(path.join(b, ".gitignore"), "ref/\n");
+    expect(await isIgnoredInRepository(b, colon)).toBe(false);
+    const manager = new GitServiceManager();
+    await manager.detectRepositoryRoots();
+    expect(manager.getRepositoryRoots()).toContain(colon);
   });
 
   it("names roots by their directory, extended with parents on a clash", () => {

@@ -387,6 +387,9 @@ export function activate(context: vscode.ExtensionContext): void {
   commitPanelProvider.setPushDialogOpener(pushAfterCommit);
   // Partial changelists follow the editors' documents (resolved again shortly after a change).
   context.subscriptions.push(commitPanelProvider.watchDocuments());
+  // Whatever changed what a repository ignores (its ignore files, config, index) also brought a
+  // status load: which nested repositories are roots is decided again after each one.
+  context.subscriptions.push(commitPanelProvider.onDidLoadStatus(() => void gitServiceManager.reevaluateRepositoryRoots()));
   commitPanelProvider.setProject(() => {
     const base = gitServiceManager.getProjectBase();
     return base ? {
@@ -674,6 +677,7 @@ export function activate(context: vscode.ExtensionContext): void {
     dispose: () => {
       if (refsRefreshTimeout) clearTimeout(refsRefreshTimeout);
       if (statusRefreshTimeout) clearTimeout(statusRefreshTimeout);
+      gitServiceManager.dispose();
     },
   });
   context.subscriptions.push(

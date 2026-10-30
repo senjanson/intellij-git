@@ -4,6 +4,7 @@ const mocks = vi.hoisted(() => ({
   commands: new Map<string, (...args: any[]) => any>(),
   watchers: [] as Array<{ callback: (event: string, file: string) => void; close: ReturnType<typeof vi.fn> }>,
   workingTreeEvents: [] as Array<(uri: { path: string }) => void>,
+  statusListeners: [] as Array<(status: unknown) => void>,
   refreshLog: vi.fn(),
   refreshCommit: vi.fn(),
   refreshContent: vi.fn(),
@@ -59,7 +60,10 @@ vi.mock("../providers/CommitPanelProvider", () => ({
     setProject() {}
     setMergeHandlers() {}
     runCommitAndPush = mocks.runCommitAndPush;
-    onDidLoadStatus() { return { dispose() {} }; }
+    onDidLoadStatus(listener: (status: unknown) => void) {
+      mocks.statusListeners.push(listener);
+      return { dispose() {} };
+    }
     watchDocuments() { return { dispose() {} }; }
   },
 }));
@@ -127,6 +131,7 @@ describe("extension lifecycle and command completion", () => {
     vi.clearAllMocks();
     mocks.watchers.length = 0;
     mocks.workingTreeEvents.length = 0;
+    mocks.statusListeners.length = 0;
     mocks.commands.clear();
     subscriptions = [];
     const { activate } = await import("../extension");
@@ -159,6 +164,20 @@ describe("extension lifecycle and command completion", () => {
     mocks.workingTreeEvents[0]({ path: "/repo/src/a.git.ts" });
     await vi.advanceTimersByTimeAsync(500);
     expect(mocks.refreshCommit).toHaveBeenCalledTimes(1);
+  });
+
+  it("every status load decides again which nested repositories are roots", async () => {
+    // Whatever changes what a repository ignores (ignore files, info/exclude, config, the index)
+    // brings a status load; the global rules outside the workspace are GitServiceManager's.
+    const { GitServiceManager } = await import("../git/GitServiceManager");
+    const reevaluate = vi.spyOn(GitServiceManager.prototype, "reevaluateRepositoryRoots").mockResolvedValue(undefined);
+    try {
+      expect(mocks.statusListeners.length).toBeGreaterThan(0);
+      for (const listener of mocks.statusListeners) listener({ root: "/repo", staged: [], unstaged: [] });
+      expect(reevaluate).toHaveBeenCalled();
+    } finally {
+      reevaluate.mockRestore();
+    }
   });
 
   it("disposal cancels delayed refresh callbacks", async () => {
