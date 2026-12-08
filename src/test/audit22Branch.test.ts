@@ -94,7 +94,7 @@ describe("audit22: checkout-branch", () => {
     const instance = await provider(new GitService(dir));
     showWarningMessage
       .mockResolvedValueOnce("Overwrite with Remote") // "A local branch 'feature' already exists"
-      .mockResolvedValueOnce("Cancel"); // "You have local changes that would be overwritten by checkout"
+      .mockResolvedValueOnce(undefined); // "You have local changes that would be overwritten by checkout"
     await instance._handleMessage({ type: "checkout-branch", name: "origin/feature" });
     console.log("warnings:", JSON.stringify(showWarningMessage.mock.calls.map((call) => call[0])));
     console.log("HEAD:", git(dir, "symbolic-ref", "--short", "HEAD"));
@@ -230,7 +230,7 @@ describe("audit22: checkout-branch", () => {
     instance.refresh = vi.fn().mockResolvedValue(undefined);
     instance._refreshAfterMutation = vi.fn().mockResolvedValue(undefined);
     instance.setProject(() => ({ base, roots: [a, b], service: (root: string) => services.get(root)! }));
-    showWarningMessage.mockResolvedValueOnce("Cancel"); // a: "You have local changes …" -> Cancel
+    showWarningMessage.mockResolvedValueOnce(undefined); // a: "You have local changes …" -> Cancel
     await instance.runBranchActionInRoots({ type: "checkout-branch", name: "feature" }, [services.get(a)!, services.get(b)!]);
     const branchOf = (dir: string) => git(dir, "symbolic-ref", "--short", "HEAD");
     console.log("a:", branchOf(a), "b:", branchOf(b));

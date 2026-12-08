@@ -736,9 +736,8 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
         { modal: true },
         "Checkout Local Branch",
         "Overwrite with Remote",
-        "Cancel",
       ));
-      if (!choice || choice === "Cancel") {
+      if (!choice) {
         this._reportBranchOutcome({ kind: "fatal", title: `Could not checkout ${name}` });
         return;
       }
@@ -826,9 +825,8 @@ export class GitLogPanelProvider implements vscode.WebviewViewProvider {
             { modal: true, ...(overwritten.length > 0 ? { detail: overwritten.join("\n") } : {}) },
             "Stash and Checkout",
             "Discard Changes and Checkout",
-            "Cancel",
           );
-          if (!action || action === "Cancel") {
+          if (!action) {
             // GitBranchOperation.fatalLocalChangesError: nothing to tell for one repository.
             fail(undefined);
             return;

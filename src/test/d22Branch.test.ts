@@ -304,7 +304,7 @@ describe("D22-C #6 / I6: a branch operation of several roots stops at the first 
     const [a, b, c] = roots(3);
     write(b, "a.txt", LINES.replace("1\n", "dirty\n"));
     const { run } = await projectOf([a, b, c]);
-    showWarningMessage.mockResolvedValueOnce("Cancel"); // b: local changes → Cancel
+    showWarningMessage.mockResolvedValueOnce(undefined); // b: local changes → Cancel
     showErrorMessage.mockResolvedValueOnce("Rollback");
     await run({ type: "checkout-branch", name: "other" });
     // GitBranchOperation: "However, checkout has succeeded for the following repository: r0 …"
@@ -319,7 +319,7 @@ describe("D22-C #6 / I6: a branch operation of several roots stops at the first 
     const [a, b, c] = roots(3);
     write(b, "a.txt", LINES.replace("1\n", "dirty\n"));
     const { run } = await projectOf([a, b, c]);
-    showWarningMessage.mockResolvedValueOnce("Cancel");
+    showWarningMessage.mockResolvedValueOnce(undefined);
     showErrorMessage.mockResolvedValueOnce("Don't Rollback");
     await run({ type: "checkout-branch", name: "other" });
     expect([headOf(a), headOf(b), headOf(c)]).toEqual(["other", "main", "main"]);
@@ -333,7 +333,7 @@ describe("D22-C #6 / I6: a branch operation of several roots stops at the first 
     }
     write(b, "a.txt", LINES.replace("1\n", "dirty\n"));
     const { run } = await projectOf([a, b]);
-    showWarningMessage.mockResolvedValueOnce("Cancel");
+    showWarningMessage.mockResolvedValueOnce(undefined);
     showErrorMessage.mockResolvedValueOnce("Rollback");
     await run({ type: "checkout-branch", name: "origin/topic" });
     expect(headOf(a)).toBe("main");
@@ -344,7 +344,7 @@ describe("D22-C #6 / I6: a branch operation of several roots stops at the first 
     const [a, b] = roots(2);
     write(a, "a.txt", LINES.replace("1\n", "dirty\n"));
     const { run } = await projectOf([a, b]);
-    showWarningMessage.mockResolvedValueOnce("Cancel");
+    showWarningMessage.mockResolvedValueOnce(undefined);
     await run({ type: "checkout-branch", name: "other" });
     expect([headOf(a), headOf(b)]).toEqual(["main", "main"]);
     expect(showErrorMessage).not.toHaveBeenCalled();
