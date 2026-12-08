@@ -79,7 +79,7 @@ function repo(dir: string, files: Record<string, Buffer>): string {
 }
 const clone = (from: string, name: string) => {
   const dir = path.join(root, name);
-  git(root, ["clone", "-q", "-c", "core.autocrlf=false", from, dir]);
+  git(root, ["clone", "-q", "-c", "core.autocrlf=false", "-c", "user.name=T", "-c", "user.email=t@e.com", from, dir]);
   return dir;
 };
 const bytes = (dir: string, name: string) => fs.readFileSync(path.join(dir, name));
