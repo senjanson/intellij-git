@@ -13,10 +13,10 @@
   <a href="https://marketplace.visualstudio.com/items?itemName=senjanson.intellij-git"><img src="https://img.shields.io/badge/VS%20Code-Marketplace-007ACC?logo=visualstudiocode&logoColor=white" alt="VS Code Marketplace"></a>
   <a href="https://open-vsx.org/extension/senjanson/intellij-git"><img src="https://img.shields.io/badge/Cursor-Open%20VSX-A60EE5?logo=eclipseide&logoColor=white" alt="Open VSX"></a>
   <a href="https://github.com/senjanson/intellij-git/releases/latest"><img src="https://img.shields.io/badge/download-.vsix-2EA043?logo=github&logoColor=white" alt="Download the .vsix"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/senjanson/intellij-git" alt="License"></a>
+  <a href="https://github.com/senjanson/intellij-git/blob/main/LICENSE"><img src="https://img.shields.io/github/license/senjanson/intellij-git" alt="License"></a>
 </p>
 
-<p align="center">English | <a href="README.zh-CN.md">简体中文</a></p>
+<p align="center">English | <a href="https://github.com/senjanson/intellij-git/blob/main/README.zh-CN.md">简体中文</a></p>
 
 ![Commit panel, Git Log and diff in VS Code](images/overview.png)
 
