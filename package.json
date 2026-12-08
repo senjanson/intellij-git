@@ -1,6 +1,6 @@
 {
   "name": "intellij-git",
-  "displayName": "IntelliJ Git",
+  "displayName": "IntelliJ Git for VS Code",
   "description": "IntelliJ IDEA style Git tools for VS Code and Cursor: Git Log with graph, Commit panel with changelists and shelf, branches popup, blame and a three-pane merge window",
   "version": "0.1.0",
   "publisher": "senjanson",
