@@ -1,11 +1,15 @@
 {
   "name": "intellij-git",
   "displayName": "IntelliJ Git for VS Code",
-  "description": "IntelliJ IDEA style Git tools for VS Code and Cursor: Git Log with graph, Commit panel with changelists and shelf, branches popup, blame and a three-pane merge window",
+  "description": "IntelliJ IDEA and Android Studio style Git for VS Code and Cursor: Git Log with commit graph, Commit panel with changelists and shelf, branches popup, blame and a three-pane merge window",
   "version": "0.1.0",
   "publisher": "senjanson",
   "license": "MIT",
   "icon": "images/icon.png",
+  "galleryBanner": {
+    "color": "#1B2547",
+    "theme": "dark"
+  },
   "repository": {
     "type": "git",
     "url": "https://github.com/senjanson/intellij-git.git"
@@ -19,18 +23,30 @@
   },
   "categories": [
     "SCM Providers",
+    "Visualization",
     "Other"
   ],
   "keywords": [
     "git",
     "intellij",
+    "jetbrains",
     "android studio",
+    "webstorm",
+    "pycharm",
     "git log",
-    "blame",
+    "git history",
     "git graph",
+    "commit",
+    "branches",
+    "blame",
+    "annotate",
     "changelist",
     "shelf",
+    "stash",
     "merge",
+    "merge conflicts",
+    "cherry-pick",
+    "rebase",
     "cursor"
   ],
   "activationEvents": [

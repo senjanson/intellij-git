@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0.6" y2="1">
+      <stop offset="0" stop-color="#2A3A6B"/>
+      <stop offset="1" stop-color="#0E1530"/>
+    </linearGradient>
+    <linearGradient id="sel" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#6E9BFF" stop-opacity="0.60"/>
+      <stop offset="1" stop-color="#6E9BFF" stop-opacity="0.12"/>
+    </linearGradient>
+    <clipPath id="card"><rect x="16" y="16" width="480" height="480" rx="112"/></clipPath>
+  </defs>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#bg)"/>
+  <g clip-path="url(#card)">
+    <rect x="16" y="96" width="480" height="96" fill="url(#sel)"/>
+    <path d="M138 144 V 520" stroke="#5B8DEF" stroke-width="34" stroke-linecap="round" fill="none"/>
+    <path d="M138 380 C 138 316, 262 330, 262 268 V 250 C 262 196, 138 206, 138 144" stroke="#34D399" stroke-width="34" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+    <circle cx="138" cy="144" r="38" fill="#121B3A" stroke="#FFFFFF" stroke-width="20"/>
+    <circle cx="262" cy="262" r="32" fill="#34D399"/>
+    <circle cx="138" cy="380" r="32" fill="#5B8DEF"/>
+    <rect x="318" y="126" width="128" height="36" rx="18" fill="#FFFFFF"/>
+    <rect x="318" y="244" width="104" height="36" rx="18" fill="#A7F3D0"/>
+    <rect x="318" y="362" width="128" height="36" rx="18" fill="#BFD0F5"/>
+  </g>
+  <rect x="17.5" y="17.5" width="477" height="477" rx="110.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="3"/>
+</svg>
