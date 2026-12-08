@@ -2,7 +2,10 @@ name: Release
 
 # Push a tag like v0.1.0 to build the extension, attach the .vsix to a GitHub
 # release, and publish it to the VS Code Marketplace and Open VSX.
-# Publishing to a marketplace is skipped while its token secret is not set.
+# Run it by hand (workflow_dispatch) to publish the current version again.
+# VS Code Marketplace: Trusted Publishing (OIDC), set up on the publisher's
+# Trusted Publishing page for this repository and release.yml.
+# Open VSX: skipped while the OVSX_PAT secret is not set.
 on:
   push:
     tags: ["v*"]
@@ -10,12 +13,12 @@ on:
 
 permissions:
   contents: write
+  id-token: write
 
 jobs:
   release:
     runs-on: ubuntu-latest
     env:
-      VSCE_PAT: ${{ secrets.VSCE_PAT }}
       OVSX_PAT: ${{ secrets.OVSX_PAT }}
     steps:
       - uses: actions/checkout@v4
@@ -60,12 +63,16 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" "$VSIX" --title "$GITHUB_REF_NAME" --generate-notes
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "$VSIX" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "$VSIX" --title "$GITHUB_REF_NAME" --generate-notes
+          fi
 
       - name: Publish to VS Code Marketplace
-        if: startsWith(github.ref, 'refs/tags/') && env.VSCE_PAT != ''
-        run: npx @vscode/vsce publish --no-dependencies --packagePath "$VSIX"
+        run: npx @vscode/vsce publish --oidc --no-dependencies --packagePath "$VSIX"
 
       - name: Publish to Open VSX
-        if: startsWith(github.ref, 'refs/tags/') && env.OVSX_PAT != ''
+        if: env.OVSX_PAT != ''
         run: npx ovsx publish "$VSIX"
