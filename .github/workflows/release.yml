@@ -25,7 +25,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
       - run: npm ci
@@ -51,7 +51,7 @@ jobs:
       - name: Package
         run: |
           version=$(node -p "require('./package.json').version")
-          npx @vscode/vsce package --no-dependencies -o "intellij-git-$version.vsix"
+          npx @vscode/vsce@4 package --no-dependencies -o "intellij-git-$version.vsix"
           echo "VSIX=intellij-git-$version.vsix" >> "$GITHUB_ENV"
 
       - uses: actions/upload-artifact@v4
@@ -71,8 +71,12 @@ jobs:
           fi
 
       - name: Publish to VS Code Marketplace
-        run: npx @vscode/vsce publish --oidc --no-dependencies --packagePath "$VSIX"
+        run: npx @vscode/vsce@4 publish --oidc --no-dependencies --packagePath "$VSIX"
 
       - name: Publish to Open VSX
         if: env.OVSX_PAT != ''
-        run: npx ovsx publish "$VSIX"
+        run: |
+          publisher=$(node -p "require('./package.json').publisher")
+          # The namespace must exist before the first publish; ovsx reads OVSX_PAT.
+          npx ovsx create-namespace "$publisher" || echo "Namespace $publisher already exists"
+          npx ovsx publish "$VSIX"
