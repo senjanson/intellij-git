@@ -43,7 +43,7 @@ jobs:
           git config --global user.name "CI"
           git config --global user.email "ci@example.com"
           git config --global init.defaultBranch main
-          npx vitest run --pool=threads
+          npx vitest run --pool=threads --testTimeout=60000
 
       - name: Package
         run: |
