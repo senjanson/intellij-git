@@ -77,7 +77,8 @@ describe("Extract Selected Changes to Separate Commit (GitExtractSelectedChanges
     expect(git(repo, ["log", "--format=%s", "main"]).split("\n")).toEqual(["later", "Extracted message", "target subject", "base"]);
     // The original commit keeps its message, author and the unselected changes.
     expect(git(repo, ["log", "-1", "--format=%B", "HEAD~2"])).toBe("target subject\n\ntarget body");
-    expect(git(repo, ["log", "-1", "--format=%an %ae %ad", "--date=iso-strict", "HEAD~2"])).toBe("Alice alice@example.com 2026-01-02T10:00:00+00:00");
+    // Git 2.54 prints UTC as "Z" in iso-strict dates, older versions as "+00:00".
+    expect(git(repo, ["log", "-1", "--format=%an %ae %ad", "--date=iso-strict", "HEAD~2"]).replace(/Z$/, "+00:00")).toBe("Alice alice@example.com 2026-01-02T10:00:00+00:00");
     expect(files(repo, "HEAD~2")).toEqual(["D\td.txt", "M\ta.txt"]);
     expect(files(repo, "HEAD~1")).toEqual(["A\tdir/new.txt", "R100\tb.txt\tc.txt"]);
     expect(git(repo, ["rev-parse", "HEAD~1"])).toBe(extracted);

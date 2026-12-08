@@ -22,3 +22,7 @@ dev/**
 scripts/**
 AGENTS.md
 ~/
+images/**
+!images/icon.png
+README.zh-CN.md
+*.bundle

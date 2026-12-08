@@ -1,9 +1,30 @@
+# Dependencies and build output
 node_modules/
 dist/
 *.vsix
 .vscode-test/
-doc/
-.vscode/
+
+# Local reference sources and notes
 intellij/
-.tmp-test-repos/
-.tmp-block-history-Kcq2yz/
+doc/
+dev/
+data/
+
+# Editor, OS and AI assistant files
+.vscode/
+.idea/
+.DS_Store
+.claude/
+.cursor/
+CLAUDE.md
+AGENTS.md
+
+# Local scripts and test scratch
+scripts/
+~/
+.tmp*/
+.e2e*/
+
+# Secrets
+.env
+.env.*

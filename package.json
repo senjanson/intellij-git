@@ -1,9 +1,19 @@
 {
   "name": "intellij-git",
   "displayName": "IntelliJ Git",
-  "description": "IntelliJ IDEA / Android Studio style Git management for VS Code",
+  "description": "IntelliJ IDEA style Git tools for VS Code and Cursor: Git Log with graph, Commit panel with changelists and shelf, branches popup, blame and a three-pane merge window",
   "version": "0.1.0",
-  "publisher": "sen",
+  "publisher": "senjanson",
+  "license": "MIT",
+  "icon": "images/icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/senjanson/intellij-git.git"
+  },
+  "homepage": "https://github.com/senjanson/intellij-git#readme",
+  "bugs": {
+    "url": "https://github.com/senjanson/intellij-git/issues"
+  },
   "engines": {
     "vscode": "^1.85.0"
   },
@@ -16,7 +26,12 @@
     "intellij",
     "android studio",
     "git log",
-    "blame"
+    "blame",
+    "git graph",
+    "changelist",
+    "shelf",
+    "merge",
+    "cursor"
   ],
   "activationEvents": [
     "onStartupFinished"
@@ -2849,6 +2864,7 @@
     ]
   },
   "scripts": {
+    "vscode:prepublish": "npm run build:prod",
     "build": "node esbuild.config.js",
     "watch": "node esbuild.config.js --watch",
     "build:prod": "node esbuild.config.js --production",
