@@ -2,7 +2,7 @@
   "name": "intellij-git",
   "displayName": "IntelliJ Git for VS Code",
   "description": "IntelliJ IDEA and Android Studio style Git for VS Code and Cursor: Git Log with commit graph, Commit panel with changelists and shelf, branches popup, blame and a three-pane merge window",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "publisher": "senjanson",
   "license": "MIT",
   "icon": "images/icon.png",
