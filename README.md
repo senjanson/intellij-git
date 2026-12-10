@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://marketplace.visualstudio.com/items?itemName=senjanson.intellij-git"><img src="https://img.shields.io/badge/VS%20Code-Marketplace-007ACC?logo=visualstudiocode&logoColor=white" alt="VS Code Marketplace"></a>
-  <a href="https://open-vsx.org/extension/senjanson/intellij-git"><img src="https://img.shields.io/badge/Cursor-Open%20VSX-A60EE5?logo=eclipseide&logoColor=white" alt="Open VSX"></a>
+  <a href="https://open-vsx.org/extension/senjanson/intellij-git"><img src="https://img.shields.io/open-vsx/v/senjanson/intellij-git?label=Open%20VSX&color=A60EE5&logo=eclipseide&logoColor=white" alt="Open VSX"></a>
   <a href="https://github.com/senjanson/intellij-git/releases/latest"><img src="https://img.shields.io/badge/download-.vsix-2EA043?logo=github&logoColor=white" alt="Download the .vsix"></a>
   <a href="https://github.com/senjanson/intellij-git/blob/main/LICENSE"><img src="https://img.shields.io/github/license/senjanson/intellij-git" alt="License"></a>
 </p>
@@ -96,7 +96,7 @@ Requires Git on your `PATH` and VS Code 1.85 or later, or Cursor.
 
 1. Install the extension:
    - **VS Code**: install **IntelliJ Git for VS Code** from the [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=senjanson.intellij-git), or run `ext install senjanson.intellij-git` in Quick Open.
-   - **Cursor and other VS Code forks**: search for **IntelliJ Git** in the Extensions view, or install it from [Open VSX](https://open-vsx.org/extension/senjanson/intellij-git).
+   - **Cursor and other VS Code forks**: search for `@id:senjanson.intellij-git` in the Extensions view, or install it from [Open VSX](https://open-vsx.org/extension/senjanson/intellij-git). A plain search for *IntelliJ Git* also finds it, but Cursor ranks results by install count, so it may be near the bottom of the list.
    - **Manually**: download the `.vsix` file from the [latest release](https://github.com/senjanson/intellij-git/releases/latest) and run **Extensions: Install from VSIX…** from the Command Palette.
 2. Open a folder that is a Git repository.
 3. Click the **IntelliJ Git** icon in the activity bar for the Commit panel (`Cmd+0` / `Alt+0`), and open the **Git** tab in the panel for the Git Log (`Cmd+9` / `Alt+9`).
@@ -137,7 +137,7 @@ They follow IntelliJ's default keymaps: the macOS keymap on Mac, the default key
 No. Both can run side by side; IntelliJ Git then hides its own change markers and file colors so they don't show up twice. Disable the built-in extension if you want IntelliJ Git's markers and colors instead.
 
 **Does it work in Cursor?**
-Yes. Install it from Open VSX in Cursor's Extensions view, or from the `.vsix` file of the latest release.
+Yes. Search for `@id:senjanson.intellij-git` in Cursor's Extensions view and install it, or use the `.vsix` file of the latest release.
 
 **Where is the Git Log?**
 In the panel at the bottom, in the **Git** tab. Press `Cmd+9` (macOS) or `Alt+9` (Windows and Linux) to open it.

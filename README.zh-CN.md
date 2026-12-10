@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://marketplace.visualstudio.com/items?itemName=senjanson.intellij-git"><img src="https://img.shields.io/badge/VS%20Code-Marketplace-007ACC?logo=visualstudiocode&logoColor=white" alt="VS Code Marketplace"></a>
-  <a href="https://open-vsx.org/extension/senjanson/intellij-git"><img src="https://img.shields.io/badge/Cursor-Open%20VSX-A60EE5?logo=eclipseide&logoColor=white" alt="Open VSX"></a>
+  <a href="https://open-vsx.org/extension/senjanson/intellij-git"><img src="https://img.shields.io/open-vsx/v/senjanson/intellij-git?label=Open%20VSX&color=A60EE5&logo=eclipseide&logoColor=white" alt="Open VSX"></a>
   <a href="https://github.com/senjanson/intellij-git/releases/latest"><img src="https://img.shields.io/badge/download-.vsix-2EA043?logo=github&logoColor=white" alt="下载 .vsix"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/senjanson/intellij-git" alt="许可证"></a>
 </p>
@@ -96,7 +96,7 @@
 
 1. 安装插件：
    - **VS Code**：在 [Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=senjanson.intellij-git) 安装 **IntelliJ Git for VS Code**，或者在 Quick Open 里运行 `ext install senjanson.intellij-git`。
-   - **Cursor 和其他 VS Code 分支**：在扩展视图里搜索 **IntelliJ Git**，或者从 [Open VSX](https://open-vsx.org/extension/senjanson/intellij-git) 安装。
+   - **Cursor 和其他 VS Code 分支**：在扩展视图里搜索 `@id:senjanson.intellij-git`，或者从 [Open VSX](https://open-vsx.org/extension/senjanson/intellij-git) 安装。直接搜 *IntelliJ Git* 也能搜到，但 Cursor 按安装量排序，它可能排在列表靠后的位置。
    - **手动安装**：从[最新 Release](https://github.com/senjanson/intellij-git/releases/latest) 下载 `.vsix` 文件，在命令面板里运行 **Extensions: Install from VSIX…**。
 2. 打开一个 Git 仓库所在的文件夹。
 3. 点活动栏上的 **IntelliJ Git** 图标打开 Commit 面板（`Cmd+0` / `Alt+0`），打开底部面板的 **Git** 标签页查看 Git Log（`Cmd+9` / `Alt+9`）。
@@ -137,7 +137,7 @@
 不用。两个可以同时启用，这时 IntelliJ Git 会隐藏自己的行改动标记和文件颜色，避免显示两遍。想用 IntelliJ Git 的标记和颜色，就停用自带扩展。
 
 **Cursor 能用吗？**
-能。在 Cursor 的扩展视图里从 Open VSX 安装，或者用最新 Release 里的 `.vsix` 文件安装。
+能。在 Cursor 的扩展视图里搜索 `@id:senjanson.intellij-git` 安装，或者用最新 Release 里的 `.vsix` 文件安装。
 
 **Git Log 在哪里？**
 在底部面板的 **Git** 标签页。按 `Cmd+9`（macOS）或 `Alt+9`（Windows 和 Linux）打开。
